@@ -4,6 +4,7 @@
 
 #include "Protocol.h"
 #include <atomic>
+#include "SessionActivity.h"
 
 namespace fsyn {
 
@@ -14,7 +15,8 @@ AdaptiveBandwidthStats ReadAdaptiveBandwidthStats();
 
 class FrameCodec {
 public:
-    explicit FrameCodec(SOCKET s) : sock_(s) {}
+    explicit FrameCodec(SOCKET s, SessionActivity* activity=nullptr) : sock_(s), activity_(activity?activity:&localActivity_) {}
+    SessionActivity& Activity() {return *activity_;}
 
     // Gửi 1 frame = header 20B + payload. Tự tăng seq_.
     // Trả false nếu socket lỗi, timeout, hoặc stop.
@@ -39,6 +41,8 @@ public:
 
 private:
     SOCKET   sock_;
+    SessionActivity localActivity_;
+    SessionActivity* activity_;
     uint32_t seq_ = 0;
 };
 

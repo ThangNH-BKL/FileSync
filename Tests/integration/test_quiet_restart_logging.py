@@ -22,10 +22,10 @@ s_begin = function(SERVER, 'void ClientSession::HandleV5Begin(', 'void ClientSes
 s_same = function(SERVER, 'void ClientSession::HandleV5Unchanged(', '} // namespace fsyn')
 c_ack = function(CLIENT, 'case MsgType::FILE_COMMITTED: {', 'case MsgType::SYNC_REQUEST_INIT: {')
 c_same = function(CLIENT, 'if (size == v5_.baseSize &&', 'std::vector<ByteOp> operations;')
-assert 'sync queue: started' not in s_start, 'Server must not log queued unchanged candidates'
-assert 'sync queue: started' in s_begin, 'Changed-file start must be logged'
+assert 'compact_log::Start' not in s_start, 'Server must not log queued unchanged candidates'
+assert 'compact_log::Start' in s_begin, 'Changed-file start must be logged'
 assert 'v5: unchanged ' not in s_same, 'Server must not log unchanged outcomes'
-assert 'log_->Log(LogLevel::Info, "versioning: identical content saved as new file' in s_same, 'A genuinely new generation is logged even if bytes match'
+assert 'LogSession(LogLevel::Info, compact_log::Done(done.relPath' in s_same, 'A genuinely new generation is logged even if bytes match'
 assert 'ComputeFileSha256' in s_same, 'Server must still verify SHA-256'
 assert 'SendCommitted(done,newVersion);' in s_same and 'SendCommitted(done,false);' in s_same, 'Server must ACK both unchanged and adopted legacy files'
 assert 'NotifyTreeUpdate(done.relPath)' in s_same, 'Server Tree must still populate'
@@ -40,7 +40,7 @@ assert 'logQueue_.push_back(line)' in UI and 'i < 100' in UI
 assert 'KillTimer(kLogTimerId)' in UI
 assert 'std::deque<std::string> logQueue_' in UI_HEADER
 assert 'session: tree end from' not in SERVER, 'Do not emit redundant snapshot progress on every restart'
-assert 'v5: completed ' in SERVER and 'SHA256=PASS' in SERVER, 'Changed-file diagnostics preserved'
+assert 'compact_log::Done' in SERVER and 'SHA256=PASS' in (ROOT / 'Common' / 'CompactSyncLog.h').read_text(), 'Changed-file diagnostics preserved'
 assert 'LogLevel::Warn' in SERVER and 'LogLevel::Warn' in CLIENT, 'Warnings preserved'
 print('PASS: server unchanged files are silent but verified and acknowledged')
 assert 'session: hello from' not in SERVER and 'session: closed for' not in SERVER, 'Normal session connect/disconnect must not add INFO noise'

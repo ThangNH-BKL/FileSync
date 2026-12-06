@@ -1,0 +1,185 @@
+V8.6.33.1 baseline and change-scope source audit
+
+Native Windows/MSVC/MFC build and live TCP/SMB tests: NOT RUN.
+Baseline ZIP SHA256: f333add57ef95a1cbc61b031ae0aa0a47194c64ca29fa0761833ffc0b2aba3f2
+PASS extracted baseline matches all 416 original ZIP files byte for byte.
+PASS original ZIP provenance verified by SHA256.
+PASS no baseline files deleted.
+PASS exactly 23 reviewed application/solution files changed; exactly 6 feature files added.
+
+PASS removing only reviewed Exit/observer additions restores all 8 modified Common code files exactly to V33 (UTF-8/BOM/newline normalized).
+PASS removing the two added header entries restores both Common project files exactly to V33.
+PASS all other 94 original Common files are byte-for-byte unchanged.
+PASS existing protocol version, enum values, frame codec, and wire serializers remain unchanged; new message ID is 34.
+
+Actual Common changes and their scope:
+- Common/Callbacks.h: Adds an optional UI callback for the new Exit request.
+- Common/ClientEngine.cpp: Observes existing WAL Stop health; dispatches the new frame in both receive loops. Existing synchronization branches are preserved.
+- Common/ClientEngine.h: Declares Exit dispatch and a read-only final Stop-health observer.
+- Common/ClientSession.cpp: Queues/sends the new request on the existing session thread; readiness is tied to the existing handshake and cancellation.
+- Common/ClientSession.h: Adds one bounded pending Exit request, its deadline, and session-thread sender declarations.
+- Common/Common.vcxproj: Adds the two feature-header project entries.
+- Common/Common.vcxproj.filters: Adds the two feature-header filter entries.
+- Common/Protocol.h: Adds message ID 34 only; protocol version and pre-existing enum values remain unchanged.
+- Common/ServerEngine.cpp: Adds the exact-session dispatcher; the rest of the file is unchanged.
+- Common/ServerEngine.h: Declares the exact HostKey/IP/watchRoot Exit dispatcher.
+
+PASS added application lines contain no signing/certificate-store, WinRM/PowerShell, Python launch, or process-start API from the later updater versions.
+The application source additions are restricted to the six V33 copy/Exit files. Existing baseline APIs are preserved.
+This text/API scan supports the reviewed diff; it is not a runtime test or an exhaustive security proof.
+
+PASS XML/source inputs: Common/Common.vcxproj
+PASS XML/source inputs: Common/Common.vcxproj.filters
+PASS XML/source inputs: FileClient/FileClient.vcxproj
+PASS XML/source inputs: FileClient/FileClient.vcxproj.filters
+PASS XML/source inputs: FileServer/FileServer.vcxproj
+PASS XML/source inputs: FileServer/FileServer.vcxproj.filters
+PASS solution prefix preserved, clean EndGlobal: FileClient.sln
+PASS solution prefix preserved, clean EndGlobal: FileServer.sln
+PASS solution prefix preserved, clean EndGlobal: FileSync.sln
+PASS Server resource IDs unique and copy dialog IDs defined.
+
+All modified existing files:
+- Common/Callbacks.h
+- Common/ClientEngine.cpp
+- Common/ClientEngine.h
+- Common/ClientSession.cpp
+- Common/ClientSession.h
+- Common/Common.vcxproj
+- Common/Common.vcxproj.filters
+- Common/Protocol.h
+- Common/ServerEngine.cpp
+- Common/ServerEngine.h
+- FileClient.sln
+- FileClient/CFClientDlg.cpp
+- FileClient/CFClientDlg.h
+- FileClient/FileClient.rc
+- FileClient/FileClient.vcxproj
+- FileClient/FileClient.vcxproj.filters
+- FileServer/CFServerDlg.cpp
+- FileServer/CFServerDlg.h
+- FileServer/FileServer.rc
+- FileServer/FileServer.vcxproj
+- FileServer/FileServer.vcxproj.filters
+- FileServer/resource.h
+- FileSync.sln
+
+All added files at audit time:
+- Common/ExeCopyPolicy.h
+- Common/ExeCopyWin.h
+- FileClient/ClientCopyGuard.h
+- FileServer/SimpleExeCopy.h
+- FileServer/SimpleExeCopyDialog.cpp
+- FileServer/SimpleExeCopyDialog.h
+- README_V86331_START_HERE_VI.md
+- Tests/Portable/test_v86331_exe_copy.cpp
+- V86331_SOURCE_BASELINE.txt
+- V8_6_33_1_TEST_REPORT.md
+- Validation/Check-V86331-Source.py
+- Validation/Run-V86331-Portable.sh
+- Validation/V86331_WINDOWS_ACCEPTANCE.md
+- Validation/V86331_results/ServerDialog-source-review.txt
+- Validation/V86331_results/baseline_scope.txt
+- Validation/V86331_results/client_exit_review.md
+- Validation/V86331_results/final_portable_run.txt
+- Validation/V86331_results/policy_tests.txt
+- Validation/V86331_results/v33_health_regression.txt
+
+Unchanged original Common files (SHA256):
+884fc580621faca3785c1d0c99a636ee806c52c4670adc71fc076fd41fff0483  Common/AbsoluteSchedule.h
+151a71e7c74ac41964408f2c0b06e30b4cbf699ebbdaa0ba3934e27eb8ad5350  Common/AdaptiveServerPolicy.h
+af90406d722752922b2ead89cfaffc8f944da1d16eae2dc804e458a35b8a86aa  Common/AdaptiveSleepPolicy.h
+732df7523a3cfcc073884f7cb767fe1632d1f4661a9f0767160ae7d7907dc7b5  Common/BindingDirectoryProbe.h
+ccf39da995f12fbef85752ab3bebec7c6a544e35dab5180d848fcacb09f09332  Common/ByteRangeDelta.cpp
+b7571d2e3f067e6cb993bf58ff3dec25f3d5bbbd1124974d76733064729fd4ac  Common/ByteRangeDelta.h
+2b8e17b940fe5aa33b022c586f8251f0122a66e44080d622c0e0010ca91ef249  Common/Callbacks.cpp
+67deb51d382a9201f3f10349aabd0ca91af91f384899bddf6ba622ef7da1d1e0  Common/ClientConnectionInfo.h
+cbefd78b477d5483986bd860e1d219f602900d5f13e4673f68bd1859d6c74418  Common/ClientHealth.h
+95f6e9456b99647039658ad722c30f93e9573792c045e90372031c629f695a65  Common/ClientPresence.h
+3e013b4c570c5a4c5e09ce56805d14cdd019aebd2b268bd951dea3d49ac94524  Common/ClientReportPolicy.h
+8a1f4c5969211ab43e1527cdf8ae15c79769eba684e1486b0303e4e476ebe796  Common/Common.rc
+c06a75b13f855a94d46616796e024c52b499f8f92cf00ccb571ddbc6ff574676  Common/Common.vcxproj.user
+a0ba4d31174530294911b9b56ba9d1e186eae202793396f91451e6cf17599d1b  Common/CompactSyncLog.h
+b172bc34c4d2a0ff17baa6fe9fe3c58efdc3e913c81a71345a947d15254978d2  Common/Crypto.cpp
+167c98aee907b73e3097820317e1090cb23169b1cb97de85053243f323adcd5c  Common/Crypto.h
+e08ef61c9e0b603aab3274d6516b71161f090a4a1fb4c13426474b708a9c08d5  Common/DefaultTokenPolicy.h
+deb9e6f35abeedef43a0fbfebfeb003a0e2209dfcded503c4e599bfe35493895  Common/DeltaSync.cpp
+f0e1ecdc38e47bf256b25eccd862bbead6f3d0b90c5309da5ad9909c3af03f04  Common/DeltaSync.h
+6c8d21132940b0973b4397a918f154c26665a55e98ae736ef008542581b36fbd  Common/DiskBaselineLookup.h
+59c0b2757a12c898529dbd83623c918f6b032ca696c81a33f1a7c6aa49dacdfe  Common/DiskSnapshotSpool.h
+389d39c3f2c1e5d7610c2f220ce8e7b9758f943ebaf3ae66bec3d568144488d0  Common/DurabilityTelemetry.h
+1bc926c4c902970e9f2953c6ec2a8fc1644a38cbe3a7c3b5d09b613e235e319f  Common/DurableEventLog.h
+c62009c05022595104d0bd87e0311edcc2a73e58206944e192c2fe1bec39eba0  Common/DurableWalGroupCommit.h
+a181a839eb669b92fd68024bc446693d656855dc59e7f080516b88c314416f13  Common/ExecutableRootPolicy.h
+f683c088e3b05463ad922b4d54950a133d2873b60c843354cd59b78651509cc7  Common/ExtensionFilter.cpp
+41dc02e64f285138544ede57dfd6e97f6b1cec12ca64bd376b92d2d481ac3c23  Common/ExtensionFilter.h
+625f7d99756c14e43c28c097a36b68cdb460fd48ab3e02a61cc4e1f377ddc0cc  Common/FastUnchangedFile.h
+93f268ceaac4e85bba6e2e3fed91a731c41823484536a23ec6bd5af0267c43e7  Common/FastUnchangedPolicy.h
+c691b798426494d8b8b8128b9801ceb8f8ed020d49828a733eeec670205a268b  Common/FileInstanceId.h
+efb901ff26687c0804c6528c206589473f27a2002dad6497ec054946701719cd  Common/FileIo.cpp
+0199ca4d45b31870ee2ddafaacf47ab658e176ab69dea376ffd16a8127c14963  Common/FileIo.h
+7c5f2f1c29a0087ae75c17ccde771bdf7ded28d26d98f63fafce579f5bab6bd7  Common/FileVersionStore.h
+e9461d5e5402d522d807d5443cca7d85f5186b1655cb720e093d7089fbded3b7  Common/FilterSelection.h
+cfd1a13bec71402b4292017b71a5e47c5e374866e5a09d25c8c2afb40f80efa6  Common/FrameCodec.cpp
+3eeeeb1209decb4b85897a1fc52498bbd5b55a44d7c03f0ec096182fbad16e00  Common/FrameCodec.h
+21be8c2f2197c2a41a66b1c44dccfaf44083756f444b940c36604b916b41644b  Common/GlobalTransferControl.h
+5d42ca128e4043920a9e01a6db43625f05a1fedb12630b16f421510519b59fc8  Common/HostKeyPolicy.h
+bf5ef61adcc22013fd702673c1ed74e03431bfd3a8fe526fc1c634804efe5a0c  Common/InstanceIdentity.h
+e7a8408841f59d23c03857ff86de8bdfcb1240530f5b6e747b53ec0e1fe72096  Common/IocpAcceptLoop.h
+6ed97acfde2554df0edc5923e598b20a207036d9d76c5cb8087068f297f4c60a  Common/LogFolderPolicy.h
+4a4313901ec0bdb7ae6f4777e752cd8649e9b2c594e2014151b92cb4eac45165  Common/Logger.cpp
+9a7c3e1d0a27ee63bb2abb48afc8c9413525f874d183215d45eaf3e76a176408  Common/Logger.h
+5dfa089bf70306dd2679ae5a01ff69b603038dc0756d12fcb31fa45d4f566f4d  Common/LsmClientKey.h
+f6550b6c5bac8f21d7ecebd9a2ab193821476708a1311d95d20e74f050fb1e7f  Common/MetadataPathPolicy.h
+53b15af7666639b80860264a20e8dc3b4cc3a273d0edc7c473d84255d3695a8a  Common/PathSanitizer.cpp
+5cfebb8bdc618ce54049bb097f3b9ddecb814ded27066f99178a18d6216f5853  Common/PathSanitizer.h
+8dfb23bbcbd756fa713a2aaeb584a7d34c712b89ff45620f1362132f01deda05  Common/PerfDiagnostics.h
+67b8e7dab7ab751d046205239d0d2e8f9badf2205ffb50c3faccff092a502ae7  Common/Protocol.cpp
+eebbef7c8846259677de80cb45d99c64c3be1eb5c7a8716468e6dbd0c29bb7b9  Common/RetentionHistory.h
+f453ebf9733809c5d1208b8597d2130eae8f40892453ccf3c3c846949a919433  Common/RetentionPolicy.h
+8bc98d7e29e0ad607865543014c23bc771bcf69a84c348c2ac77d09f4a2afe05  Common/SafeDeferredSyncPolicy.h
+8b7ec768c3ee5f3f910bc7fd4646e4807a6c4c00a9229086cd819b86c91fbf17  Common/Scheduler.cpp
+22de03d744f7eeaa9cbc9a15f30281f305b6e4f6b043dddf3c8414cfee3769fd  Common/Scheduler.h
+094d1afb3223b7f18b221011042cb581a261de24718705c656b603df7abe169c  Common/SchedulerThread.cpp
+2e0e547bb7dce4a7a97b1b1c011286bf1765bc1e4b77d60d0afe900402bd9a1d  Common/SchedulerThread.h
+3dc3f9114f04cef9766de0d87c7b8e7cbc2194b2c6bc3aab127019c840a31b3b  Common/SegmentedEventLog.h
+2c6aa5ed4b81a976ab39366c18ac33a5724f17ac14a1a4d44357a5ecb174cc7a  Common/SequentialTransferQueue.h
+8aabf6082794b989ab09b7ac9e97098981d739a3b849b3a730db67dbbb4952b6  Common/ServerDataLayout.h
+2de823c18a2ed36b3471569903c381d26757eec1b88b3fb850b337ad385feb73  Common/ServerLayoutBinding.h
+dcd3a5256e5933de2c24e273139b432c027fa44d2939f6a2b35ba59b33ae2f36  Common/ServerLimitSettings.h
+585ac207c722f6305eaaa284c02e8d03f03f27d3ff64c55daa6b1f434fb6ef7d  Common/ServerLsmBaselineIndex.h
+62eab4a3f4d95b2e687d47556197cfb720df57224c08cfa4a46756b074f963b3  Common/ServerNetworkSampler.h
+c2b299f8d4408bee5f9661947cde2be426beaa4f3c05796cf9f85c902a1f1623  Common/ServerRetention.h
+7fe91e3880bfcf8cf03ba1f3b9f155f19a0dbb4e8c7bee28b2693e09ad1f933b  Common/ServerRootSuggestion.h
+828981ea9ef4c308d287aee61b712c7a006969d45a699d4a504479cf1918ba1c  Common/SessionActivity.h
+7afe59a78f1e0bac62d98f6a5cd4a402c6014e305fa94be237d9290130be8445  Common/ShardedBaselineIndex.h
+af5acfb8d81ef7425af1cdc5834319b135bde610959bd8b4c0ed1fb0dc17d4ef  Common/SourceHostIdentity.h
+77b838bb722913229f84503398e7be1fa9f67501ed6abf2756da18987e638a4b  Common/StageFlushPolicy.h
+92bffbdcad0933344b771445c1b7e7f3fdd57d18894be7368c17ca9bd2c08afa  Common/SyncQueue.cpp
+3116c068316dc3339b83ca462df1f13a1e5083a6b255f47a742631f47f4a9c06  Common/SyncQueue.h
+44a0d4b0bcbee1b211983b7d2d0128506d6315679dd499020a38f281db63fe27  Common/TransferProgress.h
+553b6c269534ba98da9a18064aeab0bf344138242db970587230b23645688787  Common/UiClientTree.h
+c5e64da347b8f2e04dd2672f856f83c04d561051a0a031c3de92ed1f0ca454e5  Common/UiHostRootScope.h
+b02d8cbfc4767d4248d4b7bfcb52fbeb40bdc5b7f6212e383413045d33b73f91  Common/UiMirroredTreeMapping.h
+79d76162a468629db2af3c1085805af782180e8bca880c6f7fdc1b40b825a39d  Common/UiNetworkPath.h
+e9d8555a2e3dbef26a7740c86d8c31dd3a5e7bbda810e68321a8beeb35b3d7a1  Common/UiServerTreePath.h
+8644aebd03c3eb1c8f356469d00bb5ef8fc0e01333cebef41fbd665a0fbbae4b  Common/UiTreeScanPolicy.h
+68d69d4edd4cf76a146695dc9d933dd296c3a0e820cbe59fbded4ee03efcf181  Common/UsnJournalGuard.h
+0e7fdd8c0768f17513b8aeda4cccb24ca652726e1fd46c294753592cac5cc086  Common/Util.cpp
+6fad0e48bbdf8c8c557d9e75a967907b7492018207d033f280f6ae836637c89e  Common/Util.h
+a571ad0afeb1ab7ed7abe8b70bf4f0c557a9d6cb35ce422241780a22d4b55cd4  Common/V5Wire.cpp
+b29825952a59e92c5bad5aa1f4afb3ed36862a5890ea332a6921d4b97cd258ae  Common/V5Wire.h
+56d7be556cac14584cab0fc8aa3fe83a54c32d9ff2b701024737b2f4dda12971  Common/VerificationBenchmark.h
+38dc21ea8c31ae0c06558e6b657063fddfe6453385107013fd01833ceaf97618  Common/VerifiedUnchangedIndex.h
+085de0ea14359035284a63fbb3adde184236e48791e420393c24db47b3fa0767  Common/VersionedFileNames.h
+3ad59fc7a8f059957698bcc51a6128f492511f68331734bfebb2774e80aa3b42  Common/Watcher.cpp
+09b1b7a2aa7dfde95dfc597fe4a1e2bcebf7489b6fd87d73e3d0a19a4f527a8a  Common/Watcher.h
+03a7efbb92fd63d3a607cdadf7e6ad456aafe0d42cf3faebe30d1af74387648a  Common/WinSingleInstance.h
+a12ee1eeba14ec26368ce42b945a9e3de414de53ffabb6f3df3126d6fa50d0f0  Common/framework.h
+9a181ceb8d341d00c5e4d2e1684b2dfe56fcf064dbced3018fdc2bf4b871a6c8  Common/pch.cpp
+e87dc36843713606956e1d322bfe789e9544d68c7d310db471bfd29db5da4f31  Common/pch.h
+730335dd51d8d437fe6b1a39f6cf2859649c310588e736c19260b2231ccf71a6  Common/resource.h
+df5b66385c11ea4caa5611b8509121761df813c9c47d125cfc8d9f3f2c5d38ee  Common/targetver.h
+
+Conclusion: WAL/queue/index, watcher, snapshot, delta, commit, retry/reconnect, retention, and health algorithms remain the V33 baseline. The modified receive loops recognize one additional Exit-control frame, and completed Stop exposes its health to the new lifecycle receipt.
+No claim is made that native Windows compilation, SMB replacement, GUI behavior, or fault scenarios passed.

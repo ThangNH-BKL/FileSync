@@ -1,0 +1,8 @@
+PASS V8.6.11: unique drive-root view, legacy HostKey fallback suppressed, pause policies
+PASS V8.6.14: D/E/F in physical root, exact directories, overlaps, invalid paths
+PASS V8.6.16: first HostKey missing directory is allowed; denied, file and junction are rejected
+PASS V8.6.17: executable-root scope, old IP data guard, every Tree node physical D/E mapping
+PASS V8.6.19 retention: exact UTC boundary, future/unknown timestamp, internal artifact protection, transfer/delete exclusion
+PASS V8620: real isolated history WAL/SST replay, drive/generation isolation, reservations not commits, exact skip ACK and progress
+PASS V8.6.21 host status lifecycle, ordering, identity, 512-host simulated updates
+PASS V8623 per-HostKey progress, partial inventory, retries, retention, large counts, duplicate/reconnect/offline, 512 hosts

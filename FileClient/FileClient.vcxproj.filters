@@ -13,10 +13,18 @@
   <ItemGroup>
     <ClInclude Include="CFClientApp.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="CFClientDlg.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ClientCopyGuard.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="..\Common\ExeCopyPolicy.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="..\Common\ExeCopyWin.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ClientServerIpPolicy.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="resource.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="..\Common\DashboardAppearance.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="..\Common\DialogActivityLog.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="pch.h"><Filter>Header</Filter></ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="FileClient.rc"><Filter>Resource</Filter></ResourceCompile>
+  </ItemGroup>
+  <ItemGroup>
   </ItemGroup>
 </Project>

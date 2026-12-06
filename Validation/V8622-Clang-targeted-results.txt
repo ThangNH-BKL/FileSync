@@ -1,0 +1,10 @@
+PASS V8622 counts, transitions, 512 hosts, contextual compact log formatting
+PASS 1366x768 scale100 panel=126 log=75 width=860 height=570
+PASS 1366x768 scale125 panel=124 log=74 width=1080 height=668
+PASS 1366x768 scale150 narrow panel=80 log=40 width=1260 height=650
+PASS 1600x900 scale125 panel=157 log=93 width=1140 height=720
+PASS 1920x1080 scale100 maximized panel=378 log=223 width=1860 height=970
+PASS 1920x1080 scale125 maximized panel=315 log=185 width=1860 height=970
+PASS 3840x2160 large panel=875 log=515 width=3560 height=1920
+PASS impossible-too-small rejected
+PASS V8622 counts, transitions, 512 hosts, contextual compact log formatting

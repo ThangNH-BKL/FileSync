@@ -1,4 +1,5 @@
-#pragma once
+﻿#pragma once
+#include "LsmClientKey.h"
 // FileSync V8.5 EXPERIMENTAL, NO SQLITE.
 // Shared ServerRoot LSM index: one durable append-only CRC WAL, bounded memtable,
 // immutable sorted SST runs, tiered streaming compaction and crash replay.
@@ -43,9 +44,13 @@ public:
 #else
     static constexpr size_t kMemtableLimit = 16384;
 #endif
-    explicit ServerLsmBaselineIndex(std::filesystem::path serverRoot)
-      :root_(std::move(serverRoot)),dir_(root_/L".fsync_state"/L"baseline_lsm_v85"),
-       wal_(dir_/L"baseline.wal"),manifest_(dir_/L"manifest.bin") {}
+    enum class Namespace { Baseline, RetentionHistory, VerifiedIndex };
+    explicit ServerLsmBaselineIndex(std::filesystem::path serverRoot,
+                                    Namespace kind=Namespace::Baseline)
+      :root_(std::move(serverRoot)),dir_(root_/L".fsync_state"/
+          (kind==Namespace::Baseline?L"baseline_lsm_v85":
+           kind==Namespace::RetentionHistory?L"retention_history_v8620":L"verified_index_v8624")),
+       wal_(dir_/L"baseline.wal"),manifest_(dir_/L"manifest.bin"),isVerified_(kind==Namespace::VerifiedIndex) {}
     ~ServerLsmBaselineIndex(){ ReleaseWriterLock(); }
     ServerLsmBaselineIndex(const ServerLsmBaselineIndex&)=delete;
     ServerLsmBaselineIndex& operator=(const ServerLsmBaselineIndex&)=delete;
@@ -94,6 +99,51 @@ public:
         // already durably WAL-committed, but further operations fail closed.
         return !unhealthy_;
     }
+    // Optional verified index only: batch immutable reservations into <=16KiB
+    // WAL appends. A failure invalidates this cache; no data commit depends on it.
+    bool ReserveVerifiedBatch(const std::filesystem::path& state,
+                              const std::vector<std::pair<std::wstring,std::string>>& entries){
+        if(!isVerified_||entries.size()>500)return false;
+        std::unique_lock<std::mutex> g(mu_);
+        if(!Open()||unhealthy_)return false;
+        cv_.wait(g,[&]{return unhealthy_||(!checkpointing_&&pending_.empty());});
+        if(unhealthy_)return false;
+        std::map<std::wstring,std::string> fresh;
+        for(const auto& e:entries){
+            const auto k=FullKey(state,e.first);
+            if(k.empty()||e.second.size()!=40)return false;
+            for(char c:e.second)if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;
+            std::string old;if(!Lookup(k,old))return false;
+            if(!old.empty()){if(old!=e.second)return false;continue;}
+            const auto ins=fresh.emplace(k,e.second);
+            if(!ins.second&&ins.first->second!=e.second)return false;
+        }
+        // Bound the cache WAL. The index is expendable; further misses hash normally.
+        constexpr uint64_t cap=2ull*1024*1024*1024;
+        if(liveEnd_>=cap)return true;
+        std::vector<uint8_t> bytes;
+        struct Item{std::wstring key;std::string id;uint64_t offset;};
+        std::vector<Item> records;
+        const auto flush=[&](){
+            if(bytes.empty())return true;
+            const uint64_t length=bytes.size();
+            auto result=DurableWalGroupCommit::Global().Append(wal_,std::move(bytes));
+            if(!result.ok){unhealthy_=true;return false;}
+            for(const auto& e:records)mem_[e.key]={e.id,result.offset+e.offset};
+            liveEnd_=(std::max)(liveEnd_,result.offset+length);
+            bytes.clear();records.clear();
+            if(mem_.size()>=kMemtableLimit&&!Checkpoint()){unhealthy_=true;return false;}
+            return true;
+        };
+        for(const auto& e:fresh){
+            auto encoded=Encode(e.first,e.second);if(encoded.empty()||encoded.size()>16384)return false;
+            if(liveEnd_+bytes.size()+encoded.size()>cap)break;
+            if(bytes.size()+encoded.size()>16384&&!flush())return false;
+            records.push_back({e.first,e.second,static_cast<uint64_t>(bytes.size())});
+            bytes.insert(bytes.end(),encoded.begin(),encoded.end());
+        }
+        return flush();
+    }
     bool CheckpointForTest(){
         std::lock_guard<std::mutex> g(mu_);
         return Open() && pending_.empty() && Checkpoint();
@@ -109,6 +159,7 @@ private:
     struct Ref{uint64_t hash=0,offset=0;};
     struct Run{uint32_t level=0;uint64_t id=0,count=0,minHash=0,maxHash=0;uint32_t crc=0;};
     std::filesystem::path root_,dir_,wal_,manifest_;
+    bool isVerified_=false;
     std::mutex mu_;
     std::condition_variable cv_;
     std::map<std::wstring,MemEntry> mem_;
@@ -139,12 +190,9 @@ private:
             h^=uint8_t(u>>8);h*=1099511628211ull;}
         return h;
     }
-    static std::wstring FullKey(const std::filesystem::path& client,const std::wstring& key){
-        if(key.empty()||key.size()>3000)return {};
-        const auto exe=client.filename().wstring(),ip=client.parent_path().filename().wstring();
-        if(exe.empty()||ip.empty()||exe==L"."||ip==L".")return {};
-        const auto full=ip+L"/"+exe+L"/"+key;
-        return full.size()<=4096?full:std::wstring{};
+    std::wstring FullKey(const std::filesystem::path& client,
+                         const std::wstring& key) const {
+        return lsm_client_key::Build(root_,client,key);
     }
     static std::vector<uint8_t> Encode(const std::wstring& key,const std::string& id){
         if(key.empty()||key.size()>4096||id.size()!=40)return {};

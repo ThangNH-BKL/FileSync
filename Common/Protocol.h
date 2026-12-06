@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // Protocol.h — Định nghĩa protocol byte-level cho FileSync.
 // Theo ARCHITECT.md §6 + điều chỉnh đã chốt:
 //   - Bỏ SYNC_ACCEPT; dùng SYNC_REQUEST_INIT + BLOCK_HASHES + SYNC_REQUEST_BLOCKS.
@@ -18,7 +18,7 @@ namespace fsyn {
 // Hằng số protocol
 // ============================================================================
 constexpr uint32_t kMagic        = 0x4E595346u; // 'FSYN' — F=0x46 S=0x53 Y=0x59 N=0x4E; LE u32 = 0x4E595346
-constexpr uint16_t kVersion      = 6;
+constexpr uint16_t kVersion      = 13; // V8.6.31: complete extension policy in HELLO_ACK
 constexpr uint32_t kMaxPayload   = 1024u * 1024u;   // 1 MB (theo đề)
 constexpr uint32_t kHeaderSize   = 20;               // header cố định
 constexpr uint32_t kBlockSize    = 64u * 1024u;      // 64 KB block delta
@@ -51,7 +51,7 @@ enum class MsgType : uint16_t {
     SYNC_REQUEST_BLOCKS = 8,   // {relPath, serverSize, truncate, needOffsets[]}
     FILE_CHUNK          = 9,
     FILE_DONE           = 10,
-    HEARTBEAT           = 11,
+    HEARTBEAT           = 11,   // empty or optional 64-byte CH33 client health (v13 compatible)
     HEARTBEAT_ACK       = 12,
     ERROR_MSG           = 13,
     RESYNC              = 14,
@@ -65,6 +65,16 @@ enum class MsgType : uint16_t {
     V5_BYTES            = 22,   // Client -> Server: new literal bytes
     V5_FINISH           = 23,   // Client -> Server: validate complete stage and commit
     V5_UNCHANGED        = 24,   // Client -> Server: source SHA == committed base SHA
+    FILE_RETRY_FULL     = 25,   // Server -> Client: staged SHA mismatch; defer one file, resend as literals
+    VERIFY_BATCH_REQUEST = 27, // Server -> Client: TreeEntry vector
+    VERIFY_BATCH_HASHES  = 28, // Client -> Server: ordered 33-byte records
+    VERIFY_BATCH_ACK     = 29, // Server -> Client: ordered 0/1 results, snapshot only
+    CLIENT_REPORT_REQUEST = 30, // Server -> Client: empty, after DONE
+    CLIENT_REPORT_DATA    = 31, // Client -> Server: raw bounded chunk
+    CLIENT_REPORT_END     = 32, // empty = defer; 32 bytes = SHA256; 1 byte = unavailable
+    CLIENT_REPORT_ACK     = 33, // Server -> Client: 0 failed, 1 stored
+    CLIENT_EXIT_FOR_COPY  = 34, // Server -> Client: fixed ExeCopyPolicy Request; UI owns safe Exit
+    FILE_SKIPPED        = 26,   // Server -> Client: retention policy, path + exact source identity
 };
 
 enum class FileAction : uint8_t {
@@ -114,12 +124,14 @@ struct HelloMsg {
     std::string ip;
     std::string watchRoot;
     std::string token;
-    std::string exeFolder; // folder containing FileClient.exe (protocol v2)
+    std::string exeFolder; // legacy executable folder hint (not source identity on V8.6.30+)
 };
 
 struct HelloAckMsg {
     uint8_t ok;           // 1 = OK
     int64_t serverTimeMs; // unix ms
+    uint8_t skipLogFiles = 0; // 0/1, Server policy for this connection
+    std::string extensionSpec = "*";
 };
 
 struct TreeEntry {

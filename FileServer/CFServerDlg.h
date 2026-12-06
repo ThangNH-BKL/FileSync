@@ -3,9 +3,13 @@
 #include <afxdialogex.h>
 #include <shellapi.h>
 #include "Callbacks.h"
+#include "DashboardAppearance.h"
+#include "DialogActivityLog.h"
 #include "ServerEngine.h"
 #include "AbsoluteSchedule.h"
 #include "ClientPresence.h"
+#include "HostKeyPolicy.h"
+#include <unordered_set>
 #include <afxdtctl.h>
 #include <afxcmn.h>
 #include "TransferProgress.h"
@@ -19,6 +23,8 @@
 #include <mutex>
 #include <atomic>
 
+class SimpleExeCopyDialog;
+
 class CFServerDlg : public CDialogEx, public fsyn::IUiCallbacks {
 public:
     CFServerDlg(CWnd* pParent = nullptr);
@@ -27,9 +33,10 @@ public:
 
     // IUiCallbacks (gọi từ worker thread → PostMessage sang UI)
     void OnLog(fsyn::LogLevel lv, const std::string& line) override;
-    void OnConnState(fsyn::ConnStateUi state) override;
+    void OnConnState(fsyn::ConnStateUi) override {}
     void OnClientListChanged() override;
     void OnTreeUpdate(const std::string& relPath) override;
+    void OnRetentionSweep() override { retentionTreeDirty_.store(true); }
 
 protected:
     virtual void DoDataExchange(CDataExchange* pDX);
@@ -40,28 +47,41 @@ protected:
     afx_msg void OnBnClickedBtnStart();
     afx_msg void OnBnClickedBtnStop();
     afx_msg void OnBnClickedBtnBrowse();
+    afx_msg void OnRootEditFinished();
     afx_msg void OnBnClickedScheduleToggle();
+    afx_msg void OnBnClickedRetention();
+    afx_msg void OnBnClickedNoResync();
+    afx_msg void OnBnClickedVerificationOptions();
+    afx_msg void OnBnClickedSkipLog();
     afx_msg void OnBnClickedFilterOption(UINT nID);
     afx_msg void OnNmDblClickClients(NMHDR* pNMHDR, LRESULT* pResult);
+    afx_msg void OnBnClickedHostPause();
+    afx_msg void OnBnClickedHostDelete();
+    afx_msg void OnBnClickedExeCopy();
+    afx_msg void OnRClickClients(NMHDR* pNMHDR,LRESULT* pResult);
+    afx_msg void OnSelChangeClients(NMHDR* pNMHDR,LRESULT* pResult);
+    afx_msg void OnTreeItemExpanding(NMHDR* pNMHDR,LRESULT* pResult);
     afx_msg void OnNmDblClickTree(NMHDR* pNMHDR, LRESULT* pResult);
     afx_msg void OnClose();
     afx_msg void OnDestroy();
     afx_msg LRESULT OnTrayIcon(WPARAM, LPARAM);
     afx_msg LRESULT OnTrayStartup(WPARAM, LPARAM);
+    afx_msg LRESULT OnInstanceExit(WPARAM, LPARAM);
     afx_msg LRESULT OnTaskbarCreated(WPARAM, LPARAM);
-    afx_msg LRESULT OnAppLog(WPARAM, LPARAM);
-    afx_msg LRESULT OnAppState(WPARAM, LPARAM);
-    afx_msg LRESULT OnAppClientList(WPARAM, LPARAM);
-    afx_msg LRESULT OnAppTreeUpdate(WPARAM, LPARAM);
     afx_msg LRESULT OnAppClientFolderResult(WPARAM, LPARAM);
     afx_msg LRESULT OnAppStopComplete(WPARAM, LPARAM);
     afx_msg void OnTimer(UINT_PTR nIDEvent);
+    afx_msg void OnClientHealthDraw(NMHDR* pNMHDR,LRESULT* pResult);
     afx_msg void OnSize(UINT nType, int cx, int cy);
     afx_msg void OnGetMinMaxInfo(MINMAXINFO* info);
+    afx_msg HBRUSH OnCtlColor(CDC* dc, CWnd* control, UINT type);
+    afx_msg void OnSettingChange(UINT flags, LPCTSTR section);
+    afx_msg void OnToggleToken();
 
 private:
     void FitWindowToWorkArea();
     void LayoutDashboard();
+    fsyn::DashboardAppearance appearance_;
     bool layoutReady_ = false;
     void InstallTrayIcon();
     void RemoveTrayIcon();
@@ -71,14 +91,26 @@ private:
     NOTIFYICONDATAW trayIcon_{};
     bool trayInstalled_ = false;
     bool exiting_ = false;
-    UINT taskbarCreatedMsg_ = 0;
     void AppendLog(const std::string& line);
     void RefreshClientList();
     void BuildClientStatusIcons();
     void UpdateClientStatusIcons();
     void AddTreePath(const std::string& relPath);
+    void AddHostTreeRoute(const std::wstring& hostKey,const std::wstring& root);
+    HTREEITEM TreeNode(const std::vector<std::wstring>& visible,const std::wstring& storage,
+                       bool expandable);
+    void MarkExpandable(HTREEITEM node);
+    void RebuildTree();
+    void LoadStoredHosts();
+    void UpdateDashboardCounts();
+    void UpdateHostActionButtons();
+    bool PersistHostAdminLists();
     void RefreshTransferProgress();
     void LoadSettings();
+    void CheckRetentionRoot();
+    std::wstring retentionApprovedRoot_;
+    std::wstring noResyncApprovedRoot_;
+    std::atomic<bool> retentionTreeDirty_{false};
     void SaveSettings();
     void EnableConfig(bool enabled);
     void UpdateStatus(const CString& s);
@@ -111,6 +143,15 @@ private:
 
 
     std::unique_ptr<fsyn::ServerEngine> engine_;
+    // A worker may request Exit while the scheduled Server stop is running.
+    // Clear this pointer under the same mutex before moving/destroying engine_.
+    struct CopyExitDispatch {
+        std::mutex mutex;
+        fsyn::ServerEngine* engine = nullptr;
+    };
+    std::shared_ptr<CopyExitDispatch> copyExitDispatch_ = std::make_shared<CopyExitDispatch>();
+    SimpleExeCopyDialog* copyDialog_ = nullptr; // UI-thread-only, modal stack lifetime
+    bool exitAfterCopyDialog_ = false;
     std::wstring rootUtf16_;
     CButton scheduleCheckbox_;
     CDateTimeCtrl scheduleStartDate_;
@@ -125,14 +166,23 @@ private:
     CListCtrl   listClients_;
     CImageList  clientStatusIcons_;
     fsyn::ClientPresence clientPresence_;
+    std::vector<std::string> displayedClientKeys_;
+    bool clientRowsUpdating_ = false;
+    bool clientMenuOpen_ = false;
+    std::shared_ptr<fsyn::HostKeyPolicy> pausedHosts_ = std::make_shared<fsyn::HostKeyPolicy>();
+    std::shared_ptr<fsyn::HostKeyPolicy> hiddenHistory_ = std::make_shared<fsyn::HostKeyPolicy>();
+    std::unordered_map<std::wstring,std::wstring> storedHostRoots_;
+    std::unordered_set<std::wstring> syncedIPs_;
+    std::wstring loadedTreeRoot_;
     bool        clientIconsBright_ = true;
     ULONGLONG   clientLastBlinkMs_ = 0;
     ULONGLONG   clientLastPollMs_ = 0;
+    std::atomic<bool> clientListDirty_{false};
     CTreeCtrl   treeFiles_;
     CProgressCtrl progressFiles_;
     fsyn::TransferProgress lastProgress_{};
     bool progressInitialized_ = false;
-    CListBox    listLog_;
+    fsyn::DialogActivityLog listLog_;
     HTREEITEM   treeRoot_ = nullptr;
     bool        running_ = false;
     bool        stopping_ = false;
@@ -141,6 +191,11 @@ private:
     std::mutex treeQueueMu_;
     std::deque<std::string> treeQueue_;
     std::unordered_map<std::wstring, HTREEITEM> treeNodeCache_;
-    std::atomic<bool> treeWakePending_{false};
+    std::unordered_map<HTREEITEM, std::wstring> treeStoragePaths_;
+    std::unordered_map<HTREEITEM, std::wstring> treeDisplayPaths_;
+    std::unordered_set<HTREEITEM> treeScanned_;
+    // TreeView must NOT scale linearly with 100M synchronized files.
+    static constexpr size_t kMaxUiTreeNodes = 50000;
+    bool treeOverflow_ = false;
     static constexpr UINT_PTR kTreeTimerId = 9001;
 };

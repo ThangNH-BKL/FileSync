@@ -8,6 +8,9 @@
 #include "GlobalTransferControl.h"
 #include "ExtensionFilter.h"
 #include "Scheduler.h"
+#include "HostKeyPolicy.h"
+#include "VerificationBenchmark.h"
+#include "ExeCopyPolicy.h"
 #include <windows.h>
 #include <winsock2.h>
 #include <string>
@@ -21,6 +24,8 @@ namespace fsyn {
 class Logger;
 class ClientSession;
 class SchedulerThread;
+namespace retention_history {class History;}
+namespace fast_unchanged {class VerifiedIndex;}
 
 class ServerEngine {
 public:
@@ -28,6 +33,7 @@ public:
         uint16_t     port = 0;
         std::string  token;
         std::wstring serverRootUtf16;
+        bool         skipLogFiles = false; // independent of All (*)
         std::string  extFilterSpec;   // "*.txt,*.log" hoặc "*"
         SchedConfig  sched;
         size_t       maxClients = 512;
@@ -35,6 +41,12 @@ public:
         // Explicit dialog values take precedence over legacy environment overrides.
         // False for non-UI/legacy callers, which retain FILESYNC_* compatibility.
         bool         limitsFromDialog = false;
+        bool         autoDeleteAfter7Days = false; // explicit Server-only opt-in
+        bool         noResyncDeleted = false;
+        bool         verificationOptionsFromDialog = false;
+        bool         fastUnchangedEnabled = true;
+        bool         comparisonLogEnabled = false;
+        std::shared_ptr<HostKeyPolicy> hostKeyPolicy; // shared live pause-list
         uint64_t     inboundBytesPerSecond = 4ull * 1024 * 1024;
         bool         adaptiveServerFlow = true;
         uint64_t     adaptiveMaximumBytesPerSecond = 10ull * 1024 * 1024;
@@ -53,16 +65,21 @@ public:
     // UI có thể gọi để biết danh sách client
     std::vector<std::pair<std::string, std::string>> ClientList() const; // <hostKey, peerIp>
     std::vector<ClientConnectionInfo> ClientListDetails() const; // UI only, includes original WatchRoot
+    // True means queued on one matching live session, never that Client exited.
+    bool RequestClientExitForCopy(const std::string& hostKey,const std::string& peerIp,
+        const std::string& watchRoot,const exe_copy::Record& request,std::string& error);
     TransferProgress GetProgress() const; // aggregate of currently connected sessions
 
 private:
     void AcceptThreadProc();
     void FlowMonitorProc();
+    void RetentionThreadProc();
     void AdmitSocket(SOCKET client, const sockaddr_in& peer);
     void OnSessionDead(ClientSession* s);
     void OnSchedulerFlip(bool inWindow);
 
     Config                        cfg_;
+    verification_benchmark::Options verificationOptions_;
     IUiCallbacks*                 ui_;
     std::unique_ptr<Logger>       log_;
     ExtensionFilter               filter_;
@@ -72,12 +89,15 @@ private:
     SOCKET                        listenSock_ = INVALID_SOCKET;
     std::thread                   acceptThread_;
     std::thread                   flowMonitorThread_;
+    std::thread                   retentionThread_;
     std::atomic<bool>             stop_{false};
     std::atomic<bool>             running_{false};
 
     mutable std::mutex            sessionsMu_;
     std::vector<std::unique_ptr<ClientSession>> sessions_;
     std::shared_ptr<GlobalTransferControl> transferControl_;
+    std::shared_ptr<retention_history::History> deletionHistory_;
+    std::shared_ptr<fast_unchanged::VerifiedIndex> verifiedIndex_;
 };
 
 } // namespace fsyn

@@ -17,8 +17,8 @@ ByteRead Reader(const Bytes& data) {
     };
 }
 void Trial(std::string name, const Bytes& oldData, const Bytes& newData,
-           uint64_t maximumLiteral) {
-    uint32_t block=SelectDeltaBlockSize(oldData.size());
+           uint64_t maximumLiteral, uint32_t fixedBlock = 0) {
+    const uint32_t block = fixedBlock ? fixedBlock : SelectDeltaBlockSize(oldData.size());
     std::vector<ByteSignature> sig;
     assert(BuildByteSignatures(oldData.size(),Reader(oldData),block,sig));
     Bytes prefix(oldData.begin(),oldData.begin()+std::min(size_t(64),oldData.size()));
@@ -54,6 +54,10 @@ int main(){
     Trial("single-char insertion near header",a,b,1);
     Bytes changed=a;changed[9]='X';
     Trial("same-size one-byte replacement",a,changed,1);
+    Bytes twoEdits = a;
+    twoEdits[9] ^= 0x80;
+    twoEdits[35] ^= 0x80;
+    Trial("second edit after a matching prefix anchor", a, twoEdits, 80);
     Bytes c=a;c.insert(c.begin()+65432,77);
     Trial("single middle insertion",a,c,128);
     Bytes gone=a;gone.erase(gone.begin()+45001);
@@ -71,6 +75,30 @@ int main(){
     Bytes zeroFilled(1024*1024,0);
     Bytes zeroExtended=zeroFilled;zeroExtended.insert(zeroExtended.begin()+123456,0x17);
     Trial("duplicate-content binary insertion",zeroFilled,zeroExtended,128);
+
+    // Force the strong-signature lookup through a weak checksum collision.
+    // The differences +1, -2 and +1 leave both weak checksum sums unchanged.
+    Trial("weak collision with distinct strong signatures", {12,12,12,13,10,13},
+          {13,10,13}, 0, 3);
+    Trial("one-byte windows with unmatched final byte", {0,0}, {1,1}, 2, 1);
+
+    // A large block crosses the file-reader cache and wraps the rolling window.
+    Bytes largeBase(1024 * 1024 + 31);
+    for (auto& value : largeBase) value = static_cast<uint8_t>(gen());
+    Bytes largeChanged(600 * 1024, 0xff);
+    largeChanged.insert(largeChanged.end(), largeBase.begin(), largeBase.end());
+    Trial("large window shifted across cache boundary", largeBase, largeChanged,
+          600 * 1024, 512 * 1024);
+
+    std::vector<ByteSignature> batched;
+    const auto readBinary = Reader(binary);
+    size_t reads = 0;
+    assert(BuildByteSignatures(binary.size(), [&](uint64_t pos, void* dst, uint32_t size) {
+        ++reads;
+        return readBinary(pos, dst, size);
+    }, 64, batched));
+    assert(reads == 5 && batched.size() == 16385 && batched.back().length == 47);
+    std::cout << "PASS signature batching in " << reads << " reads\n";
 
     // Protocol pack/unpack pages and data checks.
     V5SignaturePage page;page.path="x.bin";page.baseSize=a.size();page.blockSize=64;

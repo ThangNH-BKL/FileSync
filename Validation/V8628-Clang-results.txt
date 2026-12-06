@@ -1,0 +1,13 @@
+PASS V8628 report bounds, readiness and Log/Logs/live diagnostic exclusion
+PASS V8.6.18 Log folder policy, real extension filter, rename, WAL replay and burst tests
+PASS V8624 bounded wire, malformed records, progress, independent FIFO lanes, isolated persistent index, torn WAL, batch flushes=4 for 500 entries
+PASS all option combinations, one-shot summaries, disabled, failed, incomplete, empty inventory, reconnect
+PASS 10 default, migration, whitespace, custom IP and idempotence checks
+PASS 12 token/default IP policy checks
+PASS V8623 per-HostKey progress, partial inventory, retries, retention, large counts, duplicate/reconnect/offline, 512 hosts
+PASS V8.6.18 exclusion source audit: inventory, watcher, old WAL, retry, server ingress, Tree, protocol
+PASS V8624 integration source audit and project XML (not Windows runtime)
+PASS checkbox config, immutable Start options, session reports, first-row resource geometry, protocol and project XML
+PASS source wiring: profile migration before auto-start; same IP used by engine; loopback test target; project XML; protocol 11
+PASS source audit: both profiles, automatic startup, engine token, protocol, version and project XML
+PASS V8628 integration source checks and project XML; Windows runtime not executed

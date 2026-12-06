@@ -1,12 +1,26 @@
 ﻿#include "pch.h"
 #include "CFServerDlg.h"
+#include "SimpleExeCopyDialog.h"
 #include "resource.h"
 #include "Util.h"
+#include "DefaultTokenPolicy.h"
 #include "FilterSelection.h"
 #include "ServerLimitSettings.h"
 #include "ServerDialogLayout.h"
 #include "UiNetworkPath.h"
 #include "UiServerTreePath.h"
+#include "UiClientTree.h"
+#include "UiTreeScanPolicy.h"
+#include "ExecutableRootPolicy.h"
+#include "UiMirroredTreeMapping.h"
+#include "LogFolderPolicy.h"
+#include "UiHostRootScope.h"
+#include "ServerLayoutBinding.h"
+#include "ServerRootSuggestion.h"
+#include "ServerDataLayout.h"
+#include "WinSingleInstance.h"
+#include <filesystem>
+#include <map>
 #include "PathSanitizer.h"
 #include <shlobj.h>
 #include <shellapi.h>
@@ -19,6 +33,7 @@
 #pragma comment(lib, "Shell32.lib")
 
 static UINT WM_TASKBARCREATED = ::RegisterWindowMessageW(L"TaskbarCreated");
+static UINT WM_INSTANCE_EXIT = fsyn::win_instance::ExitMessage();
 #define WM_TRAY_ICON (WM_APP + 400)
 #define WM_TRAY_STARTUP (WM_APP + 401)
 #define TRAY_CMD_OPEN 410
@@ -26,11 +41,15 @@ static UINT WM_TASKBARCREATED = ::RegisterWindowMessageW(L"TaskbarCreated");
 #define TRAY_CMD_EXIT 412
 
 using namespace fsyn;
+namespace {
+constexpr int kHealthColumn=5;
+CStringW HealthHeartbeatLabel(uint64_t seconds){
+    if(!seconds||seconds>32535215999ull)return CStringW(L"--"); // CTime year <= 3000
+    const CTime time(static_cast<__time64_t>(seconds));
+    return time.Format(L"%m-%d %H:%M:%S");
+}
+}
 
-#define WM_APP_LOG_MSG       (WM_APP + 101)
-#define WM_APP_STATE_MSG     (WM_APP + 102)
-#define WM_APP_CLIENTLIST    (WM_APP + 103)
-#define WM_APP_TREEUPD       (WM_APP + 104)
 #define WM_APP_STOP_COMPLETE (WM_APP + 105)
 #define WM_APP_CLIENT_FOLDER_RESULT (WM_APP + 106)
 
@@ -38,6 +57,10 @@ CFServerDlg::CFServerDlg(CWnd* pParent)
     : CDialogEx(IDD_FILESERVER_DIALOG, pParent) {}
 
 CFServerDlg::~CFServerDlg() {
+    {
+        std::lock_guard<std::mutex> lock(copyExitDispatch_->mutex);
+        copyExitDispatch_->engine = nullptr;
+    }
     if (engine_) { engine_->Stop(); engine_.reset(); }
 }
 
@@ -58,37 +81,72 @@ BEGIN_MESSAGE_MAP(CFServerDlg, CDialogEx)
     ON_BN_CLICKED(IDC_BTN_START, &CFServerDlg::OnBnClickedBtnStart)
     ON_BN_CLICKED(IDC_BTN_STOP, &CFServerDlg::OnBnClickedBtnStop)
     ON_BN_CLICKED(IDC_BTN_BROWSE, &CFServerDlg::OnBnClickedBtnBrowse)
+    ON_EN_KILLFOCUS(IDC_EDIT_ROOT, &CFServerDlg::OnRootEditFinished)
     ON_BN_CLICKED(IDC_CHECK_SCHEDULE, &CFServerDlg::OnBnClickedScheduleToggle)
+    ON_BN_CLICKED(IDC_CHECK_RETENTION_7D, &CFServerDlg::OnBnClickedRetention)
+    ON_BN_CLICKED(IDC_CHECK_NO_RESYNC, &CFServerDlg::OnBnClickedNoResync)
+    ON_BN_CLICKED(IDC_CHECK_FAST_UNCHANGED, &CFServerDlg::OnBnClickedVerificationOptions)
+    ON_BN_CLICKED(IDC_CHECK_COMPARE_LOG, &CFServerDlg::OnBnClickedVerificationOptions)
+    ON_BN_CLICKED(IDC_CHECK_SKIP_LOG, &CFServerDlg::OnBnClickedSkipLog)
     ON_CONTROL_RANGE(BN_CLICKED, IDC_CHECK_FILTER_XML, IDC_CHECK_FILTER_ALL, &CFServerDlg::OnBnClickedFilterOption)
     ON_NOTIFY(NM_DBLCLK, IDC_LIST_CLIENTS, &CFServerDlg::OnNmDblClickClients)
+    ON_NOTIFY(NM_CUSTOMDRAW, IDC_LIST_CLIENTS, &CFServerDlg::OnClientHealthDraw)
+    ON_BN_CLICKED(IDC_BTN_HOST_PAUSE, &CFServerDlg::OnBnClickedHostPause)
+    ON_BN_CLICKED(IDC_BTN_HOST_DELETE, &CFServerDlg::OnBnClickedHostDelete)
+    ON_BN_CLICKED(IDC_BTN_EXE_COPY, &CFServerDlg::OnBnClickedExeCopy)
+    ON_NOTIFY(NM_RCLICK, IDC_LIST_CLIENTS, &CFServerDlg::OnRClickClients)
+    ON_NOTIFY(LVN_ITEMCHANGED, IDC_LIST_CLIENTS, &CFServerDlg::OnSelChangeClients)
+    ON_NOTIFY(TVN_ITEMEXPANDING, IDC_TREE_FILES, &CFServerDlg::OnTreeItemExpanding)
     ON_NOTIFY(NM_DBLCLK, IDC_TREE_FILES, &CFServerDlg::OnNmDblClickTree)
     ON_WM_CLOSE()
     ON_WM_DESTROY()
     ON_MESSAGE(WM_TRAY_ICON, &CFServerDlg::OnTrayIcon)
     ON_MESSAGE(WM_TRAY_STARTUP, &CFServerDlg::OnTrayStartup)
+    ON_REGISTERED_MESSAGE(WM_INSTANCE_EXIT, &CFServerDlg::OnInstanceExit)
     ON_REGISTERED_MESSAGE(WM_TASKBARCREATED, &CFServerDlg::OnTaskbarCreated)
-    ON_MESSAGE(WM_APP_LOG_MSG, &CFServerDlg::OnAppLog)
-    ON_MESSAGE(WM_APP_STATE_MSG, &CFServerDlg::OnAppState)
-    ON_MESSAGE(WM_APP_CLIENTLIST, &CFServerDlg::OnAppClientList)
-    ON_MESSAGE(WM_APP_TREEUPD, &CFServerDlg::OnAppTreeUpdate)
     ON_MESSAGE(WM_APP_STOP_COMPLETE, &CFServerDlg::OnAppStopComplete)
     ON_MESSAGE(WM_APP_CLIENT_FOLDER_RESULT, &CFServerDlg::OnAppClientFolderResult)
     ON_WM_TIMER()
     ON_WM_SIZE()
     ON_WM_GETMINMAXINFO()
+    ON_WM_CTLCOLOR()
+    ON_WM_SETTINGCHANGE()
+    ON_BN_CLICKED(IDC_SHOW_TOKEN, &CFServerDlg::OnToggleToken)
 END_MESSAGE_MAP()
 
 BOOL CFServerDlg::OnInitDialog() {
     CDialogEx::OnInitDialog();
-    SetWindowText(_T("FileServer V8.6.6 - File Sync"));
+    appearance_.Apply(*this, IDC_STATIC_TITLE, {IDC_STATIC_CLIENTS_HEADER,
+        IDC_STATIC_TREE_HEADER, IDC_STATIC_PROGRESS, IDC_STATIC_LOG_HEADER, IDC_STATIC_STATUS});
+    if (!fsyn::win_instance::ServerGuard().AttachWindow(GetSafeHwnd())) {
+        MessageBox(L"Cannot register the single-instance window. Replacement may be unavailable.",
+                   L"FileServer", MB_OK | MB_ICONWARNING);
+    }
 
     // The status icon is shown beside HostKey; the final column also shows
     // Online/Offline in text (useful when the user cannot distinguish colors).
-    listClients_.InsertColumn(0, _T("HostKey (IP | client full path)"), LVCFMT_LEFT, 275);
+    listClients_.InsertColumn(0, _T("Client folder"), LVCFMT_LEFT, 275);
     listClients_.InsertColumn(1, _T("IP"), LVCFMT_LEFT, 88);
     listClients_.InsertColumn(2, _T("Status"), LVCFMT_LEFT, 66);
+    listClients_.InsertColumn(3, _T("Total / Copied"), LVCFMT_RIGHT, 95);
+    listClients_.InsertColumn(4, _T("Pending / Deferred / Oldest / Retry"), LVCFMT_LEFT, 240);
+    listClients_.InsertColumn(5,L"Health",LVCFMT_LEFT,105);
+    listClients_.InsertColumn(6,L"WAL % (bytes / count)",LVCFMT_LEFT,150);
+    listClients_.InsertColumn(7,L"WAL MiB (used / cap)",LVCFMT_LEFT,155);
+    listClients_.InsertColumn(8,L"WAL pending / cap",LVCFMT_LEFT,150);
+    listClients_.InsertColumn(9,L"Disk free / reserve (GiB)",LVCFMT_LEFT,170);
+    listClients_.InsertColumn(10,L"Reconnect attempts",LVCFMT_RIGHT,125);
+    listClients_.InsertColumn(11,L"Last reconnect reason",LVCFMT_LEFT,190);
+    listClients_.InsertColumn(12,L"Last HB (Server local)",LVCFMT_LEFT,150);
+    listClients_.InsertColumn(13,L"Connection uptime",LVCFMT_LEFT,145);
+    listClients_.InsertColumn(14,L"RX age / Report age",LVCFMT_LEFT,160);
+    // Keep warning visible beside the source label. Horizontal scrolling
+    // exposes details without increasing the minimum dialog size.
+    int columnOrder[] = {0,5,2,3,4,6,7,8,9,10,11,12,13,14,1};
+    listClients_.SetColumnOrderArray(static_cast<int>(sizeof(columnOrder)/sizeof(columnOrder[0])),columnOrder);
     listClients_.SetExtendedStyle(listClients_.GetExtendedStyle() |
         LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+    treeFiles_.SetExtendedStyle(TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
     BuildClientStatusIcons();
     clientLastBlinkMs_ = ::GetTickCount64();
     clientLastPollMs_ = clientLastBlinkMs_;
@@ -115,9 +173,14 @@ BOOL CFServerDlg::OnInitDialog() {
     SendDlgItemMessage(IDC_EDIT_MAX_CLIENTS, EM_LIMITTEXT, 4, 0);
     SendDlgItemMessage(IDC_EDIT_ACTIVE_TRANSFERS, EM_LIMITTEXT, 2, 0);
     LoadSettings();
+    pausedHosts_->Deserialize(fsyn::WideToUtf8(static_cast<LPCWSTR>(
+        AfxGetApp()->GetProfileString(L"Server",L"PausedHostKeysV1",L""))));
+    hiddenHistory_->Deserialize(fsyn::WideToUtf8(static_cast<LPCWSTR>(
+        AfxGetApp()->GetProfileString(L"Server",L"HiddenHostHistoryV1",L""))));
+    LoadStoredHosts();
+    RefreshClientList();
     EnableConfig(true);
     UpdateStatus(_T("Status: Idle"));
-    taskbarCreatedMsg_ = WM_TASKBARCREATED;
     InstallTrayIcon();
     // Keep the window entirely inside the current monitor working area,
     // including the Windows taskbar and display scaling.
@@ -127,6 +190,25 @@ BOOL CFServerDlg::OnInitDialog() {
     // Defer auto-start and hiding until the dialog has finished initializing.
     PostMessage(WM_TRAY_STARTUP, 0, 0);
     return TRUE;
+}
+
+HBRUSH CFServerDlg::OnCtlColor(CDC* dc, CWnd* control, UINT type) {
+    auto brush = CDialogEx::OnCtlColor(dc, control, type);
+    if (type == CTLCOLOR_STATIC && control->IsWindowEnabled() &&
+        !(control->GetStyle() & ES_READONLY)) {
+        const int id = control->GetDlgCtrlID();
+        appearance_.ColorText(*dc, id == IDC_STATIC_TITLE || id == IDC_STATIC_STATUS);
+    }
+    return brush;
+}
+
+void CFServerDlg::OnSettingChange(UINT flags, LPCTSTR section) {
+    CDialogEx::OnSettingChange(flags, section);
+    appearance_.RefreshColors(*this);
+}
+
+void CFServerDlg::OnToggleToken() {
+    fsyn::SetTokenVisible(*GetDlgItem(IDC_EDIT_TOKEN), IsDlgButtonChecked(IDC_SHOW_TOKEN) == BST_CHECKED);
 }
 
 
@@ -169,8 +251,8 @@ void CFServerDlg::OnGetMinMaxInfo(MINMAXINFO* info) {
     if (!::GetMonitorInfoW(monitor, &mi)) return;
     const int workW = mi.rcWork.right - mi.rcWork.left;
     const int workH = mi.rcWork.bottom - mi.rcWork.top;
-    const int minW = (535 * fontUnits.right + 50)/100 + nonClientWidth;
-    const int minH = (246 * fontUnits.bottom + 50)/100 + nonClientHeight;
+    const int minW = (558 * fontUnits.right + 50)/100 + nonClientWidth;
+    const int minH = (248 * fontUnits.bottom + 50)/100 + nonClientHeight;
     info->ptMinTrackSize.x = (std::min)(minW, (std::max)(1, workW - 16));
     info->ptMinTrackSize.y = (std::min)(minH, (std::max)(1, workH - 16));
 }
@@ -190,7 +272,7 @@ void CFServerDlg::LayoutDashboard() {
     const auto layout = fsyn::server_dialog_layout::Compute(
         client.Width(), client.Height(), fontUnits.right, fontUnits.bottom);
     if (!layout.fits) return;
-    HDWP batch = ::BeginDeferWindowPos(10);
+    HDWP batch = ::BeginDeferWindowPos(15);
     if (!batch) return;
     const auto move = [&](UINT id, const fsyn::server_dialog_layout::Rect& r) {
         if (!batch) return;
@@ -198,26 +280,54 @@ void CFServerDlg::LayoutDashboard() {
         if (child) batch = ::DeferWindowPos(batch, child, nullptr,
             r.x, r.y, r.w, r.h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     };
-    move(IDC_STATIC_CLIENTS_HEADER, layout.clientsHeader);
+    // Reserve the right part of the HostKey header for admin buttons.
+    auto countArea=layout.clientsHeader;
+    const int buttonWidth=(48*fontUnits.right+50)/100;
+    const int buttonGap=(4*fontUnits.right+50)/100;
+    countArea.w=(std::max)(1,layout.clientsHeader.w-2*buttonWidth-2*buttonGap);
+    move(IDC_STATIC_CLIENTS_HEADER, countArea);
+    auto pauseButton=layout.clientsHeader;
+    pauseButton.x=layout.clientsHeader.x+countArea.w+buttonGap;
+    pauseButton.w=buttonWidth;
+    pauseButton.h=(16*fontUnits.bottom+50)/100;
+    pauseButton.y=layout.clientsHeader.y-(2*fontUnits.bottom+50)/100;
+    move(IDC_BTN_HOST_PAUSE,pauseButton);
+    auto deleteButton=pauseButton;
+    deleteButton.x=pauseButton.x+buttonWidth+buttonGap;
+    move(IDC_BTN_HOST_DELETE,deleteButton);
     move(IDC_STATIC_TREE_HEADER, layout.treeHeader);
+    move(IDC_STATIC_HOST_SYNC_COUNTS, layout.hostSyncCounts);
     move(IDC_LIST_CLIENTS, layout.clients);
     move(IDC_TREE_FILES, layout.tree);
     move(IDC_STATIC_PROGRESS, layout.headline);
     move(IDC_PROGRESS_FILES, layout.progress);
     move(IDC_STATIC_PROGRESS_DETAIL, layout.detail);
-    move(IDC_STATIC_LOG_HEADER, layout.logHeader);
+    auto logHeader = layout.logHeader;
+    auto copyButton = layout.logHeader;
+    copyButton.w = (117 * fontUnits.right + 50) / 100;
+    copyButton.h = (16 * fontUnits.bottom + 50) / 100;
+    copyButton.x = layout.logHeader.x + layout.logHeader.w - copyButton.w;
+    copyButton.y -= (1 * fontUnits.bottom + 50) / 100;
+    logHeader.w = (std::max)(1, layout.logHeader.w - copyButton.w - buttonGap);
+    move(IDC_STATIC_LOG_HEADER, logHeader);
+    move(IDC_BTN_EXE_COPY, copyButton);
     move(IDC_LIST_LOG, layout.log);
     move(IDC_STATIC_STATUS, layout.status);
     if (!batch) return; // Nothing applied if Windows rejected the batch.
     ::EndDeferWindowPos(batch);
     // Keep the full HostKey useful at any width (horizontal scroll remains
     // available instead of truncating away IP/path columns).
-    const int ipWidth = 84;
-    const int statusWidth = 66;
-    const int hostWidth = (std::max)(180, layout.clients.w - ipWidth - statusWidth - 10);
-    if (listClients_.GetColumnWidth(0) != hostWidth) listClients_.SetColumnWidth(0, hostWidth);
-    if (listClients_.GetColumnWidth(1) != ipWidth) listClients_.SetColumnWidth(1, ipWidth);
-    if (listClients_.GetColumnWidth(2) != statusWidth) listClients_.SetColumnWidth(2, statusWidth);
+    const auto columnPixels = [&](int dialogUnits) { return MulDiv(dialogUnits, fontUnits.right, 100); };
+    const int healthWidth = columnPixels(55);
+    const int statusWidth = columnPixels(46);
+    const int filesWidth = columnPixels(66);
+    const int hostWidth = (std::max)(columnPixels(94),
+        layout.clients.w - healthWidth - statusWidth - filesWidth - columnPixels(12));
+    const std::pair<int, int> widths[] = {{0, hostWidth}, {1, columnPixels(59)},
+        {2, statusWidth}, {3, filesWidth}, {kHealthColumn, healthWidth}};
+    for (const auto& [column, width] : widths) {
+        if (listClients_.GetColumnWidth(column) != width) listClients_.SetColumnWidth(column, width);
+    }
 }
 
 void CFServerDlg::EnableConfig(bool enabled) {
@@ -227,6 +337,11 @@ void CFServerDlg::EnableConfig(bool enabled) {
     GetDlgItem(IDC_EDIT_ACTIVE_TRANSFERS)->EnableWindow(enabled);
     GetDlgItem(IDC_EDIT_ROOT)->EnableWindow(enabled);
     GetDlgItem(IDC_BTN_BROWSE)->EnableWindow(enabled);
+    GetDlgItem(IDC_CHECK_RETENTION_7D)->EnableWindow(enabled);
+    GetDlgItem(IDC_CHECK_NO_RESYNC)->EnableWindow(enabled);
+    GetDlgItem(IDC_CHECK_FAST_UNCHANGED)->EnableWindow(enabled);
+    GetDlgItem(IDC_CHECK_COMPARE_LOG)->EnableWindow(enabled);
+    GetDlgItem(IDC_CHECK_SKIP_LOG)->EnableWindow(enabled);
     const UINT filterIds[] = { IDC_CHECK_FILTER_XML, IDC_CHECK_FILTER_JSON,
         IDC_CHECK_FILTER_RAW, IDC_CHECK_FILTER_INI, IDC_CHECK_FILTER_RTF,
         IDC_CHECK_FILTER_OTHER, IDC_CHECK_FILTER_ALL };
@@ -245,7 +360,16 @@ void CFServerDlg::EnableConfig(bool enabled) {
 void CFServerDlg::LoadSettings() {
     CWinApp* app = AfxGetApp();
     GetDlgItem(IDC_EDIT_PORT)->SetWindowTextW(app->GetProfileString(L"Server", L"Port", L"9000"));
-    GetDlgItem(IDC_EDIT_TOKEN)->SetWindowTextW(app->GetProfileString(L"Server", L"Token", L"secret"));
+    // Migrate the legacy default before automatic startup; preserve custom tokens.
+    const CStringW savedToken = app->GetProfileString(L"Server", L"Token", L"");
+    const CStringW resolvedToken(fsyn::default_token::Resolve(
+        static_cast<LPCWSTR>(savedToken)).c_str());
+    GetDlgItem(IDC_EDIT_TOKEN)->SetWindowTextW(resolvedToken);
+    if (resolvedToken != savedToken) {
+        if (!app->WriteProfileString(L"Server", L"Token", resolvedToken)) {
+            AppendLog("WARN: cannot save migrated Token; using resolved token for this session.");
+        }
+    }
     // Values saved by older versions are absent: restore the tested defaults.
     const auto readLimit = [&](LPCWSTR key, LPCWSTR fallback, unsigned lo, unsigned hi, UINT id) {
         CStringW stored = app->GetProfileString(L"Server", key, fallback);
@@ -261,6 +385,19 @@ void CFServerDlg::LoadSettings() {
     CString root = app->GetProfileString(L"Server", L"Root", L"");
     GetDlgItem(IDC_EDIT_ROOT)->SetWindowTextW(root);
     rootUtf16_ = (LPCWSTR)root;
+    const CStringW approved=app->GetProfileString(L"Server",L"RetentionApprovedRootV8619",L"");
+    retentionApprovedRoot_=static_cast<LPCWSTR>(approved);
+    CheckDlgButton(IDC_CHECK_RETENTION_7D,!retentionApprovedRoot_.empty() &&
+        fsyn::server_data_layout::NormalizeComparable(retentionApprovedRoot_)==
+        fsyn::server_data_layout::NormalizeComparable(rootUtf16_) ? BST_CHECKED : BST_UNCHECKED);
+    const CStringW noResync=app->GetProfileString(L"Server",L"NoResyncApprovedRootV8620",L"");
+    noResyncApprovedRoot_=static_cast<LPCWSTR>(noResync);
+    CheckDlgButton(IDC_CHECK_NO_RESYNC,!noResyncApprovedRoot_.empty()&&
+        fsyn::server_data_layout::NormalizeComparable(noResyncApprovedRoot_)==
+        fsyn::server_data_layout::NormalizeComparable(rootUtf16_)?BST_CHECKED:BST_UNCHECKED);
+    CheckDlgButton(IDC_CHECK_FAST_UNCHANGED,app->GetProfileInt(L"Server",L"FastUnchangedV8625",1)==1?BST_CHECKED:BST_UNCHECKED);
+    CheckDlgButton(IDC_CHECK_COMPARE_LOG,app->GetProfileInt(L"Server",L"CompareLogV8625",0)==1?BST_CHECKED:BST_UNCHECKED);
+    CheckDlgButton(IDC_CHECK_SKIP_LOG,app->GetProfileInt(L"Server",L"SkipLogFilesV8629",0)==1?BST_CHECKED:BST_UNCHECKED);
     const CStringW savedFilter = app->GetProfileString(L"Server", L"Filter", L"*");
     const auto parsed = fsyn::ui_filter::Parse(fsyn::WideToUtf8(static_cast<LPCWSTR>(savedFilter)));
     // Keep the previous extension choices separately from the active ALL filter.
@@ -299,6 +436,21 @@ void CFServerDlg::LoadSettings() {
     loadTime(L"StartLocal", scheduleStartDate_, scheduleStartTime_);
     loadTime(L"EndLocal", scheduleEndDate_, scheduleEndTime_);
     UpdateScheduleControls();
+}
+
+void CFServerDlg::OnBnClickedVerificationOptions() {
+    CWinApp* app=AfxGetApp();
+    const BOOL fastSaved=app->WriteProfileInt(L"Server",L"FastUnchangedV8625",
+        IsDlgButtonChecked(IDC_CHECK_FAST_UNCHANGED)==BST_CHECKED?1:0);
+    const BOOL statsSaved=app->WriteProfileInt(L"Server",L"CompareLogV8625",
+        IsDlgButtonChecked(IDC_CHECK_COMPARE_LOG)==BST_CHECKED?1:0);
+    if(!fastSaved||!statsSaved)AppendLog("Verification options: could not save settings; current selection applies at Start.");
+}
+
+void CFServerDlg::OnBnClickedSkipLog() {
+    if (!AfxGetApp()->WriteProfileInt(L"Server",L"SkipLogFilesV8629",
+            IsDlgButtonChecked(IDC_CHECK_SKIP_LOG)==BST_CHECKED?1:0))
+        AppendLog("Skip .log: could not save settings; current selection applies at Start.");
 }
 
 void CFServerDlg::SaveSettings() {
@@ -403,8 +555,84 @@ void CFServerDlg::OnBnClickedBtnBrowse() {
         if (SHGetPathFromIDListW(pidl, path)) {
             GetDlgItem(IDC_EDIT_ROOT)->SetWindowTextW(path);
             rootUtf16_ = path;
+            CheckRetentionRoot();
+            LoadStoredHosts();
+            RefreshClientList();
         }
         CoTaskMemFree(pidl);
+    }
+}
+
+void CFServerDlg::OnRootEditFinished() {
+    if(running_ || scheduleWaiting_ || stopping_) return;
+    CStringW root;
+    GetDlgItem(IDC_EDIT_ROOT)->GetWindowTextW(root);
+    CheckRetentionRoot();
+    if(std::wstring(static_cast<LPCWSTR>(root))==loadedTreeRoot_) return;
+    LoadStoredHosts();
+    RefreshClientList();
+}
+
+void CFServerDlg::CheckRetentionRoot() {
+    CStringW selected;GetDlgItem(IDC_EDIT_ROOT)->GetWindowTextW(selected);
+    if(noResyncApprovedRoot_.empty() ||
+       fsyn::server_data_layout::NormalizeComparable(noResyncApprovedRoot_)!=
+       fsyn::server_data_layout::NormalizeComparable(static_cast<LPCWSTR>(selected))) {
+        CheckDlgButton(IDC_CHECK_NO_RESYNC,BST_UNCHECKED);
+        noResyncApprovedRoot_.clear();
+        AfxGetApp()->WriteProfileString(L"Server",L"NoResyncApprovedRootV8620",L"");
+    }
+    if(retentionApprovedRoot_.empty() ||
+       fsyn::server_data_layout::NormalizeComparable(retentionApprovedRoot_)!=
+       fsyn::server_data_layout::NormalizeComparable(static_cast<LPCWSTR>(selected))) {
+        CheckDlgButton(IDC_CHECK_RETENTION_7D,BST_UNCHECKED);
+        retentionApprovedRoot_.clear();
+        AfxGetApp()->WriteProfileString(L"Server",L"RetentionApprovedRootV8619",L"");
+    }
+}
+
+void CFServerDlg::OnBnClickedRetention() {
+    if(IsDlgButtonChecked(IDC_CHECK_RETENTION_7D)!=BST_CHECKED) {
+        retentionApprovedRoot_.clear();
+        AfxGetApp()->WriteProfileString(L"Server",L"RetentionApprovedRootV8619",L"");
+        return;
+    }
+    CStringW root;GetDlgItem(IDC_EDIT_ROOT)->GetWindowTextW(root);
+    if(root.IsEmpty()) {CheckDlgButton(IDC_CHECK_RETENTION_7D,BST_UNCHECKED);return;}
+    CStringW msg;
+    msg.Format(L"PERMANENTLY delete managed Server Data files after 7 days?\n\n"
+        L"ServerRoot: %s\n\n"
+        L"Includes old versions and existing files in bound Client data folders. "
+        L"The newer local creation/write time is used; existing file times may approximate commit age.\n"
+        L"Client originals and private metadata are not deleted. Files may be transferred again on reconnect.\n"
+        L"This does not use the Recycle Bin. Enable only after checking backups.",static_cast<LPCWSTR>(root));
+    if(MessageBox(msg,L"Enable 7-day Data retention",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES) {
+        CheckDlgButton(IDC_CHECK_RETENTION_7D,BST_UNCHECKED);return;
+    }
+    retentionApprovedRoot_=static_cast<LPCWSTR>(root);
+    if(!AfxGetApp()->WriteProfileString(L"Server",L"RetentionApprovedRootV8619",retentionApprovedRoot_.c_str())) {
+        retentionApprovedRoot_.clear();CheckDlgButton(IDC_CHECK_RETENTION_7D,BST_UNCHECKED);
+        MessageBox(L"Could not save retention approval. Retention remains OFF.",L"Retention",MB_ICONERROR);
+    }
+}
+
+void CFServerDlg::OnBnClickedNoResync() {
+    const auto app=AfxGetApp();
+    if(IsDlgButtonChecked(IDC_CHECK_NO_RESYNC)!=BST_CHECKED) {
+        noResyncApprovedRoot_.clear();app->WriteProfileString(L"Server",L"NoResyncApprovedRootV8620",L"");return;
+    }
+    CStringW root;GetDlgItem(IDC_EDIT_ROOT)->GetWindowTextW(root);
+    if(root.IsEmpty()||MessageBox(L"Skip previously verified generations missing from this ServerRoot?\n\n"
+        L"A deleted generation will not be downloaded again, even if edited in place on the Client. "
+        L"A new file identity may still synchronize. Old untracked deletions cannot be inferred.\n"
+        L"Uncheck to allow restoration. Existing Client files are not deleted.",
+        L"No resync deleted files",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES) {
+        CheckDlgButton(IDC_CHECK_NO_RESYNC,BST_UNCHECKED);return;
+    }
+    noResyncApprovedRoot_=static_cast<LPCWSTR>(root);
+    if(!app->WriteProfileString(L"Server",L"NoResyncApprovedRootV8620",noResyncApprovedRoot_.c_str())) {
+        noResyncApprovedRoot_.clear();CheckDlgButton(IDC_CHECK_NO_RESYNC,BST_UNCHECKED);
+        MessageBox(L"Could not save approval. No-resync remains OFF.",L"FileServer",MB_ICONERROR);
     }
 }
 
@@ -486,10 +714,71 @@ void CFServerDlg::BeginSchedule(bool autoLaunch) {
         else UpdateStatus(L"Status: Invalid file extension filter");
         return;
     }
-    if (sRoot.IsEmpty() || _wtoi(sPort) <= 0 || _wtoi(sPort) > 65535 || sToken.IsEmpty()) {
+    unsigned port = 0;
+    if (!fsyn::ui_server_limits::Parse(sPort.GetString(), 1, 65535, port)) {
+        UpdateStatus(L"Status: Port must be a whole number from 1 to 65535");
+        if (!autoLaunch) GetDlgItem(IDC_EDIT_PORT)->SetFocus();
+        return;
+    }
+    if (sRoot.IsEmpty() || sToken.IsEmpty()) {
         if (!autoLaunch) MessageBox(L"Please configure a valid port, token and root folder.", L"FileServer", MB_ICONERROR);
         else UpdateStatus(L"Status: Configure Server before starting");
         return;
+    }
+    // Read-only root inspection before launching the listener. The V8614
+    // legacy-root guard was previously applied per handshake, making the
+    // server appear online yet reject every client. Offer a separate EMPTY
+    // sibling root, never a destructive or implicit in-place migration.
+    std::string rootError;
+    const auto rootState=fsyn::server_layout_binding::detail::InspectRoot(
+        static_cast<LPCWSTR>(sRoot),rootError);
+    if(rootState==fsyn::server_layout_binding::detail::RootState::Legacy) {
+        if(autoLaunch) {
+            UpdateStatus(L"Status: Legacy ServerRoot – choose a fresh folder and click Start");
+            AppendLog("V8615 start prevented: "+rootError);
+            return;
+        }
+        const auto suggested=fsyn::server_root_suggestion::FirstUnused(
+            std::filesystem::path(static_cast<LPCWSTR>(sRoot)),
+            [](const std::filesystem::path& candidate,bool& readable) {
+                std::error_code ec;
+                const bool exists=std::filesystem::exists(candidate,ec);
+                readable=!ec;
+                return exists;
+            });
+        if(suggested.empty()) {
+            MessageBox(L"Existing ServerRoot cannot be adopted and no new safe folder name could be selected.",
+                       L"ServerRoot configuration",MB_ICONERROR);
+            UpdateStatus(L"Status: Invalid ServerRoot (legacy data)");
+            return;
+        }
+        CStringW prompt;
+        prompt.Format(L"The selected ServerRoot contains old or incompatible data.\n\n"
+            L"Reason: %s\n\n"
+            L"Would you like FileSync to use a separate NEW folder?\n\n%s\n\n"
+            L"Old Data, WAL, SST and metadata will remain UNTOUCHED.\n"
+            L"No old data will be visible in the new root until explicitly migrated.",
+            fsyn::Utf8ToWide(rootError).c_str(),suggested.wstring().c_str());
+        if(MessageBox(prompt,L"Safe ServerRoot recovery",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES) {
+            UpdateStatus(L"Status: Old ServerRoot retained – choose a fresh folder");
+            return;
+        }
+        // Root creation itself is performed by ServerEngine::Start() after
+        // verifying that the parent exists and is not a reparse point.
+        sRoot=suggested.wstring().c_str();
+        GetDlgItem(IDC_EDIT_ROOT)->SetWindowTextW(sRoot);
+        AppendLog("V8615 safe new root selected: "+fsyn::WideToUtf8(static_cast<LPCWSTR>(sRoot)));
+    } else if(rootState==fsyn::server_layout_binding::detail::RootState::Invalid) {
+        CStringW alert=L"Cannot start with this ServerRoot:\n";
+        alert+=fsyn::Utf8ToWide(rootError).c_str();
+        if(!autoLaunch)MessageBox(alert,L"ServerRoot configuration",MB_ICONERROR);
+        UpdateStatus(L"Status: ServerRoot not accessible – check path and permissions");
+        AppendLog("V8615 start prevented: "+rootError);
+        return;
+    }
+    if(std::wstring(static_cast<LPCWSTR>(sRoot))!=loadedTreeRoot_) {
+        LoadStoredHosts();
+        RefreshClientList();
     }
     CStringW clientLimitText, transferLimitText;
     GetDlgItem(IDC_EDIT_MAX_CLIENTS)->GetWindowTextW(clientLimitText);
@@ -511,11 +800,21 @@ void CFServerDlg::BeginSchedule(bool autoLaunch) {
     // When the engine is running, its internal gate must be open 24/7;
     // absolute start/stop is enforced by the UI timer around ServerEngine lifetime.
     fsyn::ServerEngine::Config cfg;
-    cfg.port = static_cast<uint16_t>(_wtoi(sPort));
+    // Also covers automatic recovery choosing a new ServerRoot: never carry
+    // destructive approval from a different directory into a new data store.
+    CheckRetentionRoot();
+    cfg.autoDeleteAfter7Days = IsDlgButtonChecked(IDC_CHECK_RETENTION_7D)==BST_CHECKED;
+    cfg.noResyncDeleted = IsDlgButtonChecked(IDC_CHECK_NO_RESYNC)==BST_CHECKED;
+    cfg.verificationOptionsFromDialog = true;
+    cfg.fastUnchangedEnabled = IsDlgButtonChecked(IDC_CHECK_FAST_UNCHANGED)==BST_CHECKED;
+    cfg.comparisonLogEnabled = IsDlgButtonChecked(IDC_CHECK_COMPARE_LOG)==BST_CHECKED;
+    cfg.port = static_cast<uint16_t>(port);
     cfg.token = CStringA(sToken);
     cfg.serverRootUtf16 = static_cast<LPCWSTR>(sRoot);
+    cfg.skipLogFiles = IsDlgButtonChecked(IDC_CHECK_SKIP_LOG)==BST_CHECKED;
     cfg.extFilterSpec = fsyn::WideToUtf8(static_cast<LPCWSTR>(sFilter));
     cfg.maxClients = maxClients;
+    cfg.hostKeyPolicy = pausedHosts_;
     cfg.maxActiveTransfers = maxTransfers;
     cfg.limitsFromDialog = true; // GUI values win over legacy FILESYNC_MAX_CLIENTS / ACTIVE_TRANSFERS
     cfg.sched.mode = fsyn::SchedMode::Window;
@@ -568,6 +867,10 @@ bool CFServerDlg::StartEngineNow() {
         UpdateStatus(L"Status: Start failed");
         AppendLog("Server failed to start; check port and server log");
         return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(copyExitDispatch_->mutex);
+        copyExitDispatch_->engine = engine_.get();
     }
     running_ = true;
     scheduleWaiting_ = false;
@@ -623,6 +926,10 @@ void CFServerDlg::RequestStop(bool scheduledFinish) {
     running_ = false;
     GetDlgItem(IDC_BTN_STOP)->EnableWindow(FALSE);
     UpdateStatus(scheduledFinish ? L"Status: Scheduled end (stopping...)" : L"Status: Stopping...");
+    {
+        std::lock_guard<std::mutex> lock(copyExitDispatch_->mutex);
+        copyExitDispatch_->engine = nullptr;
+    }
     auto oldEngine = std::move(engine_);
     HWND hwnd = GetSafeHwnd();
     std::thread([engine = std::move(oldEngine), hwnd]() mutable {
@@ -659,6 +966,7 @@ void CFServerDlg::OnClose() {
 }
 
 void CFServerDlg::OnDestroy() {
+    fsyn::win_instance::ServerGuard().DetachWindow(GetSafeHwnd());
     // A pending SMB probe may still be blocked by an offline host. Never let
     // its background thread access the dialog or post to a destroyed window.
     {
@@ -683,7 +991,7 @@ void CFServerDlg::InstallTrayIcon() {
     trayIcon_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     trayIcon_.uCallbackMessage = WM_TRAY_ICON;
     trayIcon_.hIcon = ::LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(trayIcon_.szTip, _countof(trayIcon_.szTip), L"FileServer V8.6.6 - FileSync");
+    wcscpy_s(trayIcon_.szTip, _countof(trayIcon_.szTip), L"FileServer V8.6.22 - FileSync");
     trayInstalled_ = Shell_NotifyIconW(NIM_ADD, &trayIcon_) != FALSE;
     if (trayInstalled_) {
         trayIcon_.uVersion = NOTIFYICON_VERSION_4;
@@ -706,18 +1014,31 @@ void CFServerDlg::ShowMainWindow() {
 }
 
 void CFServerDlg::ExitApplication() {
+    if (exiting_) return;
+    if(copyDialog_) {
+        exitAfterCopyDialog_ = true;
+        copyDialog_->RequestClose();
+        return;
+    }
     exiting_ = true;
+    RemoveTrayIcon(); // no zombie-looking icon while the worker is stopping
+    fsyn::win_instance::ArmExitWatchdog();
     OnClose();
+}
+
+LRESULT CFServerDlg::OnInstanceExit(WPARAM, LPARAM) {
+    ExitApplication();
+    return 0;
 }
 
 void CFServerDlg::ShowTrayMenu() {
     CMenu menu;
     if (!menu.CreatePopupMenu()) return;
-    menu.AppendMenuW(MF_STRING, TRAY_CMD_OPEN, L"Open " L"FileServer");
-    menu.AppendMenuW(MF_STRING, TRAY_CMD_TOGGLE,
+    menu.AppendMenu(MF_STRING, TRAY_CMD_OPEN, L"Open " L"FileServer");
+    menu.AppendMenu(MF_STRING, TRAY_CMD_TOGGLE,
         running_ ? L"Stop sync" : (scheduleWaiting_ ? L"Cancel scheduled start" : L"Start sync"));
-    menu.AppendMenuW(MF_SEPARATOR);
-    menu.AppendMenuW(MF_STRING, TRAY_CMD_EXIT, L"Exit");
+    menu.AppendMenu(MF_SEPARATOR);
+    menu.AppendMenu(MF_STRING, TRAY_CMD_EXIT, L"Exit");
     POINT pt{};
     ::GetCursorPos(&pt);
     SetForegroundWindow();
@@ -742,8 +1063,10 @@ LRESULT CFServerDlg::OnTrayIcon(WPARAM, LPARAM lp) {
 
 LRESULT CFServerDlg::OnTrayStartup(WPARAM, LPARAM) {
     // Hide the window and start synchronization using saved settings.
-    if (trayInstalled_) ShowWindow(SW_HIDE);
+    if (trayInstalled_ && !fsyn::win_instance::ServerGuard().WasReplacement())
+        ShowWindow(SW_HIDE);
     BeginSchedule(true);
+    if (fsyn::win_instance::ServerGuard().WasReplacement()) ShowMainWindow();
     return 0;
 }
 
@@ -755,10 +1078,7 @@ LRESULT CFServerDlg::OnTaskbarCreated(WPARAM, LPARAM) {
 }
 
 void CFServerDlg::AppendLog(const std::string& line) {
-    if (listLog_.GetCount() > 5000) listLog_.DeleteString(0);
-    CStringW w(line.c_str());
-    int idx = listLog_.AddString(w);
-    listLog_.SetTopIndex(idx);
+    listLog_.Append(line);
 }
 
 void CFServerDlg::UpdateStatus(const CString& s) {
@@ -771,11 +1091,8 @@ void CFServerDlg::OnLog(LogLevel, const std::string& line) {
     if (logQueue_.size() >= 10000) logQueue_.pop_front();
     logQueue_.push_back(line);
 }
-void CFServerDlg::OnConnState(ConnStateUi state) {
-    PostMessage(WM_APP_STATE_MSG, (WPARAM)state, 0);
-}
 void CFServerDlg::OnClientListChanged() {
-    PostMessage(WM_APP_CLIENTLIST, 0, 0);
+    clientListDirty_.store(true, std::memory_order_relaxed);
 }
 void CFServerDlg::OnTreeUpdate(const std::string& relPath) {
     // Worker threads enqueue paths; never flood the MFC message queue.
@@ -784,22 +1101,6 @@ void CFServerDlg::OnTreeUpdate(const std::string& relPath) {
     // Timer on the UI thread drains a bounded batch every 250 ms.
 }
 
-// ---------- Handlers UI ----------
-LRESULT CFServerDlg::OnAppLog(WPARAM, LPARAM lp) {
-    CString* p = (CString*)lp;
-    if (p) {
-        AppendLog(std::string(CStringA(*p).GetString()));
-        delete p;
-    }
-    return 0;
-}
-LRESULT CFServerDlg::OnAppState(WPARAM, LPARAM) { return 0; }
-LRESULT CFServerDlg::OnAppClientList(WPARAM, LPARAM) {
-    RefreshClientList();
-    return 0;
-}
-LRESULT CFServerDlg::OnAppTreeUpdate(WPARAM, LPARAM) { return 0; }
-
 void CFServerDlg::OnTimer(UINT_PTR nIDEvent) {
     if (nIDEvent == kTreeTimerId) {
         CheckSchedule();
@@ -807,7 +1108,8 @@ void CFServerDlg::OnTimer(UINT_PTR nIDEvent) {
         // Poll periodically because a session can end without an explicit
         // OnClientListChanged callback. The timer already serves UI batching.
         const ULONGLONG nowMs = ::GetTickCount64();
-        if (nowMs - clientLastPollMs_ >= 1000) {
+        if (clientListDirty_.exchange(false, std::memory_order_relaxed) ||
+            nowMs - clientLastPollMs_ >= 1000) {
             clientLastPollMs_ = nowMs;
             RefreshClientList();
         }
@@ -824,7 +1126,14 @@ void CFServerDlg::OnTimer(UINT_PTR nIDEvent) {
                 logQueue_.pop_front();
             }
         }
-        for (const auto& line : logs) AppendLog(line);
+        listLog_.Append(logs);
+        if(retentionTreeDirty_.exchange(false)) {
+            // Lazy rebuild from disk avoids retaining thousands of stale file
+            // nodes; discard obsolete queued file notifications. New ones
+            // arrive normally after this bounded queue reset.
+            {std::lock_guard<std::mutex> g(treeQueueMu_);treeQueue_.clear();}
+            RebuildTree();
+        }
         std::deque<std::string> batch;
         {
             std::lock_guard<std::mutex> g(treeQueueMu_);
@@ -854,14 +1163,15 @@ void CFServerDlg::RefreshTransferProgress() {
 
     CStringW headline;
     headline.Format(L"Processed: %llu / %llu files (%u%%)",
-        static_cast<unsigned long long>(current.completed),
+        static_cast<unsigned long long>(current.Processed()),
         static_cast<unsigned long long>(current.Total()), current.Percent());
     SetDlgItemText(IDC_STATIC_PROGRESS, headline);
 
     CStringW breakdown;
-    breakdown.Format(L"Updated: %llu   Unchanged: %llu   Active: %llu   Pending: %llu   Failed: %llu",
+    breakdown.Format(L"Updated: %llu  Unchanged: %llu  Skipped: %llu  Active: %llu  Pending: %llu  Failed: %llu",
         static_cast<unsigned long long>(current.updated),
         static_cast<unsigned long long>(current.unchanged),
+        static_cast<unsigned long long>(current.skipped),
         static_cast<unsigned long long>(current.active),
         static_cast<unsigned long long>(current.pending),
         static_cast<unsigned long long>(current.failed));
@@ -869,8 +1179,8 @@ void CFServerDlg::RefreshTransferProgress() {
 }
 
 void CFServerDlg::BuildClientStatusIcons() {
-    // Index: 0 green bright, 1 green dim, 2 red bright, 3 red dim.
-    if (!clientStatusIcons_.Create(16, 16, ILC_COLOR24 | ILC_MASK, 4, 1))
+    // 0/1 check, 2/3 red, 4/5 paused, 6/7 blinking yellow ellipsis.
+    if (!clientStatusIcons_.Create(16, 16, ILC_COLOR24 | ILC_MASK, 8, 1))
         return;
     CClientDC dc(this);
     CDC surface;
@@ -878,9 +1188,12 @@ void CFServerDlg::BuildClientStatusIcons() {
     constexpr COLORREF kTransparent = RGB(255, 0, 255);
     const COLORREF colors[] = {
         RGB(30, 210, 65), RGB(12, 82, 29),
-        RGB(238, 48, 48), RGB(105, 23, 23)
+        RGB(238, 48, 48), RGB(105, 23, 23),
+        RGB(245, 180, 37), RGB(122, 92, 16),
+        RGB(220, 157, 0), RGB(255, 240, 174)
     };
-    for (const auto color : colors) {
+    for (int index=0; index<8; ++index) {
+        const auto color=colors[index];
         CBitmap bitmap;
         if (!bitmap.CreateCompatibleBitmap(&dc, 16, 16)) break;
         CBitmap* oldBitmap = surface.SelectObject(&bitmap);
@@ -889,11 +1202,22 @@ void CFServerDlg::BuildClientStatusIcons() {
         CBrush fill(color);
         CPen* oldPen = surface.SelectObject(&outline);
         CBrush* oldBrush = surface.SelectObject(&fill);
-        surface.Ellipse(2, 2, 14, 14);
+        if(index<2) {
+            CPen check(PS_SOLID,3,RGB(24,160,55));
+            CPen* previous=surface.SelectObject(&check);
+            surface.MoveTo(2,8); surface.LineTo(6,12); surface.LineTo(14,3);
+            surface.SelectObject(previous);
+        } else if(index>=6) {
+            // Three dots, same geometry in both phases, different brightness.
+            CPen dot(PS_SOLID,1,color);
+            CPen* previous=surface.SelectObject(&dot);
+            for(int x=1;x<=11;x+=5) surface.Ellipse(x,6,x+4,10);
+            surface.SelectObject(previous);
+        } else surface.Ellipse(2, 2, 14, 14);
         surface.SelectObject(oldBrush);
         surface.SelectObject(oldPen);
-        clientStatusIcons_.Add(&bitmap, kTransparent);
         surface.SelectObject(oldBitmap);
+        if(clientStatusIcons_.Add(&bitmap, kTransparent)<0) break;
     }
     listClients_.SetImageList(&clientStatusIcons_, LVSIL_SMALL);
 }
@@ -907,63 +1231,717 @@ void CFServerDlg::UpdateClientStatusIcons() {
         item.mask = LVIF_IMAGE;
         item.iItem = static_cast<int>(i);
         item.iSubItem = 0;
-        item.iImage = fsyn::ClientPresence::IconIndex(entries[i].online, clientIconsBright_);
-        listClients_.SetItem(&item);
+        const int desired=fsyn::HostRowIcon(fsyn::HostRowStatus(entries[i].online,
+            pausedHosts_->IsPaused(entries[i].hostKey),entries[i].syncState),clientIconsBright_);
+        if(listClients_.GetItem(&item) && item.iImage!=desired) {
+            item.iImage=desired;
+            listClients_.SetItem(&item);
+        }
+    }
+}
+
+bool CFServerDlg::PersistHostAdminLists() {
+    const BOOL wrotePause=AfxGetApp()->WriteProfileString(L"Server",L"PausedHostKeysV1",
+        fsyn::Utf8ToWide(pausedHosts_->Serialize()).c_str());
+    const BOOL wroteHidden=AfxGetApp()->WriteProfileString(L"Server",L"HiddenHostHistoryV1",
+        fsyn::Utf8ToWide(hiddenHistory_->Serialize()).c_str());
+    return wrotePause && wroteHidden;
+}
+
+void CFServerDlg::UpdateDashboardCounts() {
+    size_t online=0,offline=0,paused=0,warning=0,critical=0,stale=0;
+    const auto now=client_health::NowMs();
+    for(const auto& e:clientPresence_.Entries()) {
+        using client_health::Level;
+        switch(e.health.Status(e.online,now)){
+            case Level::Warning:++warning;break;
+            case Level::Critical:++critical;break;
+            case Level::Stale:++stale;break;
+            default:break;
+        }
+        if(pausedHosts_->IsPaused(e.hostKey)) ++paused;
+        else if(e.online) ++online;
+        else ++offline;
+    }
+    CStringW title;
+    title.Format(L"%llu online  /  %llu offline  /  %llu paused",
+        static_cast<unsigned long long>(online),
+        static_cast<unsigned long long>(offline),
+        static_cast<unsigned long long>(paused));
+    SetDlgItemText(IDC_STATIC_CLIENTS_HEADER,title);
+    const auto sync=clientPresence_.CountSync([&](const std::string& key){return pausedHosts_->IsPaused(key);});
+    title.Format(L"Hosts: %llu | Done: %llu | Not done: %llu (Syncing %llu / Error %llu / Pause %llu / Off %llu) | Health: W %llu / C %llu / Stale %llu",
+        static_cast<unsigned long long>(sync.Total()),static_cast<unsigned long long>(sync.done),
+        static_cast<unsigned long long>(sync.NotDone()),static_cast<unsigned long long>(sync.syncing),
+        static_cast<unsigned long long>(sync.error),static_cast<unsigned long long>(sync.paused),
+        static_cast<unsigned long long>(sync.offline),
+        static_cast<unsigned long long>(warning),static_cast<unsigned long long>(critical),static_cast<unsigned long long>(stale));
+    SetDlgItemText(IDC_STATIC_HOST_SYNC_COUNTS,title);
+    title.Format(treeOverflow_ ? L"Synced folders | %llu IPs | Preview limited" :
+                 L"Synced folders | %llu IPs",
+        static_cast<unsigned long long>(syncedIPs_.size()));
+    SetDlgItemText(IDC_STATIC_TREE_HEADER,title);
+}
+
+void CFServerDlg::UpdateHostActionButtons() {
+    const int row=listClients_.GetNextItem(-1,LVNI_SELECTED);
+    const auto& entries=clientPresence_.Entries();
+    const bool valid=row>=0 && static_cast<size_t>(row)<entries.size();
+    const bool paused=valid && pausedHosts_->IsPaused(entries[static_cast<size_t>(row)].hostKey);
+    GetDlgItem(IDC_BTN_HOST_PAUSE)->EnableWindow(valid);
+    SetDlgItemText(IDC_BTN_HOST_PAUSE, paused?L"Resume":L"Pause");
+    // Delete only historical/offline and unpaused rows; never delete data.
+    GetDlgItem(IDC_BTN_HOST_DELETE)->EnableWindow(valid && !paused &&
+        !entries[static_cast<size_t>(row)].online);
+}
+
+void CFServerDlg::OnBnClickedExeCopy() {
+    if(exiting_ || copyDialog_) return;
+    RefreshClientList();
+    const int selectedRow = listClients_.GetNextItem(-1, LVNI_SELECTED);
+    const auto& entries = clientPresence_.Entries();
+    std::vector<fsyn::exe_copy::Target> targets;
+    targets.reserve(entries.size());
+    size_t initialSelection = static_cast<size_t>(-1);
+    for(size_t i = 0; i < entries.size(); ++i) {
+        const auto& entry = entries[i];
+        auto root = entry.watchRoot;
+        if(root.empty()) {
+            const auto stored = storedHostRoots_.find(fsyn::Utf8ToWide(entry.hostKey));
+            if(stored != storedHostRoots_.end()) root = fsyn::WideToUtf8(stored->second);
+        }
+        targets.push_back(fsyn::exe_copy::MakeTarget(entry.hostKey, entry.ip, root, entry.online));
+        if(selectedRow >= 0 && i == static_cast<size_t>(selectedRow))
+            initialSelection = targets.size() - 1;
+    }
+    if(targets.empty()) {
+        MessageBox(L"No known HostKeys. Connect a Client first so its full Client folder is available.",
+                   L"Client EXE Copy", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    const auto dispatch = copyExitDispatch_;
+    fsyn::exe_copy::ExitRequester requestExit =
+        [dispatch](const fsyn::exe_copy::Target& target,
+                   const fsyn::exe_copy::Record& request, std::wstring& error) {
+            std::lock_guard<std::mutex> lock(dispatch->mutex);
+            if(!dispatch->engine) {
+                error = L"The Server connection is stopped. Start Server and connect this Client to request safe Exit.";
+                return false;
+            }
+            std::string reason;
+            const bool queued = dispatch->engine->RequestClientExitForCopy(
+                target.hostKey, target.ip, target.watchRoot, request, reason);
+            error = fsyn::Utf8ToWide(reason);
+            return queued;
+        };
+    SimpleExeCopyDialog::LiveSnapshot liveSnapshot = [dispatch] {
+        std::lock_guard<std::mutex> lock(dispatch->mutex);
+        return dispatch->engine ? dispatch->engine->ClientListDetails()
+                                : std::vector<fsyn::ClientConnectionInfo>{};
+    };
+    {
+        SimpleExeCopyDialog dialog(std::move(targets), std::move(requestExit),
+                                   std::move(liveSnapshot), initialSelection, this);
+        struct ModalLifetime {
+            SimpleExeCopyDialog** slot;
+            ~ModalLifetime() { *slot = nullptr; }
+        } lifetime{&copyDialog_};
+        copyDialog_ = &dialog;
+        try {
+            dialog.DoModal();
+        } catch(CException* error) {
+            if(error) error->Delete();
+            AppendLog("Client EXE Copy dialog could not finish. Check the Client before retrying.");
+        } catch(...) {
+            AppendLog("Client EXE Copy dialog failed. Check the Client and backup before retrying.");
+        }
+    }
+    // An explicit tray/instance Exit is deferred until the modal worker has
+    // finished its current transaction and joined. The normal exit path then
+    // retains all existing Server cleanup behavior.
+    if(exitAfterCopyDialog_) {
+        exitAfterCopyDialog_ = false;
+        ExitApplication();
+    }
+}
+
+void CFServerDlg::OnClientHealthDraw(NMHDR* pNMHDR,LRESULT* pResult){
+    auto* draw=reinterpret_cast<NMLVCUSTOMDRAW*>(pNMHDR);
+    *pResult=CDRF_DODEFAULT;
+    if (appearance_.HighContrast()) return;
+    switch(draw->nmcd.dwDrawStage){
+    case CDDS_PREPAINT:*pResult=CDRF_NOTIFYITEMDRAW;return;
+    case CDDS_ITEMPREPAINT:*pResult=CDRF_NOTIFYSUBITEMDRAW;return;
+    case CDDS_ITEMPREPAINT|CDDS_SUBITEM:break;
+    default:return;
+    }
+    if(draw->iSubItem!=kHealthColumn)return;
+    const auto row=static_cast<size_t>(draw->nmcd.dwItemSpec);
+    const auto& entries=clientPresence_.Entries();
+    if(row>=entries.size()||row>=displayedClientKeys_.size()||
+       displayedClientKeys_[row]!=fsyn::ClientPresence::Identity(entries[row])||
+       (listClients_.GetItemState(static_cast<int>(row),LVIS_SELECTED)&LVIS_SELECTED))return;
+    const auto& e=entries[row];
+    using client_health::Level;
+    const auto level=e.health.Status(e.online,client_health::NowMs());
+    // Keep sync icons and existing Status/Total columns independent. Only
+    // the Health cell is highlighted; selected rows retain system colors.
+    switch(level){
+        case Level::Critical:draw->clrText=RGB(140,16,16);draw->clrTextBk=RGB(255,220,220);break;
+        case Level::Warning:case Level::Stale:draw->clrText=RGB(111,70,0);draw->clrTextBk=RGB(255,236,160);break;
+        case Level::Ok:draw->clrText=RGB(0,86,38);draw->clrTextBk=RGB(222,244,224);break;
+        default:return;
     }
 }
 
 void CFServerDlg::RefreshClientList() {
-    const std::vector<fsyn::ClientConnectionInfo> live =
-        engine_ ? engine_->ClientListDetails() : std::vector<fsyn::ClientConnectionInfo>{};
-    clientPresence_.ReconcileDetailed(live);
-    const auto& entries = clientPresence_.Entries();
-    // Never DeleteAllItems() here: disconnected IPs must remain visible in red.
-    for (size_t i = 0; i < entries.size(); ++i) {
-        const auto& entry = entries[i];
-        const int row = static_cast<int>(i);
-        const CStringW ip = fsyn::Utf8ToWide(entry.ip).c_str();
-        const CStringW watchRoot = fsyn::Utf8ToWide(entry.watchRoot).c_str();
-        CStringW hostLabel;
-        if (!watchRoot.IsEmpty()) hostLabel.Format(L"%s | %s", static_cast<LPCWSTR>(ip), static_cast<LPCWSTR>(watchRoot));
-        else hostLabel.Format(L"%s | (WatchRoot unavailable)", static_cast<LPCWSTR>(ip));
-        if (row >= listClients_.GetItemCount()) {
-            // Show IP/executable-folder in the Tree immediately on connection,
-            // even before the first data file has been transferred.
-            AddTreePath(entry.hostKey);
-            listClients_.InsertItem(row, hostLabel);
-            listClients_.SetItemText(row, 1, ip);
-            listClients_.SetItemText(row, 2, entry.online ? L"Online" : L"Offline");
-        } else {
-            if (listClients_.GetItemText(row, 0) != hostLabel) listClients_.SetItemText(row, 0, hostLabel);
-            if (listClients_.GetItemText(row, 1) != ip) listClients_.SetItemText(row, 1, ip);
-            const CString expected = entry.online ? L"Online" : L"Offline";
-            if (listClients_.GetItemText(row, 2) != expected) listClients_.SetItemText(row, 2, expected);
+    // TrackPopupMenu runs a nested message loop. Keep its target row stable
+    // until the operator chooses an action; do not reorder mid-menu.
+    if(clientRowsUpdating_ || clientMenuOpen_) return;
+    clientRowsUpdating_=true;
+    const int oldSelected=listClients_.GetNextItem(-1,LVNI_SELECTED);
+    const int oldFocused=listClients_.GetNextItem(-1,LVNI_FOCUSED);
+    const auto oldKey=[&](int row) -> std::string {
+        return row>=0 && static_cast<size_t>(row)<displayedClientKeys_.size()
+            ? displayedClientKeys_[static_cast<size_t>(row)] : std::string{};
+    };
+    const auto selectedKey=oldKey(oldSelected), focusedKey=oldKey(oldFocused);
+    const std::vector<fsyn::ClientConnectionInfo> live = engine_
+        ? engine_->ClientListDetails() : std::vector<fsyn::ClientConnectionInfo>{};
+    bool unhid=false;
+    for(const auto& item:live) {
+        if(hiddenHistory_->IsPaused(item.hostKey)) {
+            hiddenHistory_->SetPaused(item.hostKey,false);
+            unhid=true; // a reconnect deliberately restores the history row
         }
     }
+    if(unhid && !PersistHostAdminLists())
+        AppendLog("WARN: could not persist restored HostKey history; verify Windows registry write permissions");
+    clientPresence_.ReconcileDetailed(live);
+    clientPresence_.SortForDisplay([&](const std::string& key){return pausedHosts_->IsPaused(key);});
+    const auto& entries=clientPresence_.Entries();
+    std::vector<std::string> nextKeys;
+    nextKeys.reserve(entries.size());
+    for(const auto& entry:entries) nextKeys.push_back(fsyn::ClientPresence::Identity(entry));
+    const bool reordered=nextKeys!=displayedClientKeys_;
+    if(reordered) listClients_.SetRedraw(FALSE);
+    bool rebuild=false;
+    for(const auto& entry:entries) {
+        const std::wstring host=fsyn::Utf8ToWide(entry.hostKey);
+        const std::wstring root=fsyn::Utf8ToWide(entry.watchRoot);
+        // An offline historical HostKey may have no WatchRoot. Never replace
+        // an already authenticated Client path with an empty placeholder.
+        if(!fsyn::ui_client_tree::HasClientDrivePath(
+               fsyn::ui_client_tree::RootSegments(entry.ip,root))) continue;
+        const auto found=storedHostRoots_.find(host);
+        if(found==storedHostRoots_.end() || found->second!=root) {
+            storedHostRoots_[host]=root;
+            const auto section=fsyn::ui_host_root_scope::ProfileSection(loadedTreeRoot_);
+            if (!AfxGetApp()->WriteProfileString(section.c_str(),host.c_str(),root.c_str()))
+                AppendLog("WARN: could not persist HostKey Client path for current ServerRoot");
+            rebuild=true;
+        }
+    }
+    if(rebuild) RebuildTree();
+    const auto healthNow=client_health::NowMs();
+    for(size_t i=0;i<entries.size();++i) {
+        const auto& entry=entries[i];
+        const int row=static_cast<int>(i);
+        const CStringW ip=fsyn::Utf8ToWide(entry.ip).c_str();
+        const CStringW watchRoot=fsyn::Utf8ToWide(entry.watchRoot).c_str();
+        CStringW hostLabel;
+        if(!watchRoot.IsEmpty()) hostLabel.Format(L"%s | %s",static_cast<LPCWSTR>(ip),static_cast<LPCWSTR>(watchRoot));
+        else hostLabel.Format(L"%s | (WatchRoot unavailable)",static_cast<LPCWSTR>(ip));
+        const bool paused=pausedHosts_->IsPaused(entry.hostKey);
+        CStringW status;
+        switch(fsyn::HostRowStatus(entry.online,paused,entry.syncState)) {
+            case fsyn::HostRowState::Syncing: status=L"SYNCING"; break;
+            case fsyn::HostRowState::Done: status=L"DONE"; break;
+            case fsyn::HostRowState::Error: status=L"ERROR"; break;
+            case fsyn::HostRowState::Paused: status=entry.online?L"PAUSING":L"PAUSED"; break;
+            default: status=L"OFF"; break;
+        }
+        const CStringW fileProgress=fsyn::Utf8ToWide(entry.files.Label()).c_str();
+        const CStringW queueInfo=fsyn::Utf8ToWide(entry.queue.Label()).c_str();
+        if(row>=listClients_.GetItemCount()) {
+            listClients_.InsertItem(row,hostLabel);
+            listClients_.SetItemText(row,1,ip);
+            listClients_.SetItemText(row,2,status);
+            listClients_.SetItemText(row,3,fileProgress);
+            listClients_.SetItemText(row,4,queueInfo);
+        } else {
+            if(listClients_.GetItemText(row,0)!=hostLabel) listClients_.SetItemText(row,0,hostLabel);
+            if(listClients_.GetItemText(row,1)!=ip) listClients_.SetItemText(row,1,ip);
+            if(listClients_.GetItemText(row,2)!=status) listClients_.SetItemText(row,2,status);
+            if(listClients_.GetItemText(row,3)!=fileProgress) listClients_.SetItemText(row,3,fileProgress);
+            if(listClients_.GetItemText(row,4)!=queueInfo)listClients_.SetItemText(row,4,queueInfo);
+        }
+        const auto& h=entry.health;
+        const auto setHealth=[&](int col,const std::string& value){
+            const CStringW text=fsyn::Utf8ToWide(value).c_str();
+            if(listClients_.GetItemText(row,col)!=text)listClients_.SetItemText(row,col,text);
+        };
+        setHealth(5,h.StatusLabel(entry.online,healthNow));
+        setHealth(6,h.Usage());setHealth(7,h.WalSize());setHealth(8,h.WalPending());setHealth(9,h.DiskFree());
+        setHealth(10,h.Attempts());setHealth(11,h.Reason());
+        const auto hb=HealthHeartbeatLabel(h.heartbeatWallSeconds);
+        if(listClients_.GetItemText(row,12)!=hb)listClients_.SetItemText(row,12,hb);
+        setHealth(13,entry.online&&h.connected?client_health::Snapshot::Duration(h.uptimeSeconds/5*5):"--");
+        setHealth(14,(entry.online&&h.connected?std::to_string(h.rxAgeSeconds/5*5)+"s":std::string("--"))+" / "+h.ReportAge(healthNow));
+    }
+    // The history can shrink after Delete, ServerRoot changes or startup
+    // reconciliation. Do not leave stale ListCtrl rows from the old view.
+    while (listClients_.GetItemCount() > static_cast<int>(entries.size()))
+        listClients_.DeleteItem(listClients_.GetItemCount()-1);
+    displayedClientKeys_.swap(nextKeys);
+    if(reordered) {
+        listClients_.SetItemState(-1,0,LVIS_SELECTED|LVIS_FOCUSED);
+        const int selected=clientPresence_.RowOf(selectedKey);
+        const int focused=clientPresence_.RowOf(focusedKey);
+        if(selected>=0) listClients_.SetItemState(selected,LVIS_SELECTED,LVIS_SELECTED);
+        if(focused>=0) listClients_.SetItemState(focused,LVIS_FOCUSED,LVIS_FOCUSED);
+    }
     UpdateClientStatusIcons();
+    if(reordered) {listClients_.SetRedraw(TRUE);listClients_.Invalidate(FALSE);}
+    clientRowsUpdating_=false;
+    UpdateDashboardCounts();
+    UpdateHostActionButtons();
+}
+
+// Each node stores its REAL ServerRoot-relative path separately from the
+// visual (client-original) tree. Never pass D: display text to PathSanitizer.
+void CFServerDlg::MarkExpandable(HTREEITEM node) {
+    if(!node) return;
+    TVITEMW item{};
+    item.mask=TVIF_CHILDREN;
+    item.hItem=node;
+    item.cChildren=1; // lazy: do not enumerate huge server directories yet
+    treeFiles_.SetItem(&item);
+}
+
+HTREEITEM CFServerDlg::TreeNode(const std::vector<std::wstring>& visible,
+                               const std::wstring& storage,bool expandable) {
+    if(visible.empty() || !treeRoot_) return nullptr;
+    std::wstring key;
+    HTREEITEM node=treeRoot_;
+    for(size_t i=0;i<visible.size();++i) {
+        if(!key.empty()) key+=L"\\";
+        key+=visible[i];
+        auto it=treeNodeCache_.find(key);
+        if(it!=treeNodeCache_.end()) node=it->second;
+        else {
+            if(treeNodeCache_.size()>=kMaxUiTreeNodes) {
+                treeOverflow_=true;
+                return nullptr;
+            }
+            node=treeFiles_.InsertItem(visible[i].c_str(),node);
+            if(!node) return nullptr;
+            treeNodeCache_.emplace(key,node);
+            treeDisplayPaths_[node]=key;
+        }
+    }
+    if(!storage.empty()) treeStoragePaths_[node]=storage;
+    if(expandable) MarkExpandable(node);
+    return node;
+}
+
+// The UI display root is Client WatchRoot, while data on disk is now
+// ServerRoot\IP\Drive\WatchRoot and Metadata mirrors that physical root.
+// Read durable binding when available; fallback to legacy physical layout
+// only for unmigrated historical entries (never invent a new data path).
+static std::wstring UiPhysicalRootForHost(const std::wstring& serverRoot,
+                                         const std::wstring& hostKey,
+                                         const std::wstring& watchRoot) {
+    const auto cut=hostKey.find(L'\\');
+    if(cut==std::wstring::npos) return hostKey;
+    const std::string ip=fsyn::WideToUtf8(hostKey.substr(0,cut));
+    const std::string exe=fsyn::WideToUtf8(hostKey.substr(cut+1));
+    std::wstring stored,fromClient,expected;
+    const auto binding=fsyn::server_layout_binding::BindingPath(serverRoot,ip,exe);
+    if(fsyn::server_layout_binding::Read(binding,stored,fromClient) &&
+       fsyn::server_data_layout::DataRelative(ip,fromClient,expected) &&
+       fsyn::server_layout_binding::EqualPath(expected,stored) &&
+       fsyn::server_layout_binding::EqualPath(watchRoot,fromClient)) return expected;
+    // A binding is required for active mirrored layouts. No guessed path.
+    std::error_code ec;
+    if(std::filesystem::exists(std::filesystem::path(serverRoot)/L".fsync_state"/
+        L"layout_v8614"/L"ACTIVE_V8614",ec) || ec) return {};
+    return hostKey;
+}
+
+void CFServerDlg::AddHostTreeRoute(const std::wstring& hostKey,
+                                  const std::wstring& watchRoot) {
+    std::wstring key;
+    std::vector<std::wstring> tail;
+    if(!fsyn::ui_client_tree::SplitStoragePath(hostKey,key,tail) || !tail.empty()) return;
+    const auto slash=hostKey.find(L'\\');
+    const std::string ip=fsyn::WideToUtf8(hostKey.substr(0,slash));
+    if(fsyn::log_folder::ExcludedDirectory(watchRoot)) return;
+    const auto visible=fsyn::ui_client_tree::RootSegments(ip,watchRoot);
+    if(visible.empty()) return;
+    const std::wstring physicalRoot=UiPhysicalRootForHost(loadedTreeRoot_,hostKey,watchRoot);
+    // Always expose the real ServerRoot\IP folder on double-click.  When
+    // the source path is unknown (old/offline HostKeys), do NOT show an extra
+    // IP\ExeFolder sibling next to the true IP\D:\... route.
+    TreeNode({visible[0]},visible[0],false);
+    if(physicalRoot.empty() || !fsyn::ui_client_tree::HasClientDrivePath(visible)) return;
+    const auto route=fsyn::ui_mirrored_tree::Make(ip,watchRoot,physicalRoot);
+    for(size_t i=1;i<visible.size();++i) {
+        std::vector<std::wstring> prefix(visible.begin(),visible.begin()+i+1);
+        // D: is displayed, but D is the actual on-disk folder. Every
+        // intermediate node maps EXACTLY to its real physical directory.
+        const std::wstring mapped=i<route.storage.size()?route.storage[i]:
+                                  (i+1==visible.size()?physicalRoot:L"");
+        TreeNode(prefix,mapped,i+1==visible.size());
+    }
+}
+
+void CFServerDlg::RebuildTree() {
+    treeFiles_.SetRedraw(FALSE);
+    treeFiles_.DeleteAllItems();
+    treeRoot_=treeFiles_.InsertItem(L"Clients");
+    treeNodeCache_.clear();treeStoragePaths_.clear();
+    treeDisplayPaths_.clear();treeScanned_.clear();treeOverflow_=false;
+    // Include on-disk historical HostKeys even when omitted from the Hosts list.
+    for(const auto& route:storedHostRoots_) AddHostTreeRoute(route.first,route.second);
+    treeFiles_.Expand(treeRoot_,TVE_EXPAND);
+    treeFiles_.SetRedraw(TRUE);
+    treeFiles_.Invalidate(FALSE);
 }
 
 void CFServerDlg::AddTreePath(const std::string& relPath) {
-    if (!treeRoot_) return;
-    CStringW full(fsyn::Utf8ToWide(relPath).c_str());
-    int start = 0;
-    HTREEITEM parent = treeRoot_;
-    std::wstring key;
-    while (start < full.GetLength()) {
-        int slash = full.Find(L'\\', start);
-        CStringW seg = slash < 0 ? full.Mid(start) : full.Mid(start, slash - start);
-        if (seg.IsEmpty()) break;
-        if (!key.empty()) key += L"\\";
-        key += static_cast<LPCWSTR>(seg);
-        auto it = treeNodeCache_.find(key);
-        if (it != treeNodeCache_.end()) parent = it->second;
-        else {
-            parent = treeFiles_.InsertItem(seg, parent);
-            treeNodeCache_.emplace(key, parent);
-        }
-        if (slash < 0) break;
-        start = slash + 1;
+    const std::wstring physical=fsyn::Utf8ToWide(relPath);
+    std::wstring host;
+    std::vector<std::wstring> tail;
+    if(!fsyn::ui_client_tree::SplitStoragePath(physical,host,tail)) return;
+    // The first two components are a logical HostKey, not a source path.
+    for(size_t i=0;i+1<tail.size();++i)
+        if(fsyn::log_folder::DirectoryName(tail[i])) return;
+    auto it=storedHostRoots_.find(host);
+    if(it==storedHostRoots_.end()) {
+        // A race between HELLO and the UI poll is possible; use safe fallback.
+        storedHostRoots_[host]=L"";
+        AddHostTreeRoute(host,L"");
+        it=storedHostRoots_.find(host);
     }
+    const auto sep=host.find(L'\\');
+    auto visible=fsyn::ui_client_tree::RootSegments(
+        fsyn::WideToUtf8(host.substr(0,sep)),it->second);
+    if(visible.empty()) return;
+    AddHostTreeRoute(host,it->second);
+    // A completed file counts towards Synced IPs even if an offline HostKey
+    // has no known WatchRoot. Do not invent an IP\ExeFolder subtree for it.
+    if(!tail.empty() && syncedIPs_.insert(visible[0]).second) UpdateDashboardCounts();
+    if(!fsyn::ui_client_tree::HasClientDrivePath(visible) ||
+        fsyn::log_folder::ExcludedDirectory(it->second)) return;
+    std::wstring current=UiPhysicalRootForHost(loadedTreeRoot_,host,it->second);
+    if(current.empty())return;
+    for(size_t i=0;i<tail.size();++i) {
+        visible.push_back(tail[i]);
+        current+=L"\\"+tail[i];
+        if(!TreeNode(visible,current,i+1<tail.size())) break;
+    }
+}
+
+void CFServerDlg::LoadStoredHosts() {
+    CStringW root;
+    GetDlgItem(IDC_EDIT_ROOT)->GetWindowTextW(root);
+    loadedTreeRoot_=static_cast<LPCWSTR>(root);
+    storedHostRoots_.clear();syncedIPs_.clear();clientPresence_.Clear();
+    displayedClientKeys_.clear();
+    listClients_.DeleteAllItems();
+    {
+        std::lock_guard<std::mutex> lock(treeQueueMu_);
+        treeQueue_.clear();
+    }
+    const std::filesystem::path base(static_cast<LPCWSTR>(root));
+    std::error_code ec;
+    if(!std::filesystem::is_directory(base,ec)) {
+        RebuildTree();UpdateDashboardCounts();return;
+    }
+    const auto stateRoot=base/L".fsync_state";
+    const auto layoutRoot=stateRoot/L"layout_v8614";
+    const bool isV8614=std::filesystem::exists(layoutRoot/L"ACTIVE_V8614",ec) && !ec;
+    ec.clear();
+    const auto profileSection=fsyn::ui_host_root_scope::ProfileSection(loadedTreeRoot_);
+    const CStringW oldRoot=AfxGetApp()->GetProfileString(L"Server",L"Root",L"");
+    const bool migrateLegacy=AfxGetApp()->GetProfileInt(
+        L"Server",L"HostRootsScopedMigrationV8612",0)==0 &&
+        fsyn::instance_identity::NormalizeDirectory(loadedTreeRoot_)==
+        fsyn::instance_identity::NormalizeDirectory(static_cast<LPCWSTR>(oldRoot));
+    // Host identity must come from its PRIVATE metadata directory or its
+    // V8613 durable binding, not from the first physical folder under IP.
+    // Otherwise IP\\Project and IP\\Release would be misread as two HostKeys.
+    // Case-fold for deduplication: old metadata index directories are often
+    // lowercased while authenticated HostKeys retain their original casing.
+    // Prefer the binding's original-case HostKey when it exists.
+    std::map<std::wstring,std::pair<std::wstring,std::wstring>> hosts;
+    const auto add=[&](const std::wstring& ip,const std::wstring& exe,bool fromBinding) {
+        if(!fsyn::ui_path::IsIpv4(fsyn::WideToUtf8(ip)) ||
+           !fsyn::ui_tree::IsSafeComponent(exe)) return;
+        const std::wstring host=ip+L"\\"+exe;
+        const auto canonical=fsyn::server_data_layout::NormalizeComparable(host);
+        auto it=hosts.find(canonical);
+        if(it==hosts.end()) {
+            if(hosts.size()<4096) hosts.emplace(canonical,std::make_pair(host,ip));
+        } else if(fromBinding) it->second.first=host;
+    };
+    // The mirrored state root now contains IP/D/ClientPath. Scanning its
+    // first child as an executable-folder HostKey would misidentify "D" as
+    // a Client. V8.6.14 HostKeys MUST come from the durable bindings.
+    if(!isV8614 && std::filesystem::is_directory(stateRoot,ec)) {
+        for(std::filesystem::directory_iterator it(stateRoot,
+            std::filesystem::directory_options::skip_permission_denied,ec),end;
+            it!=end&&!ec;it.increment(ec)) {
+            if(!it->is_directory(ec) || it->is_symlink(ec)) {ec.clear();continue;}
+            const auto ip=it->path().filename().wstring();
+            if(!fsyn::ui_path::IsIpv4(fsyn::WideToUtf8(ip)))continue;
+            for(std::filesystem::directory_iterator jt(it->path(),
+                std::filesystem::directory_options::skip_permission_denied,ec),jEnd;
+                jt!=jEnd&&!ec;jt.increment(ec)) {
+                if(jt->is_directory(ec) && !jt->is_symlink(ec))
+                    add(ip,jt->path().filename().wstring(),false);
+                ec.clear();
+            }
+            ec.clear();
+        }
+    }
+    ec.clear();
+    if(std::filesystem::is_directory(layoutRoot,ec)) {
+        for(std::filesystem::directory_iterator it(layoutRoot,
+            std::filesystem::directory_options::skip_permission_denied,ec),end;
+            it!=end&&!ec;it.increment(ec)) {
+            if(!it->is_directory(ec) || it->is_symlink(ec)) {ec.clear();continue;}
+            const auto ip=it->path().filename().wstring();
+            if(!fsyn::ui_path::IsIpv4(fsyn::WideToUtf8(ip)))continue;
+            for(std::filesystem::directory_iterator jt(it->path(),
+                std::filesystem::directory_options::skip_permission_denied,ec),jEnd;
+                jt!=jEnd&&!ec;jt.increment(ec)) {
+                if(jt->is_regular_file(ec) && fsyn::server_layout_binding::EqualPath(jt->path().extension().wstring(),L".binding"))
+                    add(ip,jt->path().stem().wstring(),true);
+                ec.clear();
+            }
+            ec.clear();
+        }
+    }
+    // An empty/old server without private metadata still has historical
+    // HostKey directories. Treat only names known from the profile as old
+    // HostKeys, never blindly enumerate arbitrary physical subdirectories.
+    for(const auto& entry:hosts) {
+        const auto& hostKey=entry.second.first;
+        const auto& ip=entry.second.second;
+        const auto cut=hostKey.find(L'\\');
+        const auto exe=hostKey.substr(cut+1);
+        CStringW source=AfxGetApp()->GetProfileString(profileSection.c_str(),hostKey.c_str(),L"");
+        std::wstring physical=hostKey;
+        std::wstring boundPath,boundWatchRoot,expected;
+        const std::string ip8=fsyn::WideToUtf8(ip),exe8=fsyn::WideToUtf8(exe);
+        const auto binding=fsyn::server_layout_binding::BindingPath(loadedTreeRoot_,ip8,exe8);
+        if(fsyn::server_layout_binding::Read(binding,boundPath,boundWatchRoot) &&
+           fsyn::server_data_layout::DataRelative(ip8,boundWatchRoot,expected) &&
+           fsyn::server_layout_binding::EqualPath(boundPath,expected)) {
+            source=boundWatchRoot.c_str();physical=boundPath;
+        } else if(isV8614) {
+            // A damaged registry must not route a Tree node via stale profile data.
+            source=L"";
+            physical.clear();
+        } else if(source.IsEmpty()&&migrateLegacy) {
+            const CStringW old=AfxGetApp()->GetProfileString(L"HostRoots",hostKey.c_str(),L"");
+            if(fsyn::ui_client_tree::HasClientDrivePath(
+                fsyn::ui_client_tree::RootSegments(ip8,static_cast<LPCWSTR>(old)))) {
+                source=old;
+                AfxGetApp()->WriteProfileString(profileSection.c_str(),hostKey.c_str(),source);
+            }
+        }
+        if(!fsyn::ui_client_tree::HasClientDrivePath(
+            fsyn::ui_client_tree::RootSegments(ip8,static_cast<LPCWSTR>(source)))) source=L"";
+        storedHostRoots_[hostKey]=static_cast<LPCWSTR>(source);
+        if(!hiddenHistory_->IsPaused(fsyn::WideToUtf8(hostKey)))
+            clientPresence_.RememberOffline(fsyn::WideToUtf8(hostKey),ip8,
+                fsyn::WideToUtf8(static_cast<LPCWSTR>(source)));
+        // Count IPs with physical data; do NOT count metadata-only directories.
+        const auto dataDir=base/physical;
+        ec.clear();
+        if(!physical.empty() && std::filesystem::is_directory(dataDir,ec) && !std::filesystem::is_symlink(dataDir,ec)) {
+            WIN32_FIND_DATAW fd{};
+            HANDLE handle=FindFirstFileW((dataDir/L"*").wstring().c_str(),&fd);
+            if(handle!=INVALID_HANDLE_VALUE) {
+                do {
+                    if(wcscmp(fd.cFileName,L".") && wcscmp(fd.cFileName,L"..") &&
+                       !(fd.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)) {
+                        syncedIPs_.insert(ip);break;
+                    }
+                }while(FindNextFileW(handle,&fd));
+                FindClose(handle);
+            }
+        }
+    }
+    if(migrateLegacy && !AfxGetApp()->WriteProfileInt(
+        L"Server",L"HostRootsScopedMigrationV8612",1))
+        AppendLog("WARN: could not save legacy HostRoots profile migration marker");
+    RebuildTree();UpdateDashboardCounts();
+}
+void CFServerDlg::OnTreeItemExpanding(NMHDR* hdr,LRESULT* result) {
+    *result=0;
+    const auto* event=reinterpret_cast<NMTREEVIEWW*>(hdr);
+    if(!event || event->action!=TVE_EXPAND) return;
+    const HTREEITEM node=event->itemNew.hItem;
+    if (!node) return;
+    const auto it=treeStoragePaths_.find(node);
+    // The Clients root and IP nodes are VIRTUAL. Even though IP maps to a
+    // real ServerRoot\IP folder for double-click, scanning it would create
+    // physical HostKey siblings beside the virtual D: drive (screenshot bug).
+    if (!fsyn::ui_tree_scan::ShouldEnumerate(
+            node==treeRoot_, treeFiles_.GetParentItem(node)==treeRoot_,
+            it!=treeStoragePaths_.end() && !it->second.empty())) return;
+    if (!treeScanned_.insert(node).second) return;
+    CStringW rawRoot;
+    GetDlgItem(IDC_EDIT_ROOT)->GetWindowTextW(rawRoot);
+    const std::wstring serverRoot=(running_||scheduleWaiting_)
+        ?rootUtf16_:std::wstring(static_cast<LPCWSTR>(rawRoot));
+    std::wstring folder;
+    if(!fsyn::PathSanitizer::Validate(serverRoot,
+        fsyn::WideToUtf8(it->second),folder)) return;
+    DWORD attrs=GetFileAttributesW(folder.c_str());
+    if(attrs==INVALID_FILE_ATTRIBUTES || !(attrs&FILE_ATTRIBUTE_DIRECTORY) ||
+       (attrs&FILE_ATTRIBUTE_REPARSE_POINT)) return;
+    const std::wstring parentStorage=it->second;
+    if(fsyn::log_folder::ExcludedDirectory(parentStorage)) return;
+    const auto visual=treeDisplayPaths_.find(node);
+    if(visual==treeDisplayPaths_.end()) return;
+    std::vector<std::wstring> prefix;
+    std::wstring path=visual->second;
+    size_t start=0;
+    while(start<path.size()) {
+        size_t end=path.find(L'\\',start);
+        if(end==std::wstring::npos) end=path.size();
+        prefix.push_back(path.substr(start,end-start));
+        start=end+1;
+    }
+    // Enumerate only one expanded folder, never recursively traverse millions
+    // of files. Use Explorer for directories with >2000 entries.
+    WIN32_FIND_DATAW found{};
+    const auto search=folder+L"\\*";
+    HANDLE handle=FindFirstFileW(search.c_str(),&found);
+    if(handle==INVALID_HANDLE_VALUE) return;
+    size_t loaded=0;
+    do {
+        const std::wstring name(found.cFileName);
+        if(name==L"."||name==L".." ||
+           (name.size()>=10 && name.find(L".fsync.")!=std::wstring::npos) ||
+           !fsyn::ui_tree::IsSafeComponent(name) ||
+           (found.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        if((found.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) &&
+           fsyn::log_folder::DirectoryName(name)) continue;
+        if(!(found.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) &&
+           fsyn::log_folder::ExcludedFile(name)) continue;
+        if(loaded++>=2000) {
+            treeFiles_.InsertItem(L"[More entries: double-click folder to open Explorer]",node);
+            break;
+        }
+        auto components=prefix;
+        components.push_back(name);
+        const bool isDir=(found.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
+        if(!TreeNode(components,parentStorage+L"\\"+name,isDir)) {
+            treeFiles_.InsertItem(L"[Tree limit reached - open folder in Explorer]",node);
+            break;
+        }
+    } while(FindNextFileW(handle,&found));
+    FindClose(handle);
+}
+
+void CFServerDlg::OnSelChangeClients(NMHDR*,LRESULT* result) {
+    *result=0;
+    if(!clientRowsUpdating_) UpdateHostActionButtons();
+}
+
+void CFServerDlg::OnBnClickedHostPause() {
+    const int row=listClients_.GetNextItem(-1,LVNI_SELECTED);
+    const auto& entries=clientPresence_.Entries();
+    if(row<0 || static_cast<size_t>(row)>=entries.size()) return;
+    const auto entry=entries[static_cast<size_t>(row)];
+    const bool newPaused=!pausedHosts_->IsPaused(entry.hostKey);
+    CStringW question;
+    question.Format(newPaused
+        ?L"Pause synchronization for this HostKey?\n\n%s\n\nActive session will stop; existing Server files stay untouched."
+        :L"Resume synchronization for this HostKey?\n\n%s\n\nClient can reconnect automatically.",
+        fsyn::Utf8ToWide(entry.ip+" | "+entry.watchRoot).c_str());
+    if(MessageBox(question,L"Confirm HostKey policy",MB_YESNO|MB_ICONQUESTION)!=IDYES) return;
+    if(!pausedHosts_->SetPaused(entry.hostKey,newPaused)) return;
+    if(!PersistHostAdminLists()) {
+        pausedHosts_->SetPaused(entry.hostKey,!newPaused);
+        PersistHostAdminLists(); // best-effort restore former persistent state
+        MessageBox(L"Could not save the HostKey pause policy. The change was cancelled."
+                   L" Check Registry permissions for FileSync.",
+                   L"Cannot persist HostKey policy",MB_ICONERROR);
+        RefreshClientList();
+        return;
+    }
+    AppendLog(std::string(newPaused?"Operator PAUSED HostKey ":"Operator RESUMED HostKey ")+entry.hostKey);
+    RefreshClientList();
+}
+
+void CFServerDlg::OnBnClickedHostDelete() {
+    const int row=listClients_.GetNextItem(-1,LVNI_SELECTED);
+    const auto& entries=clientPresence_.Entries();
+    if(row<0 || static_cast<size_t>(row)>=entries.size()) return;
+    const auto entry=entries[static_cast<size_t>(row)];
+    if(entry.online || pausedHosts_->IsPaused(entry.hostKey)) {
+        MessageBox(L"Only offline, non-paused history may be removed. Pause/Resume first as appropriate.",
+                   L"Delete HostKey history",MB_ICONINFORMATION);
+        return;
+    }
+    CStringW message;
+    message.Format(L"Remove this OFFLINE HostKey from the history list?\n\n%s\n\n"
+        L"The Server's synchronized files and metadata will NOT be deleted. "
+        L"If the Client reconnects, it will reappear.",fsyn::Utf8ToWide(entry.ip+" | "+entry.watchRoot).c_str());
+    if(MessageBox(message,L"Delete HostKey history",MB_YESNO|MB_ICONWARNING)!=IDYES) return;
+    // The confirmation dialog pumps messages; the original row can move or
+    // reconnect. Revalidate by identity, never by the saved row number.
+    RefreshClientList();
+    const int current=clientPresence_.RowOf(fsyn::ClientPresence::Identity(entry));
+    if(current<0 || clientPresence_.Entries()[static_cast<size_t>(current)].online ||
+       pausedHosts_->IsPaused(entry.hostKey)) return;
+    hiddenHistory_->SetPaused(entry.hostKey,true); // hide across restarts only
+    if(!PersistHostAdminLists()) {
+        hiddenHistory_->SetPaused(entry.hostKey,false);
+        PersistHostAdminLists();
+        MessageBox(L"Cannot persist hidden history; delete was cancelled.",
+                   L"Cannot delete HostKey history",MB_ICONERROR);
+        return;
+    }
+    clientPresence_.Forget(entry.hostKey,entry.ip);
+    AppendLog("Operator removed OFFLINE HostKey history (data kept): "+entry.hostKey);
+    RefreshClientList();
+}
+
+void CFServerDlg::OnRClickClients(NMHDR*,LRESULT* result) {
+    *result=0;
+    POINT pt{};GetCursorPos(&pt);
+    CPoint local(pt);listClients_.ScreenToClient(&local);
+    LVHITTESTINFO hit{};hit.pt=local;
+    const int row=listClients_.SubItemHitTest(&hit);
+    if(row<0 || static_cast<size_t>(row)>=clientPresence_.Entries().size()) return;
+    listClients_.SetItemState(row,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+    const auto& entry=clientPresence_.Entries()[static_cast<size_t>(row)];
+    const bool paused=pausedHosts_->IsPaused(entry.hostKey);
+    const auto target=fsyn::ClientPresence::Identity(entry);
+    const auto menuRoot=loadedTreeRoot_;
+    CMenu menu;menu.CreatePopupMenu();
+    menu.AppendMenu(MF_STRING,5001,paused?L"Resume synchronization":L"Pause synchronization");
+    menu.AppendMenu(MF_STRING | ((entry.online||paused)?MF_GRAYED:0),5002,
+                     L"Delete OFFLINE history (keep data)");
+    clientMenuOpen_=true;
+    const UINT command=menu.TrackPopupMenu(TPM_LEFTALIGN|TPM_RETURNCMD|TPM_RIGHTBUTTON,
+        pt.x,pt.y,this);
+    clientMenuOpen_=false;
+    RefreshClientList();
+    if(!command || menuRoot!=loadedTreeRoot_) return;
+    const int current=clientPresence_.RowOf(target);
+    if(current<0) return;
+    listClients_.SetItemState(current,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+    if(command==5001) OnBnClickedHostPause();
+    else if(command==5002) OnBnClickedHostDelete();
 }
 
 namespace {
@@ -1139,15 +2117,22 @@ void CFServerDlg::OnNmDblClickTree(NMHDR*, LRESULT* pResult) {
     HTREEITEM node = treeFiles_.HitTest(CPoint(cursor), &flags);
     if (!node || node == treeRoot_ || !(flags & TVHT_ONITEM)) return;
 
-    // Tree shows ServerRoot\IP\ExeFolder\... (NOT the remote Client's
-    // WatchRoot). A double-click on an IP must open ServerRoot\IP locally.
-    // The HostKey list retains its separate remote SMB action.
-    std::vector<std::wstring> segments;
-    for (HTREEITEM walk = node; walk && walk != treeRoot_; walk = treeFiles_.GetParentItem(walk))
-        segments.push_back(static_cast<LPCWSTR>(treeFiles_.GetItemText(walk)));
-    std::reverse(segments.begin(), segments.end());
-
+    // The visible path contains the Client's original drive (e.g. D:),
+    // which is not a valid ServerRoot component. Look up the separately
+    // maintained physical mapping; never build filesystem paths from labels.
+    // NEVER open the closest parent when a node has no physical mapping:
+    // that incorrectly opens IP/D for every deeper Client folder.
     std::wstring relative;
+    const auto mapped=treeStoragePaths_.find(node);
+    if(mapped!=treeStoragePaths_.end()) relative=mapped->second;
+    std::vector<std::wstring> segments;
+    size_t cursorPosition=0;
+    while(cursorPosition<relative.size()) {
+        size_t end=relative.find(L'\\',cursorPosition);
+        if(end==std::wstring::npos) end=relative.size();
+        segments.push_back(relative.substr(cursorPosition,end-cursorPosition));
+        cursorPosition=end+1;
+    }
     if (!fsyn::ui_tree::BuildServerRelativePath(segments, relative)) {
         MessageBox(L"Invalid Server Tree path; folder was not opened.",
                    L"Open Server data folder", MB_ICONWARNING);

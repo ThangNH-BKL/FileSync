@@ -1,0 +1,21 @@
+PASS CH33 fixed-size endian codec, truncation/oversize, invalid flags/reason/reserved/limits, disabled and unknown
+PASS 69/70/89/90 percent byte/count boundaries, disk reserve, actual pressure, recovery, overflow safety
+PASS immediate, periodic 60s, rate-limited 5s changes, one hour active data, true RX timeout
+PASS 300 HostKeys, no mixed sessions, stale/offline/last-known, legacy client and invalid report isolation
+PASS background WAL volume sample and 10000 cached status reads
+PASS v13 optional heartbeat only; strict fixed 64-byte CH33 payload, no new command
+PASS report after authenticated handshake, independent of active transfers
+PASS 60s steady, 5s state changes; no per-file reporting
+PASS cached WAL counters no disk operations on heartbeat
+PASS sample actor once per minute, filesystem space before acquiring mutex
+PASS free-space guard unchanged and measured actual WAL drive
+PASS optional telemetry accepts empty heartbeat, invalid payload ignored, ACK unchanged
+PASS server receives and publishes only per authenticated session
+PASS actual server clock and server RX activity, not client clock
+PASS reconnect attempts reset each Start and capture first cause
+PASS no change to transfer/commit/lease or heartbeat timeout
+PASS per-host isolation, offline last-known, fresh session replaces old values
+PASS all seven requested metrics plus count/disk reserve/age, summary and visible warning
+PASS no popup, data write or forced disconnect in telemetry observer
+PASS native tests registered in existing test source
+PASS Visual Studio project XML (not native build)

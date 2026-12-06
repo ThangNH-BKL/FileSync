@@ -1,0 +1,43 @@
+PASS g++ Win32 declaration-only syntax
+PASS clang++ Win32 declaration-only syntax
+PASS V8.6.9 retry wire message preserved in v10
+PASS V8.6.9 stable deferred sync retained
+PASS HostKey live policy shared between dialog and session
+PASS Pause gate after authentication and before HELLO_ACK
+PASS Paused host uses retryable error, not permanent AuthFail
+PASS Pause checked during session and before file commit
+PASS Persistent operator pause and hidden history
+PASS Pausing state is not represented as already offline
+PASS Right click and two visible admin buttons
+PASS Delete history operation does not delete files
+PASS Delete limited to offline unpaused history
+PASS UI count of online offline paused and synced IP
+PASS Original Client drive path display
+PASS Virtual tree maps to physical Server paths independently
+PASS Lazy directory expansion bounded per opened folder
+PASS Root switch resets old HostKey list
+PASS No log publisher or producer rotation features
+PASS Original Safe Deferred Sync remains intact
+PASS V8.6.10 static source audit (not a Windows MFC build)
+PASS V8.6.11 source audit: unique Client drive-tree, safe IP fallback, unchanged protocol and server data layout
+PASS V8.6.12 server UI label
+PASS V8.6.12 client UI label
+PASS IP Tree virtualization before disk enumeration
+PASS ServerRoot-scoped cached HostRoots avoid cross-root phantom paths
+PASS Tree clears nodes and storage cache each reload
+PASS HostKey list removes stale rows
+PASS Client 9000 -> 9797 migration
+PASS Server unchanged port settings
+PASS Separate machine-wide Server and Client-by-dir guards
+PASS Server startup guard before dialog
+PASS Client startup guard before dialog
+PASS Guard window identity on both dialogs
+PASS Guard window cleanup on both dialogs
+PASS Both apps process replacement messages
+PASS Both tray Exit starts watchdog and normal Stop
+PASS Informed consent before bounded forced exit
+PASS Watchdog terminates THIS process, not all background apps
+PASS Mutex abandons/crash recovery
+PASS No publisher or log rotation
+PASS Protocol v10 (explicit retention ACK)
+V8.6.13 no-drive layout checks are obsolete. Run Validation/Check-V8614-Source.py.

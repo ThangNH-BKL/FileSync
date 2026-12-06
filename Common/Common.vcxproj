@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|x64">
@@ -36,6 +36,8 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
       <WarningLevel>Level4</WarningLevel>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <DebugInformationFormat>OldStyle</DebugInformationFormat>
       <SDLCheck>true</SDLCheck>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
@@ -48,6 +50,8 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
       <WarningLevel>Level4</WarningLevel>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <DebugInformationFormat>OldStyle</DebugInformationFormat>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
@@ -74,6 +78,8 @@
     <ClInclude Include="FileVersionStore.h" />
     <ClInclude Include="ShardedBaselineIndex.h" />
     <ClInclude Include="DurableEventLog.h" />
+    <ClInclude Include="SegmentedEventLog.h" />
+    <ClInclude Include="ClientHealth.h" />
     <ClInclude Include="UsnJournalGuard.h" />
     <ClInclude Include="DiskBaselineLookup.h" />
     <ClInclude Include="DurableWalGroupCommit.h" />
@@ -83,13 +89,25 @@
     <ClInclude Include="DiskSnapshotSpool.h" />
     <ClInclude Include="V5Wire.h" />
     <ClInclude Include="Protocol.h" />
+    <ClInclude Include="DefaultTokenPolicy.h" />
     <ClInclude Include="FrameCodec.h" />
+    <ClInclude Include="SessionActivity.h" />
     <ClInclude Include="Crypto.h" />
     <ClInclude Include="Util.h" />
+    <ClInclude Include="CompactSyncLog.h" />
     <ClInclude Include="Logger.h" />
     <ClInclude Include="PathSanitizer.h" />
     <ClInclude Include="FileIo.h" />
     <ClInclude Include="ExtensionFilter.h" />
+    <ClInclude Include="LogFolderPolicy.h" />
+    <ClInclude Include="ClientReportPolicy.h" />
+    <ClInclude Include="RetentionPolicy.h" />
+    <ClInclude Include="RetentionHistory.h" />
+    <ClInclude Include="FastUnchangedPolicy.h" />
+    <ClInclude Include="VerificationBenchmark.h" />
+    <ClInclude Include="FastUnchangedFile.h" />
+    <ClInclude Include="VerifiedUnchangedIndex.h" />
+    <ClInclude Include="ServerRetention.h" />
     <ClInclude Include="DeltaSync.h" />
     <ClInclude Include="Scheduler.h" />
     <ClInclude Include="Callbacks.h" />
@@ -98,7 +116,23 @@
     <ClInclude Include="ClientEngine.h" />
     <ClInclude Include="ClientSession.h" />
     <ClInclude Include="SequentialTransferQueue.h" />
+    <ClInclude Include="SafeDeferredSyncPolicy.h" />
+    <ClInclude Include="InstanceIdentity.h" />
+    <ClInclude Include="ExecutableRootPolicy.h" />
+    <ClInclude Include="UiMirroredTreeMapping.h" />
+    <ClInclude Include="WinSingleInstance.h" />
+    <ClInclude Include="UiTreeScanPolicy.h" />
+    <ClInclude Include="UiHostRootScope.h" />
+    <ClInclude Include="ServerDataLayout.h" />
+    <ClInclude Include="BindingDirectoryProbe.h" />
+    <ClInclude Include="ServerLayoutBinding.h" />
+    <ClInclude Include="SourceHostIdentity.h" />
+    <ClInclude Include="ServerRootSuggestion.h" />
+    <ClInclude Include="LsmClientKey.h" />
+    <ClInclude Include="MetadataPathPolicy.h" />
     <ClInclude Include="ServerEngine.h" />
+    <ClInclude Include="ExeCopyPolicy.h" />
+    <ClInclude Include="ExeCopyWin.h" />
     <ClInclude Include="SchedulerThread.h" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="targetver.h" />
@@ -131,9 +165,6 @@
     <ClCompile Include="pch.cpp">
       <PrecompiledHeader>Create</PrecompiledHeader>
     </ClCompile>
-  </ItemGroup>
-  <ItemGroup>
-    <ResourceCompile Include="Common.rc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

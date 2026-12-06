@@ -8,13 +8,20 @@
   <ItemGroup>
     <ClCompile Include="CFServerApp.cpp"><Filter>Source</Filter></ClCompile>
     <ClCompile Include="CFServerDlg.cpp"><Filter>Source</Filter></ClCompile>
+    <ClCompile Include="SimpleExeCopyDialog.cpp"><Filter>Source</Filter></ClCompile>
     <ClCompile Include="pch.cpp"><Filter>Source</Filter></ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="CFServerApp.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ServerDialogLayout.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="CFServerDlg.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="SimpleExeCopyDialog.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="SimpleExeCopy.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="..\Common\ExeCopyPolicy.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="..\Common\ExeCopyWin.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="resource.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="..\Common\DashboardAppearance.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="..\Common\DialogActivityLog.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="pch.h"><Filter>Header</Filter></ClInclude>
   </ItemGroup>
   <ItemGroup>

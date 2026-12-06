@@ -1,0 +1,5 @@
+PASS V8623 per-HostKey progress, partial inventory, retries, retention, large counts, duplicate/reconnect/offline, 512 hosts
+PASS V8623 source wiring and project XML (not Windows runtime)
+PASS V8623 per-HostKey progress, partial inventory, retries, retention, large counts, duplicate/reconnect/offline, 512 hosts
+PASS V8623 source wiring and project XML (not Windows runtime)
+PASS V8623 per-HostKey progress, partial inventory, retries, retention, large counts, duplicate/reconnect/offline, 512 hosts

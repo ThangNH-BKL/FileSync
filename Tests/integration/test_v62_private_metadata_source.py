@@ -17,7 +17,7 @@ assert 'JournalPath(' in STORE and 'journals\\' in STORE
 assert 'if (!unchanged)' in CLIENT and 'awaitingUnchanged_ = true' in CLIENT
 assert 'SendCommitted(done,newVersion)' in SERVER and 'SendCommitted(done,false)' in SERVER
 assert 'session: hello from' not in SERVER and 'session: closed for' not in SERVER
-assert 'v5: completed ' in SERVER and 'SHA256=PASS' in SERVER
+assert 'compact_log::Done' in SERVER and 'SHA256=PASS' in (ROOT / 'Common' / 'CompactSyncLog.h').read_text()
 assert 'LogLevel::Warn' in SERVER and 'LogLevel::Error' in SERVER
 print('PASS private metadata path, V2 manifest format, migration and fail-closed shape')
 print('PASS no new adjacent version sidecar written')

@@ -2,12 +2,25 @@
 #include "CFClientDlg.h"
 #include "resource.h"
 #include "Util.h"
+#include "DefaultTokenPolicy.h"
+#include "WinSingleInstance.h"
+#include "ClientServerIpPolicy.h"
+#include "ServerLimitSettings.h"
+#include "UiNetworkPath.h"
+#include <afxlayout.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <system_error>
+#include <string_view>
+#include <utility>
 #include <vector>
+#include <thread>
+#include <new>
 #pragma comment(lib, "Shell32.lib")
 
 static UINT WM_TASKBARCREATED = ::RegisterWindowMessageW(L"TaskbarCreated");
+static UINT WM_INSTANCE_EXIT = fsyn::win_instance::ExitMessage();
+static UINT WM_INSTANCE_OPEN = fsyn::win_instance::OpenMessage();
 #define WM_TRAY_ICON (WM_APP + 500)
 #define WM_TRAY_STARTUP (WM_APP + 501)
 #define TRAY_CMD_OPEN 510
@@ -32,14 +45,20 @@ static CStringW FileClientExecutableDirectory() {
 
 using namespace fsyn;
 
-#define WM_APP_LOG_MSG    (WM_APP + 201)
 #define WM_APP_STATE_MSG  (WM_APP + 202)
-#define WM_APP_FILEDONE   (WM_APP + 203)
+#define WM_APP_CLIENT_STOP_COMPLETE (WM_APP + 204)
+#define WM_APP_COPY_EXIT (WM_APP + 205)
+
+struct ClientCopyExitNotice {
+    fsyn::exe_copy::Record request;
+    ULONGLONG receivedMs=0;
+};
 
 CFClientDlg::CFClientDlg(CWnd* pParent)
     : CDialogEx(IDD_FILECLIENT_DIALOG, pParent) {}
 
 CFClientDlg::~CFClientDlg() {
+    if (stopWorker_.joinable()) stopWorker_.join();
     if (engine_) { engine_->Stop(); engine_.reset(); }
 }
 
@@ -53,42 +72,139 @@ BEGIN_MESSAGE_MAP(CFClientDlg, CDialogEx)
     ON_BN_CLICKED(IDC_BTN_STOP, &CFClientDlg::OnBnClickedBtnStop)
     ON_BN_CLICKED(IDC_BTN_BROWSE, &CFClientDlg::OnBnClickedBtnBrowse)
     ON_WM_WINDOWPOSCHANGING()
+    ON_WM_SYSCOMMAND()
     ON_WM_CLOSE()
     ON_WM_DESTROY()
     ON_WM_TIMER()
     ON_MESSAGE(WM_TRAY_ICON, &CFClientDlg::OnTrayIcon)
     ON_MESSAGE(WM_TRAY_STARTUP, &CFClientDlg::OnTrayStartup)
+    ON_REGISTERED_MESSAGE(WM_INSTANCE_EXIT, &CFClientDlg::OnInstanceExit)
+    ON_REGISTERED_MESSAGE(WM_INSTANCE_OPEN, &CFClientDlg::OnInstanceOpen)
     ON_REGISTERED_MESSAGE(WM_TASKBARCREATED, &CFClientDlg::OnTaskbarCreated)
-    ON_MESSAGE(WM_APP_LOG_MSG, &CFClientDlg::OnAppLog)
     ON_MESSAGE(WM_APP_STATE_MSG, &CFClientDlg::OnAppState)
-    ON_MESSAGE(WM_APP_FILEDONE, &CFClientDlg::OnAppFileDone)
+    ON_MESSAGE(WM_APP_CLIENT_STOP_COMPLETE, &CFClientDlg::OnStopComplete)
+    ON_MESSAGE(WM_APP_COPY_EXIT, &CFClientDlg::OnCopyExit)
+    ON_WM_CTLCOLOR()
+    ON_WM_SETTINGCHANGE()
+    ON_WM_GETMINMAXINFO()
+    ON_BN_CLICKED(IDC_SHOW_TOKEN, &CFClientDlg::OnToggleToken)
 END_MESSAGE_MAP()
 
 BOOL CFClientDlg::OnInitDialog() {
     CDialogEx::OnInitDialog();
-    SetWindowText(_T("FileClient - File Sync"));
+    appearance_.Apply(*this, IDC_STATIC_TITLE, {IDC_STATIC_LOG_HEADER, IDC_STATIC_STATUS});
+    InitLayout();
+    if (!fsyn::win_instance::ClientGuard().AttachWindow(GetSafeHwnd())) {
+        MessageBox(L"Cannot register the single-instance window. Replacement may be unavailable.",
+                   L"FileClient", MB_OK | MB_ICONWARNING);
+    }
     listLog_.InitStorage(5000, 256);
+    if(!copyGuard_.Init(static_cast<LPCWSTR>(FileClientExecutableDirectory()))) {
+        MessageBox(L"Server is currently copying this Client EXE. Wait for the copy to finish before opening Client.",
+                   L"FileClient",MB_OK|MB_ICONINFORMATION);
+        EndDialog(IDCANCEL);return FALSE;
+    }
+    AppendLog(WideToUtf8(copyGuard_.Detail()));
     SetTimer(kLogTimerId, 250, nullptr); // Drain a bounded batch; no PostMessage storm.
     LoadSettings();
     EnableConfig(true);
     UpdateStatus(_T("Status: Idle"));
-    taskbarCreatedMsg_ = WM_TASKBARCREATED;
     InstallTrayIcon();
     // Defer auto-start and hiding until the dialog has finished initializing.
     PostMessage(WM_TRAY_STARTUP, 0, 0);
     return TRUE;
 }
 
+void CFClientDlg::InitLayout() {
+    EnableDynamicLayout();
+    if (auto* layout = GetDynamicLayout()) {
+        using Layout = CMFCDynamicLayout;
+        layout->AddItem(IDC_EDIT_WATCH, Layout::MoveNone(), Layout::SizeHorizontal(100));
+        layout->AddItem(IDC_BTN_BROWSE, Layout::MoveHorizontal(100), Layout::SizeNone());
+        layout->AddItem(IDC_STATIC_QUEUE, Layout::MoveNone(), Layout::SizeHorizontal(100));
+        layout->AddItem(IDC_LIST_LOG, Layout::MoveNone(), Layout::SizeHorizontalAndVertical(100, 100));
+        layout->AddItem(IDC_STATIC_STATUS, Layout::MoveVertical(100), Layout::SizeHorizontal(100));
+    }
+    CRect window;
+    GetWindowRect(&window);
+    RECT minArea{0, 0, 544, 186};
+    CRect client;
+    GetClientRect(&client);
+    if (::MapDialogRect(GetSafeHwnd(), &minArea)) {
+        minTrackSize_.cx = minArea.right + window.Width() - client.Width();
+        minTrackSize_.cy = minArea.bottom + window.Height() - client.Height();
+    }
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    if (::GetMonitorInfoW(::MonitorFromWindow(GetSafeHwnd(), MONITOR_DEFAULTTONEAREST), &monitor)) {
+        const CRect work(monitor.rcWork);
+        const int width = (std::min)(window.Width(), work.Width());
+        const int height = (std::min)(window.Height(), work.Height());
+        SetWindowPos(nullptr, work.left + (work.Width() - width) / 2,
+            work.top + (work.Height() - height) / 2, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+void CFClientDlg::OnGetMinMaxInfo(MINMAXINFO* info) {
+    CDialogEx::OnGetMinMaxInfo(info);
+    if (minTrackSize_.cx > 0) info->ptMinTrackSize.x = minTrackSize_.cx;
+    if (minTrackSize_.cy > 0) info->ptMinTrackSize.y = minTrackSize_.cy;
+}
+
+HBRUSH CFClientDlg::OnCtlColor(CDC* dc, CWnd* control, UINT type) {
+    auto brush = CDialogEx::OnCtlColor(dc, control, type);
+    if (type == CTLCOLOR_STATIC && control->IsWindowEnabled()) {
+        const int id = control->GetDlgCtrlID();
+        appearance_.ColorText(*dc, id == IDC_STATIC_TITLE || id == IDC_STATIC_STATUS);
+    }
+    return brush;
+}
+
+void CFClientDlg::OnSettingChange(UINT flags, LPCTSTR section) {
+    CDialogEx::OnSettingChange(flags, section);
+    appearance_.RefreshColors(*this);
+}
+
+void CFClientDlg::OnToggleToken() {
+    fsyn::SetTokenVisible(*GetDlgItem(IDC_EDIT_TOKEN), IsDlgButtonChecked(IDC_SHOW_TOKEN) == BST_CHECKED);
+}
+
 void CFClientDlg::LoadSettings() {
     CWinApp* app = AfxGetApp();
-    GetDlgItem(IDC_EDIT_IP)->SetWindowTextW(app->GetProfileString(L"Client", L"ServerIp", L"127.0.0.1"));
-    GetDlgItem(IDC_EDIT_PORT)->SetWindowTextW(app->GetProfileString(L"Client", L"Port", L"9000"));
+    // An existing Registry profile overrides GetProfileString's default.
+    // Resolve and persist the old localhost default before tray auto-start.
+    const CStringW savedIp = app->GetProfileString(L"Client", L"ServerIp", L"");
+    const CStringW resolvedIp(fsyn::client_server_ip::Resolve(
+        static_cast<LPCWSTR>(savedIp)).c_str());
+    GetDlgItem(IDC_EDIT_IP)->SetWindowTextW(resolvedIp);
+    if (resolvedIp != savedIp) {
+        if (!app->WriteProfileString(L"Client", L"ServerIp", resolvedIp)) {
+            AppendLog("WARN: cannot save migrated ServerIp; using resolved IP for this session.");
+        }
+    }
+    // Migrate ONLY the legacy 9000 value; preserve any explicit custom port.
+    CStringW savedPort=app->GetProfileString(L"Client",L"Port",L"9797");
+    savedPort.Trim();
+    if(fsyn::instance_identity::MigrateLegacyClientPort(static_cast<LPCWSTR>(savedPort))) {
+        savedPort=L"9797";
+        app->WriteProfileString(L"Client",L"Port",savedPort);
+    }
+    GetDlgItem(IDC_EDIT_PORT)->SetWindowTextW(savedPort);
     // Explicit requirement: default to the directory containing FileClient.exe
     // every time the application starts. Browse remains an optional session override.
     CStringW exeDir = FileClientExecutableDirectory();
     GetDlgItem(IDC_EDIT_WATCH)->SetWindowTextW(exeDir.IsEmpty()
         ? app->GetProfileString(L"Client", L"WatchRoot", L"") : exeDir);
-    GetDlgItem(IDC_EDIT_TOKEN)->SetWindowTextW(app->GetProfileString(L"Client", L"Token", L"secret"));
+    // Migrate the legacy default before automatic startup; preserve custom tokens.
+    const CStringW savedToken = app->GetProfileString(L"Client", L"Token", L"");
+    const CStringW resolvedToken(fsyn::default_token::Resolve(
+        static_cast<LPCWSTR>(savedToken)).c_str());
+    GetDlgItem(IDC_EDIT_TOKEN)->SetWindowTextW(resolvedToken);
+    if (resolvedToken != savedToken) {
+        if (!app->WriteProfileString(L"Client", L"Token", resolvedToken)) {
+            AppendLog("WARN: cannot save migrated Token; using resolved token for this session.");
+        }
+    }
 }
 
 void CFClientDlg::SaveSettings() {
@@ -115,13 +231,7 @@ void CFClientDlg::UpdateStatus(const CString& s) {
 }
 
 void CFClientDlg::AppendLog(const std::string& line) {
-    // Remove old entries in batches instead of a costly shift per new line.
-    if (listLog_.GetCount() >= 5000) {
-        for (int i = 0; i < 1000; ++i) listLog_.DeleteString(0);
-    }
-    CStringW w(CA2W(line.c_str(), CP_UTF8));
-    int idx = listLog_.AddString(w);
-    listLog_.SetTopIndex(idx);
+    listLog_.Append(line);
 }
 
 void CFClientDlg::OnBnClickedBtnBrowse() {
@@ -139,7 +249,7 @@ void CFClientDlg::OnBnClickedBtnBrowse() {
 }
 
 void CFClientDlg::OnBnClickedBtnStart() {
-    if (running_) return;
+    if (running_ || stopping_ || exiting_) return;
 
     CString sIp, sPort, sWatch, sToken;
     GetDlgItem(IDC_EDIT_IP)->GetWindowTextW(sIp);
@@ -147,6 +257,12 @@ void CFClientDlg::OnBnClickedBtnStart() {
     GetDlgItem(IDC_EDIT_WATCH)->GetWindowTextW(sWatch);
     GetDlgItem(IDC_EDIT_TOKEN)->GetWindowTextW(sToken);
 
+    sIp.Trim();
+    if (!fsyn::ui_path::IsIpv4(std::wstring_view(sIp.GetString(), sIp.GetLength()))) {
+        MessageBox(L"Nhập địa chỉ IPv4 của máy chủ, ví dụ 192.168.1.10.", L"Địa chỉ máy chủ", MB_ICONERROR);
+        GetDlgItem(IDC_EDIT_IP)->SetFocus();
+        return;
+    }
     if (sWatch.IsEmpty()) {
         MessageBox(L"Vui lòng chọn thư mục theo dõi.", L"Lỗi", MB_ICONERROR);
         return;
@@ -156,9 +272,10 @@ void CFClientDlg::OnBnClickedBtnStart() {
         MessageBox(L"Thư mục theo dõi không tồn tại.", L"Lỗi", MB_ICONERROR);
         return;
     }
-    int port = _wtoi(sPort);
-    if (port <= 0 || port > 65535) {
-        MessageBox(L"Port không hợp lệ.", L"Lỗi", MB_ICONERROR);
+    unsigned port = 0;
+    if (!fsyn::ui_server_limits::Parse(sPort.GetString(), 1, 65535, port)) {
+        MessageBox(L"Port phải là số nguyên từ 1 đến 65535.", L"Cổng kết nối", MB_ICONERROR);
+        GetDlgItem(IDC_EDIT_PORT)->SetFocus();
         return;
     }
     if (sToken.IsEmpty()) {
@@ -168,7 +285,7 @@ void CFClientDlg::OnBnClickedBtnStart() {
 
     ClientEngine::Config cfg;
     cfg.serverIp        = std::string(CStringA(sIp).GetString());
-    cfg.port            = (uint16_t)port;
+    cfg.port            = static_cast<uint16_t>(port);
     cfg.watchRootUtf16  = (LPCWSTR)sWatch;
     cfg.token           = std::string(CStringA(sToken).GetString());
     // hostname rỗng → ClientEngine tự lấy GetLocalHostname()
@@ -178,23 +295,41 @@ void CFClientDlg::OnBnClickedBtnStart() {
     engine_ = std::make_unique<ClientEngine>(cfg, this);
     if (!engine_->Start()) {
         MessageBox(L"Không khởi động được client. Xem log.", L"Lỗi", MB_ICONERROR);
+        lastStopHealthy_=engine_->LastDurableStopHealthy();
         engine_.reset();
         return;
     }
 
     running_ = true;
+    lastStopHealthy_=false; // only completed Stop can publish a clean receipt
     EnableConfig(false);
     UpdateStatus(_T("Status: Connecting..."));
     AppendLog("Client started.");
 }
 
 void CFClientDlg::OnBnClickedBtnStop() {
-    if (!running_) return;
-    if (engine_) { engine_->Stop(); engine_.reset(); }
+    if (stopping_ || !running_) return;
+    const HWND hwnd = GetSafeHwnd();
+    const char* reason = exiting_ ? exitReason_ : "Stop button/tray";
+    try {
+        stopWorker_ = std::thread([engine = engine_.get(), hwnd, reason] {
+            engine->Stop(reason);
+            ::PostMessageW(hwnd, WM_APP_CLIENT_STOP_COMPLETE, engine->LastDurableStopHealthy(), 0);
+        });
+    } catch (const std::system_error&) {
+        if (copyExit_) copyGuard_.CancelAccepted();
+        copyExit_ = false;
+        exiting_ = false;
+        UpdateStatus(L"Status: Cannot start shutdown. Try Stop or Exit again.");
+        AppendLog("Client stop failed: could not start the shutdown worker.");
+        ShowMainWindow();
+        return;
+    }
+    stopping_ = true;
     running_ = false;
-    EnableConfig(true);
-    UpdateStatus(_T("Status: Stopped"));
-    AppendLog("Client stopped.");
+    EnableConfig(false);
+    UpdateStatus(_T("Status: Stopping..."));
+    AppendLog("Client stop requested.");
 }
 
 void CFClientDlg::OnWindowPosChanging(WINDOWPOS* lpwndpos) {
@@ -207,18 +342,44 @@ void CFClientDlg::OnWindowPosChanging(WINDOWPOS* lpwndpos) {
     CDialogEx::OnWindowPosChanging(lpwndpos);
 }
 
-void CFClientDlg::OnClose() {
-    if (!exiting_) {
-        allowDialogVisible_ = false;
-        ShowWindow(SW_HIDE);
+LRESULT CFClientDlg::OnStopComplete(WPARAM healthy, LPARAM) {
+    if (!stopWorker_.joinable()) return 0;
+    stopWorker_.join();
+    engine_.reset();
+    stopping_ = false;
+    lastStopHealthy_=healthy!=0;
+    AppendLog("Client stopped.");
+    EnableConfig(true);
+    UpdateStatus(_T("Status: Stopped"));
+    if (exiting_) FinishExit();
+    return 0;
+}
+
+void CFClientDlg::OnSysCommand(UINT command, LPARAM parameter) {
+    if ((command & 0xFFF0) == SC_CLOSE) {
+        OnClose();
         return;
     }
-    OnBnClickedBtnStop();
+    CDialogEx::OnSysCommand(command, parameter);
+}
+
+void CFClientDlg::OnClose() {
+    if (exiting_) return;
+    InstallTrayIcon();
+    allowDialogVisible_ = !trayInstalled_;
+    ShowWindow(trayInstalled_ ? SW_HIDE : SW_MINIMIZE);
+}
+
+void CFClientDlg::FinishExit() {
+    if (!CompleteExitForCopy()) return;
     RemoveTrayIcon();
-    CDialogEx::OnClose();
+    // Exit may finish while handling a worker or tray message. EndDialog
+    // explicitly ends DoModal so Windows releases the process's copy guard.
+    EndDialog(IDCANCEL);
 }
 
 void CFClientDlg::OnDestroy() {
+    fsyn::win_instance::ClientGuard().DetachWindow(GetSafeHwnd());
     KillTimer(kLogTimerId);
     RemoveTrayIcon();
     CDialogEx::OnDestroy();
@@ -255,9 +416,58 @@ void CFClientDlg::ShowMainWindow() {
     SetForegroundWindow();
 }
 
-void CFClientDlg::ExitApplication() {
+bool CFClientDlg::CompleteExitForCopy() {
+    const bool stopped=copyGuard_.MarkStopped(lastStopHealthy_);
+    if(copyExit_&&!stopped) {
+        // Keep the process present if safe stop cannot be established. The
+        // Server times out and leaves the existing EXE untouched.
+        copyGuard_.CancelAccepted();
+        copyExit_=false;exiting_=false;exitReason_="explicit exit";
+        AppendLog("COPY EXE CANCELLED: durable stop or clean-stop receipt failed; existing EXE must not be replaced.");
+        InstallTrayIcon();ShowMainWindow();
+        return false;
+    }
+    return true;
+}
+
+void CFClientDlg::ExitApplication(const char* reason) {
+    if (exiting_) return;
     exiting_ = true;
-    OnClose();
+    exitReason_ = reason;
+    if (running_) OnBnClickedBtnStop();
+    else if (!stopping_) FinishExit();
+}
+
+void CFClientDlg::OnClientExitForCopy(const fsyn::exe_copy::Record& request) {
+    auto notice=new(std::nothrow) ClientCopyExitNotice{request,GetTickCount64()};
+    if(notice&&!PostMessage(WM_APP_COPY_EXIT,0,reinterpret_cast<LPARAM>(notice)))delete notice;
+}
+
+LRESULT CFClientDlg::OnCopyExit(WPARAM, LPARAM payload) {
+    std::unique_ptr<ClientCopyExitNotice> notice(reinterpret_cast<ClientCopyExitNotice*>(payload));
+    if (!notice || exiting_ ||
+        !fsyn::exe_copy::LocalRequestFresh(notice->receivedMs, GetTickCount64())) return 0;
+
+    CStringW watch;
+    GetDlgItem(IDC_EDIT_WATCH)->GetWindowTextW(watch);
+    if (!copyGuard_.Accept(notice->request, watch.GetString())) {
+        AppendLog("COPY EXE: ignored stale or mismatched Exit request.");
+        return 0;
+    }
+    copyExit_ = true;
+    AppendLog("COPY EXE: Server requested a normal Exit; waiting for the durable queue to stop.");
+    ExitApplication("Server copy EXE");
+    return 0;
+}
+
+LRESULT CFClientDlg::OnInstanceExit(WPARAM, LPARAM) {
+    ExitApplication("instance exit request");
+    return 0;
+}
+
+LRESULT CFClientDlg::OnInstanceOpen(WPARAM, LPARAM) {
+    if (!exiting_) ShowMainWindow();
+    return 0;
 }
 
 void CFClientDlg::ShowTrayMenu() {
@@ -276,7 +486,7 @@ void CFClientDlg::ShowTrayMenu() {
     else if (cmd == TRAY_CMD_TOGGLE) {
         if (running_) OnBnClickedBtnStop();
         else OnBnClickedBtnStart();
-    } else if (cmd == TRAY_CMD_EXIT) ExitApplication();
+    } else if (cmd == TRAY_CMD_EXIT) ExitApplication("tray exit");
 }
 
 LRESULT CFClientDlg::OnTrayIcon(WPARAM, LPARAM lp) {
@@ -291,7 +501,7 @@ LRESULT CFClientDlg::OnTrayIcon(WPARAM, LPARAM lp) {
 
 LRESULT CFClientDlg::OnTrayStartup(WPARAM, LPARAM) {
     // Hide the window and start synchronization using saved settings.
-    if (trayInstalled_) {
+    if (trayInstalled_ && !allowDialogVisible_) {
         allowDialogVisible_ = false;
         ShowWindow(SW_HIDE);
     } else {
@@ -328,7 +538,20 @@ void CFClientDlg::OnTimer(UINT_PTR nIDEvent) {
                 logQueue_.pop_front();
             }
         }
-        for (const auto& line : batch) AppendLog(line);
+        listLog_.Append(batch);
+        CStringW txt = L"WAL pending: --";
+        if (engine_) {
+            const auto q = engine_->GetQueueStatus();
+            txt.Format(L"WAL: %llu (%llu MiB) | Hot/RAM: %llu | Retry pending: %llu | Oldest: %llus | Attempts: %llu | %s",
+                static_cast<unsigned long long>(q.wal),static_cast<unsigned long long>(q.walBytes/(1024*1024)),static_cast<unsigned long long>(q.ram),
+                static_cast<unsigned long long>(q.deferred),static_cast<unsigned long long>(q.oldestSeconds),
+                static_cast<unsigned long long>(q.retries),q.walHealthy?L"OK":(q.walPressure?L"PRESSURE":L"RECOVERY"));
+            if (running_ && !engine_->IsWatcherMonitoring()) txt.Insert(0, L"Folder watch: RECOVERING | ");
+        }
+        if (txt != queueLabel_) {
+            queueLabel_ = txt;
+            SetDlgItemTextW(IDC_STATIC_QUEUE, queueLabel_);
+        }
         return;
     }
     CDialogEx::OnTimer(nIDEvent);
@@ -339,19 +562,7 @@ void CFClientDlg::OnConnState(ConnStateUi state) {
     PostMessage(WM_APP_STATE_MSG, (WPARAM)state, 0);
 }
 
-void CFClientDlg::OnFileDone(const std::string& relPath, uint64_t /*finalSize*/) {
-    if (!::IsWindow(GetSafeHwnd())) return;
-    CString* p = new CString(CA2W(relPath.c_str(), CP_UTF8));
-    if (!PostMessage(WM_APP_FILEDONE, 0, (LPARAM)p)) delete p;
-}
-
 // ---------- Handlers UI ----------
-LRESULT CFClientDlg::OnAppLog(WPARAM, LPARAM lp) {
-    CString* p = (CString*)lp;
-    if (p) { AppendLog(std::string(CStringA(*p).GetString())); delete p; }
-    return 0;
-}
-
 LRESULT CFClientDlg::OnAppState(WPARAM wp, LPARAM) {
     ConnStateUi s = (ConnStateUi)wp;
     CString txt;
@@ -365,15 +576,6 @@ LRESULT CFClientDlg::OnAppState(WPARAM wp, LPARAM) {
         case ConnStateUi::Stopping:      txt = L"Status: Stopping..."; break;
     }
     UpdateStatus(txt);
-    return 0;
-}
-
-LRESULT CFClientDlg::OnAppFileDone(WPARAM, LPARAM lp) {
-    CString* p = (CString*)lp;
-    if (p) {
-        // The Logger already displays the commit; avoid duplicate UI lines.
-        delete p;
-    }
     return 0;
 }
 

@@ -1,0 +1,2 @@
+PASS V8629 optional .log exclusion, All override, rename, WAL replay and actual HELLO_ACK wire codec
+PASS V8629 config, handshake, client/server ingress, report isolation, dialog resource geometry, project XML

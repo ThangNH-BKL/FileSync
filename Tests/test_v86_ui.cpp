@@ -1,4 +1,4 @@
-#include "framework.h"
+﻿#include "framework.h"
 #include "MiniTest.h"
 #include "FilterSelection.h"
 #include "UiNetworkPath.h"
@@ -113,4 +113,41 @@ TEST(v863_tree_rejects_unsafe_components) {
     EXPECT_FALSE(fsyn::ui_tree::BuildServerRelativePath({L"192.168.0.104", L"data/evil"}, rel));
     EXPECT_FALSE(fsyn::ui_tree::BuildServerRelativePath({L"192.168.0.104", L"data."}, rel));
     EXPECT_TRUE(fsyn::ui_tree::BuildServerRelativePath({L"192.168.0.104", L"Dữ liệu"}, rel));
+}
+
+#include "HostKeyPolicy.h"
+#include "UiClientTree.h"
+TEST(v8610_pause_policy_persist_reject_bad_hostkeys) {
+    fsyn::HostKeyPolicy admin;
+    EXPECT_TRUE(admin.SetPaused("192.168.1.22\\Project_Codex",true));
+    EXPECT_TRUE(admin.IsPaused("192.168.1.22\\Project_Codex"));
+    EXPECT_FALSE(admin.SetPaused("192.168.1.22\\..",true));
+    fsyn::HostKeyPolicy recovered;
+    recovered.Deserialize(admin.Serialize());
+    EXPECT_TRUE(recovered.IsPaused("192.168.1.22\\Project_Codex"));
+    EXPECT_TRUE(recovered.SetPaused("192.168.1.22\\Project_Codex",false));
+    EXPECT_FALSE(recovered.IsPaused("192.168.1.22\\Project_Codex"));
+}
+TEST(v8610_preserves_existing_host_data_under_server_root) {
+    std::wstring host;
+    std::vector<std::wstring> tail;
+    EXPECT_TRUE(fsyn::ui_client_tree::SplitStoragePath(
+        L"192.168.0.104\\Project_Codex\\Camera\\Log\\good.rtf",host,tail));
+    EXPECT_EQ(host,std::wstring(L"192.168.0.104\\Project_Codex"));
+    const auto visual=fsyn::ui_client_tree::RootSegments(
+        "192.168.0.104",L"D:\\Factory\\Project_Codex");
+    EXPECT_EQ(visual.size(),size_t(4));
+    EXPECT_EQ(visual[0],std::wstring(L"192.168.0.104"));
+    EXPECT_EQ(visual[1],std::wstring(L"D:"));
+    EXPECT_EQ(visual[2],std::wstring(L"Factory"));
+    EXPECT_EQ(visual[3],std::wstring(L"Project_Codex"));
+    EXPECT_FALSE(fsyn::ui_tree::IsSafeComponent(visual[1]));
+}
+TEST(v8610_delete_only_clears_presence_history) {
+    fsyn::ClientPresence history;
+    history.RememberOffline("192.168.0.104\\Project_Codex","192.168.0.104","D:\\Factory");
+    EXPECT_TRUE(history.Forget("192.168.0.104\\Project_Codex","192.168.0.104"));
+    EXPECT_EQ(history.Entries().size(),size_t(0));
+    history.ReconcileDetailed({{"192.168.0.104\\Project_Codex","192.168.0.104","D:\\Factory"}});
+    EXPECT_EQ(history.Entries().size(),size_t(1));
 }

@@ -9,6 +9,11 @@
 #include "ServerNetworkSampler.h"
 #include "DurabilityTelemetry.h"
 #include "DurableWalGroupCommit.h"
+#include "ServerLayoutBinding.h"
+#include "ServerRetention.h"
+#include "FileVersionStore.h"
+#include "RetentionHistory.h"
+#include "VerifiedUnchangedIndex.h"
 #include <cstdlib>
 
 namespace fsyn {
@@ -16,6 +21,7 @@ namespace fsyn {
 ServerEngine::ServerEngine(const Config& cfg, IUiCallbacks* ui)
     : cfg_(cfg), ui_(ui), log_(std::make_unique<Logger>()) {
     filter_.Parse(cfg_.extFilterSpec);
+    filter_.SetSkipLog(cfg_.skipLogFiles);
     sched_ = std::make_unique<Scheduler>(cfg_.sched);
 }
 
@@ -33,6 +39,44 @@ bool ServerEngine::Start() {
     log_->Open(JoinPath(dir, L"server_conn.log"));
     if (ui_) log_->SetSink(LoggerSinkToUi, ui_);
     log_->Log(LogLevel::Info, "ServerEngine: starting");
+    log_->Log(LogLevel::Info, cfg_.skipLogFiles ? "FILTER: Skip .log ON" : "FILTER: Skip .log OFF");
+    log_->Log(LogLevel::Info,"FILTER: folders Log/Logs and live client diagnostic logs excluded recursively (case-insensitive)");
+    // Fail before binding TCP if an old/unsafe ServerRoot was selected. A user
+    // must never see "listening" while every handshake is guaranteed to fail.
+    std::string rootError;
+    if (!server_layout_binding::detail::RootActivatedOrFresh(cfg_.serverRootUtf16,rootError)) {
+        log_->Log(LogLevel::Error, "SERVERROOT_START_BLOCKED: "+rootError+
+            "; configured root="+WideToUtf8(cfg_.serverRootUtf16));
+        return false;
+    }
+    log_->Log(LogLevel::Info,"SERVERROOT_READY: "+WideToUtf8(cfg_.serverRootUtf16));
+    if(cfg_.autoDeleteAfter7Days || cfg_.noResyncDeleted) {
+        // Keep a single writer/index instance shared by sweeper and sessions.
+        deletionHistory_=std::make_shared<retention_history::History>(cfg_.serverRootUtf16);
+        if(!deletionHistory_->Ready()) {
+            log_->Log(LogLevel::Error,"RETENTION_HISTORY_START_BLOCKED: unreadable/unsafe history index; preserve metadata and inspect permissions");
+            deletionHistory_.reset();return false;
+        }
+    }
+    // Resolve once per Start, before any session is admitted. GUI options take
+    // precedence over environment variables and never enable experimental USN cache.
+    verificationOptions_=verification_benchmark::Resolve(cfg_.verificationOptionsFromDialog,
+        cfg_.fastUnchangedEnabled,cfg_.comparisonLogEnabled,
+        perf::EnvironmentOne("FILESYNC_DISABLE_FAST_UNCHANGED"),
+        perf::EnvironmentOne("FILESYNC_PERF_METRICS"),
+        perf::EnvironmentOne("FILESYNC_EXPERIMENTAL_VERIFIED_CACHE"));
+    verifiedIndex_.reset();
+    log_->Log(LogLevel::Info,std::string("VERIFY_MODE mode=")+
+        verification_benchmark::Mode(verificationOptions_.fast)+
+        " compare_log="+(verificationOptions_.stats?"ON":"OFF"));
+    if(verificationOptions_.experimentalCache){
+        verifiedIndex_=std::make_shared<fast_unchanged::VerifiedIndex>(cfg_.serverRootUtf16);
+        if(!verifiedIndex_->Ready()){
+            log_->Log(LogLevel::Warn,"VERIFIED_CACHE unavailable; using strict SHA256 batches");
+            verifiedIndex_.reset();
+        }else log_->Log(LogLevel::Info,"VERIFIED_CACHE experimental NTFS token mode");
+    }
+    if(cfg_.noResyncDeleted)log_->Log(LogLevel::Info,"RETENTION_NO_RESYNC enabled (known deleted generations only)");
     // Optional operational override. Restrict the value to prevent unbounded
     // worker-thread allocations; stress testing is still mandatory.
     char maxBuf[24]{};
@@ -130,6 +174,14 @@ bool ServerEngine::Start() {
         sched_.get(), [this](bool in) { OnSchedulerFlip(in); });
     schedThread_->Start();
 
+    if(cfg_.autoDeleteAfter7Days) {
+        log_->Log(LogLevel::Warn,"RETENTION_7D enabled: permanent local Data deletion; durable deletion history; no-resync optional");
+        try { retentionThread_=std::thread(&ServerEngine::RetentionThreadProc,this); }
+        catch(const std::exception& e) {
+            log_->Log(LogLevel::Error,std::string("RETENTION_7D worker failed to start: ")+e.what());
+            Stop();return false;
+        }
+    }
     log_->Log(LogLevel::Info, "ServerEngine: listening on port " + std::to_string(cfg_.port));
     return true;
 }
@@ -146,6 +198,7 @@ void ServerEngine::Stop() {
     }
     if (acceptThread_.joinable()) acceptThread_.join();
     if (flowMonitorThread_.joinable()) flowMonitorThread_.join();
+    if (retentionThread_.joinable()) retentionThread_.join();
 
     // Never block joining a session worker while holding sessionsMu_.
     std::vector<std::unique_ptr<ClientSession>> stopping;
@@ -180,9 +233,46 @@ void ServerEngine::Stop() {
             " wait_us="+std::to_string(transferControl_->PaceWaitUs()));
     }
     WSACleanup();
+    deletionHistory_.reset();
+    verifiedIndex_.reset();
     log_->Log(LogLevel::Info, "ServerEngine: stopped");
     running_.store(false);
     log_->Close();
+}
+
+void ServerEngine::RetentionThreadProc() {
+    const bool background=::SetThreadPriority(::GetCurrentThread(),THREAD_MODE_BACKGROUND_BEGIN)!=FALSE;
+    if(!background) ::SetThreadPriority(::GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+    // First pass on Start; then one hour after each completed pass. Stop is
+    // checked frequently, even during the idle interval. No overlapping scans.
+    while(!stop_.load()) {
+        try {
+            retention::Sweeper sweep(cfg_.serverRootUtf16,stop_,log_.get(),
+                [this](const std::wstring& sourceRoot,const std::wstring& physical){
+                    std::string id;
+                    if(!FileVersionStore::ExistingPhysicalIdentity(cfg_.serverRootUtf16,sourceRoot,physical,id)) {
+                        // Old or manually copied data may lack a reliable mapping.
+                        // With blocking OFF retain the existing V8619 cleanup
+                        // behavior; with blocking ON preserve unknown data.
+                        return !cfg_.noResyncDeleted;
+                    }
+                    return deletionHistory_ && deletionHistory_->Remember(physical,id);
+                });
+            const auto s=sweep.Run();
+            log_->Log(LogLevel::Info,"RETENTION_7D sweep visited="+std::to_string(s.visited)+
+                " deleted="+std::to_string(s.deleted)+" bytes="+std::to_string(s.bytes)+
+                " busy="+std::to_string(s.busy)+" failed="+std::to_string(s.failed)+
+                " skipped="+std::to_string(s.skipped));
+            if(s.deleted && ui_) ui_->OnRetentionSweep();
+        } catch(const std::exception& e) {
+            log_->Log(LogLevel::Error,std::string("RETENTION_7D sweep aborted: ")+e.what());
+            // Some files may have been removed before a filesystem exception.
+            if(ui_) ui_->OnRetentionSweep();
+        }
+        for(unsigned i=0;i<36000 && !stop_.load();++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if(background) ::SetThreadPriority(::GetCurrentThread(),THREAD_MODE_BACKGROUND_END);
 }
 
 void ServerEngine::FlowMonitorProc() {
@@ -240,6 +330,7 @@ void ServerEngine::AcceptThreadProc() {
 }
 
 void ServerEngine::AdmitSocket(SOCKET client,const sockaddr_in& peer) {
+        if(!SetSocketNonBlocking(client,true)){::closesocket(client);return;}
         // Reap completed sessions before enforcing the active-connection limit.
         // Destruction joins worker threads; never join while holding sessionsMu_.
         std::vector<std::unique_ptr<ClientSession>> finished;
@@ -276,6 +367,13 @@ void ServerEngine::AdmitSocket(SOCKET client,const sockaddr_in& peer) {
         p.expectedToken = cfg_.token;
         p.filter = filter_;
         p.transferControl = transferControl_;
+        p.hostKeyPolicy = cfg_.hostKeyPolicy;
+        p.retentionEnabled = cfg_.autoDeleteAfter7Days;
+        p.noResyncDeleted = cfg_.noResyncDeleted;
+        p.deletionHistory = deletionHistory_;
+        p.verifiedIndex = verifiedIndex_;
+        p.fastUnchangedEnabled = verificationOptions_.fast;
+        p.comparisonLogEnabled = verificationOptions_.stats;
 
         auto session = std::make_unique<ClientSession>(std::move(p), ui_, log_.get());
         session->Start();
@@ -333,5 +431,33 @@ std::vector<ClientConnectionInfo> ServerEngine::ClientListDetails() const {
         }
     }
     return out;
+}
+
+bool ServerEngine::RequestClientExitForCopy(const std::string& hostKey,const std::string& peerIp,
+        const std::string& watchRoot,const exe_copy::Record& request,std::string& error) {
+    error.clear();
+    if(!running_.load()||stop_.load()) {
+        error="SERVER_NOT_RUNNING: cannot request Client Exit";return false;
+    }
+    if(hostKey.empty()||peerIp.empty()||watchRoot.empty()||
+       request.kind!=exe_copy::Kind::Request||!exe_copy::ValidRecord(request)) {
+        error="EXIT_TARGET_OR_REQUEST_INVALID";return false;
+    }
+    std::lock_guard<std::mutex> lock(sessionsMu_);
+    ClientSession* matched=nullptr;
+    for(const auto& session:sessions_) {
+        if(!session->IsAlive())continue;
+        const auto current=session->ConnectionInfo();
+        if(current.hostKey!=hostKey||current.ip!=peerIp||current.watchRoot!=watchRoot)continue;
+        if(matched) {
+            error="EXIT_TARGET_AMBIGUOUS: more than one matching live session";return false;
+        }
+        matched=session.get();
+    }
+    if(!matched) {
+        error="CLIENT_NOT_CONNECTED: no exact HostKey/IP/WatchRoot session";return false;
+    }
+    // Keep lifetime protected only for the bounded enqueue, never network I/O.
+    return matched->EnqueueExitForCopy(request,error);
 }
 } // namespace fsyn

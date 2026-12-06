@@ -1,0 +1,8 @@
+PASS V8631 fairness 10k + 1k arrivals, shared RX/TX, exception join, WAL generation/replay/compaction/torn tail/CRC, filter codec, queue UI model
+PASS: V8 durable event queue replay, ack, compaction, torn-tail rejection
+PASS V8.6.9: stable age, future timestamps, six-step backoff,
+       deduplication, no starvation, and protocol isolation
+PASS V8620: real isolated history WAL/SST replay, drive/generation isolation, reservations not commits, exact skip ACK and progress
+PASS V8.6.21 host status lifecycle, ordering, identity, 512-host simulated updates
+PASS V8623 per-HostKey progress, partial inventory, retries, retention, large counts, duplicate/reconnect/offline, 512 hosts
+PASS V8630 four sources, legacy alias, same-root reconnect, overlap, collision, limits, admin policy, tree, 16-thread lease

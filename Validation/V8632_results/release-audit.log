@@ -1,0 +1,14 @@
+PASS million pending, finite quota and bounded caches
+PASS async writer used by production Client
+PASS group commit bounded by record count, bytes and time
+PASS sequence exact ACK and one hot entry per path
+PASS retry state stored on disk, due/age indexes and fair segment scan
+PASS no ACK of an unresolved source
+PASS reclamation after durable ACK, bounded compaction
+PASS old WAL migration keeps original, atomic format directory
+PASS tail/CRC and disk protection
+PASS heartbeat unaffected by queue age and local disk I/O
+PASS controlled reconciliation not every overflow
+PASS protocol 13 and existing host lease unchanged
+PASS new queue telemetry
+PASS project XML; not native Windows compilation

@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "Logger.h"
 #include "Util.h"
+#include "ClientReportPolicy.h"
 #include <vector>
 #include <chrono>
 
@@ -33,11 +34,15 @@ const char* LvStr(LogLevel lv) {
 
 Logger::~Logger() { Close(); }
 
-bool Logger::Open(const std::wstring& pathUtf16) {
+bool Logger::Open(const std::wstring& pathUtf16, bool enableSnapshot) {
     std::lock_guard<std::mutex> g(mu_);
     if (fp_) { std::fclose(fp_); fp_ = nullptr; }
     path_ = pathUtf16;
-    errno_t e = _wfopen_s(&fp_, pathUtf16.c_str(), L"ab");
+    snapshotEnabled_=enableSnapshot;
+    errno_t e = _wfopen_s(&fp_, pathUtf16.c_str(), snapshotEnabled_?L"a+b":L"ab");
+    if((e!=0||!fp_)&&snapshotEnabled_){
+        snapshotEnabled_=false;fp_=nullptr;e=_wfopen_s(&fp_,pathUtf16.c_str(),L"ab");
+    }
     if (e != 0 || !fp_) { fp_ = nullptr; return false; }
     // Đo kích thước hiện tại
     _fseeki64(fp_, 0, SEEK_END);
@@ -56,7 +61,10 @@ void Logger::RotateIfNeeded_() {
     DeleteFileW(oldPath.c_str());
     MoveFileW(path_.c_str(), oldPath.c_str());
 
-    errno_t e = _wfopen_s(&fp_, path_.c_str(), L"ab");
+    errno_t e = _wfopen_s(&fp_, path_.c_str(), snapshotEnabled_?L"a+b":L"ab");
+    if((e!=0||!fp_)&&snapshotEnabled_){
+        snapshotEnabled_=false;fp_=nullptr;e=_wfopen_s(&fp_,path_.c_str(),L"ab");
+    }
     if (e != 0 || !fp_) { fp_ = nullptr; return; }
     size_ = 0;
 }
@@ -68,6 +76,7 @@ void Logger::WriteLine_(LogLevel lv, const std::string& msg) {
     line += " [";
     line += LvStr(lv);
     line += "] ";
+    line += context_;
     line += msg;
     line += "\n";
 
@@ -97,6 +106,29 @@ void Logger::LogWin32(LogLevel lv, const std::string& msg, DWORD err) {
     m += ErrStr(err);
     m += "\")";
     Log(lv, m);
+}
+
+void Logger::SetContext(std::string context) {
+    std::lock_guard<std::mutex> g(mu_);
+    context_.swap(context);
+}
+
+bool Logger::Snapshot(std::vector<uint8_t>& out) {
+    std::lock_guard<std::mutex> g(mu_);
+    out.clear();
+    if(!snapshotEnabled_ || !fp_ || std::fflush(fp_)!=0 || _fseeki64(fp_,0,SEEK_END)!=0) return false;
+    const auto n=_ftelli64(fp_);
+    if(n<0 || static_cast<uint64_t>(n)>client_report::kMaxBytes) return false;
+    if(_fseeki64(fp_,0,SEEK_SET)!=0) return false;
+    bool ok=false;
+    try {
+        out.resize(static_cast<size_t>(n));
+        ok=out.empty() || std::fread(out.data(),1,out.size(),fp_)==out.size();
+    } catch(...) { ok=false; }
+    std::clearerr(fp_);
+    if(_fseeki64(fp_,0,SEEK_END)!=0) ok=false;
+    if(!ok) out.clear();
+    return ok;
 }
 
 void Logger::Close() {

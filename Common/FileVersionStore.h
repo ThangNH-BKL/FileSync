@@ -1,6 +1,6 @@
-#pragma once
+﻿#pragma once
 // FileSync V7 preview: ALL persistent file-generation metadata lives under
-// State folder: <ServerRoot>\.fsync_state\<ClientIP>\<ExeFolder> (no data sidecars)
+// State folder: <ServerRoot>\.fsync_state\<ClientIP>\<Drive>\<ClientPath> (no data sidecars)
 //   baseline_v7/shard_XXXX.bin     : indexed first-generation identities
 //   baseline.log                   : read-only legacy migration source
 //   versions\<hash-prefix>\<SHA256>.vmap : generation reservations (only on recreate)
@@ -16,6 +16,8 @@
 #include "DurabilityTelemetry.h"
 #include "DiskBaselineLookup.h"
 #include "ServerLsmBaselineIndex.h"
+#include "MetadataPathPolicy.h"
+#include "RetentionHistory.h"
 #include <windows.h>
 #include <vector>
 #include <utility>
@@ -47,10 +49,19 @@ class FileVersionStore {
     }
     class BaselineFacade {
     public:
-        explicit BaselineFacade(const std::wstring& clientState)
+        BaselineFacade(const std::wstring& clientState,const std::wstring& trustedServerRoot)
             : clientState_(clientState) {
             const auto state=std::filesystem::path(clientState_);
-            const auto serverRoot=state.parent_path().parent_path().parent_path();
+            const auto serverRoot=std::filesystem::path(trustedServerRoot);
+            // Never infer ServerRoot from the last metadata folder(s): its
+            // depth is variable and the *real Client path itself* may contain
+            // a directory named .fsync_state. The trusted caller supplies the
+            // ServerRoot already validated at handshake.
+            const auto relative=state.lexically_relative(serverRoot/L".fsync_state");
+            if(relative.empty()||relative.is_absolute()) {blocked_=true;return;}
+            for(const auto& piece:relative) {
+                if(piece==L".." || piece==L".") {blocked_=true;return;}
+            }
             const auto marker=serverRoot/L".fsync_state"/L"baseline_lsm_v85"/L"ACTIVE_V85";
             std::error_code ec;
             char mode[8]{};
@@ -118,14 +129,15 @@ class FileVersionStore {
         std::unique_ptr<DiskBaselineLookup> v8_;
         std::unique_ptr<ShardedBaselineIndex> v7_;
     };
-    static BaselineFacade& Index(const std::wstring& indexPath) {
+    static BaselineFacade& Index(const std::wstring& indexPath,
+                                 const std::wstring& trustedServerRoot) {
         static std::mutex poolMu;
         static std::map<std::wstring,std::unique_ptr<BaselineFacade>> pool;
         std::lock_guard<std::mutex> guard(poolMu);
         auto& store=pool[indexPath];
         if (!store) {
             auto pos=indexPath.find_last_of(L"\\/");
-            store=std::make_unique<BaselineFacade>(indexPath.substr(0,pos));
+            store=std::make_unique<BaselineFacade>(indexPath.substr(0,pos),trustedServerRoot);
         }
         return *store;
     }
@@ -207,7 +219,8 @@ class FileVersionStore {
     }
     static bool Paths(const std::wstring& serverRoot, const std::wstring& clientRoot,
                       const std::wstring& logical, std::wstring& indexPath,
-                      std::wstring& key) {
+                      std::wstring& key,
+                      const std::wstring& metadataClientRoot = L"") {
         // Root/subtree checks prevent metadata escaping the designated ServerRoot.
         auto root = Normalized(serverRoot), client = Normalized(clientRoot), path = Normalized(logical);
         while (root.size() > 1 && root.back() == L'\\') root.pop_back();
@@ -216,18 +229,18 @@ class FileVersionStore {
             client[root.size()] != L'\\' ||
             path.size() <= client.size() || path.compare(0, client.size(), client) ||
             path[client.size()] != L'\\') return false;
-        const std::wstring relativeClient = client.substr(root.size() + 1);
+        // The actual file path is under the mirrored Client WatchRoot. The
+        // New V8.6.14 metadata identity mirrors the physical Client path,
+        // including the normalized drive component. Legacy server roots are
+        // rejected at handshake instead of silently adopting old indices.
+        const auto stateClient = metadataClientRoot.empty() ? client : Normalized(metadataClientRoot);
+        if(stateClient.size()<=root.size() || stateClient.compare(0,root.size(),root) ||
+           stateClient[root.size()]!=L'\\') return false;
+        std::wstring relativeClient;
+        if(!metadata_path_policy::RelativeSourceState(
+                stateClient.substr(root.size()+1),!metadataClientRoot.empty(),relativeClient))return false;
         key = path.substr(client.size() + 1);
-        if (relativeClient.empty() || key.empty()) return false;
-        size_t cursor = 0;
-        while (cursor < relativeClient.size()) {
-            auto next = relativeClient.find(L'\\', cursor);
-            auto part = relativeClient.substr(cursor,
-                next == std::wstring::npos ? next : next - cursor);
-            if (part.empty() || part == L"." || part == L"..") return false;
-            if (next == std::wstring::npos) break;
-            cursor = next + 1;
-        }
+        if(key.empty())return false;
         indexPath = serverRoot;
         if (!indexPath.empty() && indexPath.back() != L'\\' && indexPath.back() != L'/')
             indexPath += L'\\';
@@ -295,22 +308,61 @@ class FileVersionStore {
         }
         return true;
     }
-    static bool ReadBaseline(const std::wstring& path,const std::wstring& key,std::string& id) {
-        return Index(path).Find(key,id);
+    static bool ReadBaseline(const std::wstring& path,const std::wstring& key,
+                             std::string& id,const std::wstring& serverRoot) {
+        return Index(path,serverRoot).Find(key,id);
     }
-    static bool RecordBaseline(const std::wstring& path,const std::wstring& key,const std::string& id) {
-        return Index(path).Reserve(key,id);
+    static bool RecordBaseline(const std::wstring& path,const std::wstring& key,
+                               const std::string& id,const std::wstring& serverRoot) {
+        return Index(path,serverRoot).Reserve(key,id);
     }
 public:
+    // Only called by retention while the physical file is exclusively open
+    // and the IP gate is held. Read existing mappings without reserving IDs.
+    static bool ExistingPhysicalIdentity(const std::wstring& serverRoot,
+            const std::wstring& clientRoot,const std::wstring& physical,
+            std::string& identity) {
+        identity.clear();
+        const auto lookup=[&](const std::wstring& logical,uint32_t index,std::string& id) {
+            std::lock_guard<std::mutex> lock(PathLock(serverRoot,clientRoot,logical));
+            std::wstring indexPath,key,manifest;std::string keyHex,baseline;
+            Entries entries;
+            if(!Paths(serverRoot,clientRoot,logical,indexPath,key) ||
+               !StateManifestPath(indexPath,key,manifest,keyHex) ||
+               !ReadBaseline(indexPath,key,baseline,serverRoot) ||
+               !Load(manifest,entries,keyHex,false))return false;
+            // Old sidecars or half-adopted legacy manifests require normal
+            // Resolve/reconciliation first. Never guess a deletion identity.
+            if(!IsMissing(logical+L".fsync.versions"))return false;
+            id.clear();
+            for(const auto& e:entries)if(e.second==index)id=e.first;
+            if(index==0&&!baseline.empty()) {
+                if(!id.empty()&&id!=baseline)return false;
+                id=baseline;
+            }
+            if(!id.empty()&&!retention_history::ValidIdentity(id))return false;
+            return true;
+        };
+        std::string direct,numbered;std::wstring logical;uint32_t index=0;
+        if(!lookup(physical,0,direct))return false;
+        if(retention_history::NumberedSource(physical,logical,index)&&
+           !lookup(logical,index,numbered))return false;
+        // A natural filename "A (1).txt" could overlap with a numbered
+        // generation of A.txt. Do not retire an ambiguous mapping.
+        if(!direct.empty()&&!numbered.empty())return false;
+        identity=direct.empty()?numbered:direct;
+        return !identity.empty();
+    }
     // The legacy V4 chunk journal is metadata, not user data. Keep it in the
     // same private metadata hierarchy if the legacy handler is ever invoked.
     static bool JournalPath(const std::wstring& serverRoot,
                             const std::wstring& clientRoot,
                             const std::wstring& logical,
-                            std::wstring& out) {
+                            std::wstring& out,
+                            const std::wstring& metadataClientRoot = L"") {
         std::wstring indexPath,key,manifest;
         std::string keyHex;
-        if (!Paths(serverRoot,clientRoot,logical,indexPath,key) ||
+        if (!Paths(serverRoot,clientRoot,logical,indexPath,key,metadataClientRoot) ||
             !StateManifestPath(indexPath,key,manifest,keyHex)) return false;
         const auto slash=manifest.find_last_of(L"\\/");
         if (slash==std::wstring::npos) return false;
@@ -321,20 +373,45 @@ public:
             hashName.substr(0,hashName.size()-5) + L".blocks";
         return true;
     }
+    // Resume across sessions without creating a name in the client's data tree.
+    // The two wire formats keep independent stages for the same destination.
+    static bool TransferStagePath(const std::wstring& serverRoot,
+                                  const std::wstring& clientRoot,
+                                  const std::wstring& destination,
+                                  const std::wstring& metadataClientRoot,
+                                  bool delta, std::wstring& out) {
+        std::wstring indexPath,key;
+        if (!Paths(serverRoot,clientRoot,destination,indexPath,key,metadataClientRoot)) return false;
+        // Include the complete source scope in the key without repeating
+        // every WatchRoot component in the on-disk stage path.
+        auto identity = Normalized(indexPath);
+        identity.push_back(L'\0');
+        identity += key;
+        const auto keyHex = HexKey(identity);
+        uint8_t sha[32]{};
+        if (!Sha256::HashBuffer(keyHex.data(), keyHex.size(), sha)) return false;
+        const auto hash = Utf8Ascii(Sha256ToHex(sha));
+        out = serverRoot;
+        if (out.back() != L'\\' && out.back() != L'/') out += L'\\';
+        out += L".fsync_state\\transfer_stage\\" + hash.substr(0,2) + L"\\" +
+               hash + (delta ? L".v5.tmp" : L".v4.tmp");
+        return true;
+    }
     // Reservations are serialized by per-logical-path striped locks.
     // ServerRoot and clientRoot must be trusted paths determined by handshake.
     static bool Resolve(const std::wstring& serverRoot, const std::wstring& clientRoot,
                         const std::wstring& logical, const std::string& identity,
-                        VersionPlan& out) {
+                        VersionPlan& out,
+                        const std::wstring& metadataClientRoot = L"") {
         if (!IsValidFileInstanceId(identity)) return false;
         std::lock_guard<std::mutex> guard(PathLock(serverRoot,clientRoot,logical));
         std::wstring indexPath,key,manifest;
         std::string keyHex;
-        if (!Paths(serverRoot,clientRoot,logical,indexPath,key) ||
+        if (!Paths(serverRoot,clientRoot,logical,indexPath,key,metadataClientRoot) ||
             !StateManifestPath(indexPath,key,manifest,keyHex)) return false;
         const std::wstring legacySidecar = logical + L".fsync.versions";
         std::string baselineId;
-        if (!ReadBaseline(indexPath,key,baselineId)) return false;
+        if (!ReadBaseline(indexPath,key,baselineId,serverRoot)) return false;
         bool hasBaseline=!baselineId.empty();
         Entries entries;
         if (!Load(manifest,entries,keyHex,false)) return false;
@@ -349,7 +426,7 @@ public:
                 if (hasBaseline && baselineId!=old[0].first)
                     return false;
                 if (!hasBaseline) {
-                    if (!RecordBaseline(indexPath,key,old[0].first) || !HideStateRoot(serverRoot)) return false;
+                    if (!RecordBaseline(indexPath,key,old[0].first,serverRoot) || !HideStateRoot(serverRoot)) return false;
                     baselineId=old[0].first; hasBaseline=true;
                 }
             } else if (entries.empty()) {
@@ -377,7 +454,7 @@ public:
         // Generation 0 from an old manifest can be collapsed to baseline.
         if (entries.size()==1 && entries[0].second==0) {
             if (!hasBaseline) {
-                if (!RecordBaseline(indexPath,key,entries[0].first) || !HideStateRoot(serverRoot)) return false;
+                if (!RecordBaseline(indexPath,key,entries[0].first,serverRoot) || !HideStateRoot(serverRoot)) return false;
                 baselineId=entries[0].first; hasBaseline=true;
             }
             if (baselineId!=entries[0].first) return false;
@@ -399,7 +476,7 @@ public:
                 // Client recreated the file while either peer was offline.
                 entries.emplace_back(baselineId,0u);
             } else if (!Exists(logical)) {
-                if (!RecordBaseline(indexPath,key,identity) || !HideStateRoot(serverRoot)) return false;
+                if (!RecordBaseline(indexPath,key,identity,serverRoot) || !HideStateRoot(serverRoot)) return false;
                 out=VersionPlan{};
                 out.identity=identity;
                 out.destination=logical;
@@ -455,11 +532,12 @@ public:
     static bool AdoptIdenticalLegacy(const std::wstring& serverRoot,
                                      const std::wstring& clientRoot,
                                      const std::wstring& logical,
-                                     const std::string& identity) {
+                                     const std::string& identity,
+                                     const std::wstring& metadataClientRoot = L"") {
         std::lock_guard<std::mutex> guard(PathLock(serverRoot,clientRoot,logical));
         std::wstring indexPath,key,manifest;
         std::string keyHex;
-        if (!Paths(serverRoot,clientRoot,logical,indexPath,key) ||
+        if (!Paths(serverRoot,clientRoot,logical,indexPath,key,metadataClientRoot) ||
             !StateManifestPath(indexPath,key,manifest,keyHex)) return false;
         Entries entries;
         if (!Load(manifest,entries,keyHex,false) || entries.size()!=2 ||
@@ -467,7 +545,7 @@ public:
             entries[1].first!=identity || entries[1].second==0 ||
             !Exists(logical) || Exists(NumberedFilePath(logical,entries[1].second)))
             return false;
-        if (!RecordBaseline(indexPath,key,identity) || !HideStateRoot(serverRoot)) return false;
+        if (!RecordBaseline(indexPath,key,identity,serverRoot) || !HideStateRoot(serverRoot)) return false;
         // A crash here is safe: Resolve() detects the adopted ID in baseline
         // and discards the stale V5 reservation without making A (1).
         return DeleteFileW(manifest.c_str())!=FALSE || IsMissing(manifest);

@@ -39,6 +39,17 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         if(active_>0) --active_;
     }
+    // Diagnostic reports use at most one low-priority slot globally.
+    // They never jump ahead of a queued normal file.
+    bool TryEnterReport() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if(reportActive_ || active_>=limit_ || !waiters_.empty())return false;
+        reportActive_=true;++active_;return true;
+    }
+    void LeaveReport() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if(reportActive_){reportActive_=false;if(active_>0)--active_;}
+    }
     // FIFO fairness among sessions that have an eligible pending file.
     bool TryEnter(const void* session) {
         if(!session) return false;
@@ -61,6 +72,23 @@ public:
         if(queued_.erase(session)) {
             auto it=std::find(waiters_.begin(),waiters_.end(),session);
             if(it!=waiters_.end()) waiters_.erase(it);
+        }
+    }
+    // Separate bounded verification lane: hash probes do not consume file-transfer slots.
+    bool TryEnterVerification(const void* session){
+        if(!session)return false;
+        std::lock_guard<std::mutex> lock(mu_);
+        if(verifyOwners_.count(session))return true;
+        if(verifyQueued_.insert(session).second)verifyWaiters_.push_back(session);
+        if(verifyOwners_.size()>=2||verifyWaiters_.empty()||verifyWaiters_.front()!=session)return false;
+        verifyWaiters_.pop_front();verifyQueued_.erase(session);verifyOwners_.insert(session);return true;
+    }
+    void CancelVerification(const void* session){
+        std::lock_guard<std::mutex> lock(mu_);
+        verifyOwners_.erase(session);
+        if(verifyQueued_.erase(session)){
+            auto it=std::find(verifyWaiters_.begin(),verifyWaiters_.end(),session);
+            if(it!=verifyWaiters_.end())verifyWaiters_.erase(it);
         }
     }
     // Conservative best-effort disk inventory budget shared across sessions.
@@ -134,8 +162,11 @@ private:
     unsigned limit_;
     uint64_t rate_;
     unsigned active_=0;
+    bool reportActive_=false;
     std::deque<const void*> waiters_;
     std::unordered_set<const void*> queued_, owners_;
+    std::deque<const void*> verifyWaiters_;
+    std::unordered_set<const void*> verifyQueued_,verifyOwners_;
     uint64_t spoolBudget_=0, spoolUsed_=0;
     std::chrono::steady_clock::time_point last_;
     double credit_;

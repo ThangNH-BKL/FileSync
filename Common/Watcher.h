@@ -28,13 +28,16 @@ public:
 
     bool Start();
     void Stop();
+    bool IsMonitoring() const { return monitoring_.load(); }
 
 private:
     void ThreadProc();
+    DWORD WatchDirectory(HANDLE directory, bool& recovering);
     void ProcessBuffer(DWORD bytes);
     void AddPending(const std::string& relPath, FileAction action,
                     const std::string& newRelPath = "");
     void FlushMatured();
+    void QueueDirectoryContents(const std::wstring& full);
     void FullRescan(); // Legacy fallback if no recovery callback is provided.
     void RequestRecovery();
     bool StatFile(const std::wstring& path, uint64_t& size, int64_t& mtimeNs);
@@ -45,16 +48,16 @@ private:
     RecoveryFn      onRecovery_;
     Logger*         log_;
 
-    HANDLE          hDir_      = INVALID_HANDLE_VALUE;
     HANDLE          ovEvent_   = nullptr;
     HANDLE          stopEvent_ = nullptr;
-    OVERLAPPED      ov_{};
+    std::atomic<bool> monitoring_{false};
     std::vector<BYTE> buf_;
     std::thread     th_;
 
     struct Pending {
         FileEventMsg                          msg;
         std::chrono::steady_clock::time_point lastChange;
+        std::chrono::steady_clock::time_point firstChange{};
     };
     std::unordered_map<std::string, Pending> pending_;  // chỉ watcher thread dùng
 };

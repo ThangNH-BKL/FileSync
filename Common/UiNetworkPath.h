@@ -2,6 +2,7 @@
 // Display and Windows SMB navigation helpers. UI-only: NEVER use a client-reported
 // path as a ServerRoot or change the persistent hostKey/storage layout.
 #include <string>
+#include <string_view>
 #include <vector>
 #include <utility>
 #include <cstdint>
@@ -9,26 +10,24 @@
 namespace fsyn {
 namespace ui_path {
 
-inline bool IsIpv4(const std::string& ip) {
-    if (ip.empty()) return false;
-    unsigned octets = 0;
-    size_t start = 0;
-    while (start < ip.size()) {
-        const size_t end = ip.find('.', start);
-        const size_t last = end == std::string::npos ? ip.size() : end;
-        if (last == start || last - start > 3) return false;
-        unsigned value = 0;
-        for (size_t k = start; k < last; ++k) {
-            if (ip[k] < '0' || ip[k] > '9') return false;
-            value = value * 10 + static_cast<unsigned>(ip[k] - '0');
+template<class Char>
+inline bool IsIpv4Address(std::basic_string_view<Char> ip) {
+    unsigned separators = 0, digits = 0, value = 0;
+    for (const auto ch : ip) {
+        if (ch == '.') {
+            if (digits == 0 || ++separators > 3) return false;
+            digits = value = 0;
+            continue;
         }
+        if (ch < '0' || ch > '9' || ++digits > 3) return false;
+        value = value * 10 + static_cast<unsigned>(ch - '0');
         if (value > 255) return false;
-        ++octets;
-        if (end == std::string::npos) break;
-        start = end + 1;
     }
-    return octets == 4;
+    return separators == 3 && digits != 0;
 }
+
+inline bool IsIpv4(std::string_view ip) { return IsIpv4Address(ip); }
+inline bool IsIpv4(std::wstring_view ip) { return IsIpv4Address(ip); }
 
 // Convert a local drive path (D:\folder) into a network share path. This is
 // UI-only; it never influences the server's data storage key or root.

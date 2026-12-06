@@ -107,20 +107,6 @@ private:
     double linkBytesPerSec_ = 0.0;
 };
 AdaptiveBandwidth& Bandwidth() { static AdaptiveBandwidth b; return b; }
-// Coarse per-socket traffic clock. A hash collision only suppresses an optional
-// heartbeat; it never affects payload frames or their integrity.
-std::array<std::atomic<uint64_t>, 4096>& TrafficClocks() {
-    static std::array<std::atomic<uint64_t>, 4096> clocks{};
-    return clocks;
-}
-uint64_t TickMs() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-size_t TrafficSlot(SOCKET s) { return static_cast<size_t>(s) % TrafficClocks().size(); }
-void TouchTraffic(SOCKET s) {
-    TrafficClocks()[TrafficSlot(s)].store(TickMs(), std::memory_order_relaxed);
-}
 // A socket is shared by data and heartbeat senders. Serialize complete frames,
 // including their header and payload, even when callers use different FrameCodec objects.
 std::mutex& SocketSendMutex(SOCKET sock) {
@@ -171,7 +157,7 @@ bool RecvFull(SOCKET s, void* buf, uint32_t len,
     uint8_t* p = (uint8_t*)buf;
     uint32_t got = 0;
     while (got < len) {
-        int w = WaitSocket(s, true, timeoutMs, stop);
+        int w = WaitSocket(s, true, got ? (std::max)(timeoutMs,30000u) : timeoutMs, stop);
         if (w == -2) { err = "stopped";  return false; }
         if (w == 0)  { err = got ? "partial frame timeout" : "recv timeout"; return false; }
         if (w == -1) { err = "select: " + ErrStr(WSAGetLastError()); return false; }
@@ -209,15 +195,14 @@ bool SendFull(SOCKET s, const void* buf, uint32_t len,
             err = "send: " + ErrStr(e);
             return false;
         }
+        if(r==0){err="send made no progress";return false;}
         sent += (uint32_t)r;
     }
     return true;
 }
 
 bool FrameCodec::RecentlyActive(uint32_t intervalMs) const {
-    const uint64_t last = TrafficClocks()[TrafficSlot(sock_)].load(std::memory_order_relaxed);
-    const uint64_t now = TickMs();
-    return last != 0 && now >= last && now - last < intervalMs;
+    return activity_->TxAge()<intervalMs;
 }
 
 bool FrameCodec::SendFrame(MsgType type,
@@ -229,11 +214,11 @@ bool FrameCodec::SendFrame(MsgType type,
     // V8.4: preserve the original CLIENT adaptive limiter for upload payloads.
     // Signature pages travel Server->Client: they must not be throttled by the
     // Client's upload algorithm. TCP/network QoS still governs the socket.
-    if ((type == MsgType::FILE_CHUNK || type == MsgType::V5_BYTES) && !Bandwidth().BeforeChunk(payloadLen + kHeaderSize, stop)) {
+    if ((type == MsgType::FILE_CHUNK || type == MsgType::V5_BYTES || type == MsgType::CLIENT_REPORT_DATA) && !Bandwidth().BeforeChunk(payloadLen + kHeaderSize, stop)) {
         err = "stopped during bandwidth wait"; return false;
     }
 
-    std::lock_guard<std::mutex> sendGuard(SocketSendMutex(sock_));
+    std::lock_guard<std::mutex> sendGuard(activity_==&localActivity_?SocketSendMutex(sock_):activity_->SendMutex());
     FrameHeader h{};
     h.magic      = kMagic;
     h.version    = kVersion;
@@ -246,7 +231,7 @@ bool FrameCodec::SendFrame(MsgType type,
     if (payloadLen > 0) {
         if (!SendFull(sock_, payload, payloadLen, timeoutMs, stop, err)) return false;
     }
-    TouchTraffic(sock_);
+    activity_->Sent();
     return true;
 }
 
@@ -265,14 +250,14 @@ bool FrameCodec::RecvFrame(MsgType& outType, std::vector<uint8_t>& outPayload,
     outType = (MsgType)h.type;
     outPayload.resize(h.payloadLen);
     if (h.payloadLen > 0) {
-        if (!RecvFull(sock_, outPayload.data(), h.payloadLen, timeoutMs, stop, err)) {
+        if (!RecvFull(sock_, outPayload.data(), h.payloadLen, (std::max)(timeoutMs,30000u), stop, err)) {
             // Even if zero payload bytes arrived, the header has already been
             // consumed. Never interpret the delayed body as a fresh header.
             if (err == "recv timeout") err = "partial frame timeout";
             return false;
         }
     }
-    TouchTraffic(sock_);
+    activity_->Received();
     return true;
 }
 

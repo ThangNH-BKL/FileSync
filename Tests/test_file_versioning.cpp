@@ -7,6 +7,8 @@
 #include <filesystem>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <cwctype>
 
 using namespace fsyn;
 namespace {
@@ -220,4 +222,41 @@ TEST(file_instance_id_is_stable_for_normal_edit) {
     EXPECT_TRUE(IsValidFileInstanceId(b));
     EXPECT_NE(a,b);
     DeleteFileW(path.c_str());
+}
+
+TEST(v8613_mirrored_physical_tree_preserves_v8612_version_metadata) {
+    const auto root=TempRoot(L"mirror_meta");
+    Clean(root);
+    const auto legacy=root+L"\\192.168.0.97\\Release";
+    const auto mirrored=root+L"\\192.168.0.97\\Project_Codex\\x64\\Release";
+    const auto previousFile=legacy+L"\\Data\\A.xml";
+    const auto newFile=mirrored+L"\\Data\\A.xml";
+    REQUIRE_TRUE(FileIo::EnsureParentDir(previousFile));
+    VersionPlan first;
+    EXPECT_TRUE(FileVersionStore::Resolve(root,legacy,previousFile,kId0,first));
+    REQUIRE_TRUE(FileIo::WriteAll(previousFile,"first",5));
+    // The offline migration tool has copied this old committed file to the
+    // desired Client tree; old metadata remains in .fsync_state/IP/Release.
+    REQUIRE_TRUE(FileIo::EnsureParentDir(newFile));
+    REQUIRE_TRUE(FileIo::WriteAll(newFile,"first",5));
+    VersionPlan migrated;
+    EXPECT_TRUE(FileVersionStore::Resolve(root,mirrored,newFile,kId0,migrated,legacy));
+    EXPECT_EQ(migrated.destination,newFile);
+    EXPECT_TRUE(migrated.destinationExisted);
+    VersionPlan recreation;
+    EXPECT_TRUE(FileVersionStore::Resolve(root,mirrored,newFile,kId1,recreation,legacy));
+    EXPECT_EQ(recreation.destination,NumberedFilePath(newFile,1));
+    EXPECT_EQ(recreation.base,newFile);
+    std::wstring blocks;
+    EXPECT_TRUE(FileVersionStore::JournalPath(root,mirrored,newFile,blocks,legacy));
+    std::wstring normalizedJournal=blocks;
+    std::transform(normalizedJournal.begin(),normalizedJournal.end(),normalizedJournal.begin(),
+        [](wchar_t c){return static_cast<wchar_t>(std::towlower(c));});
+    EXPECT_TRUE(normalizedJournal.find(L"\\192.168.0.97\\release\\")!=std::wstring::npos);
+    EXPECT_FALSE(normalizedJournal.find(L"\\project_codex\\")!=std::wstring::npos);
+    // Exactly one metadata index: no new metadata namespace at mirrored root.
+    const auto stateNew=std::filesystem::path(root)/L".fsync_state"/
+        L"192.168.0.97"/L"Project_Codex";
+    EXPECT_FALSE(std::filesystem::exists(stateNew));
+    Clean(root);
 }

@@ -1,31 +1,59 @@
-﻿#include "resource.h"
-#include "afxres.h"
-#include "verrsrc.h"
+// FileSync Client resources.
+// Keep TEXTINCLUDE in sync with the resource includes above and below it.
+#include "resource.h"
 
-LANGUAGE LANG_VIETNAMESE, SUBLANG_VIETNAMESE_VIETNAM
+#define APSTUDIO_READONLY_SYMBOLS
+#include "winres.h"
+#undef APSTUDIO_READONLY_SYMBOLS
 
-IDD_FILECLIENT_DIALOG DIALOGEX 0, 0, 700, 260
-STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX
-CAPTION "FileClient - File Sync"
-FONT 9, "Segoe UI", 400, 0, 0x0
+#if !defined(AFX_RESOURCE_DLL) || defined(AFX_TARG_VIT)
+LANGUAGE LANG_VIETNAMESE, SUBLANG_DEFAULT
+IDD_FILECLIENT_DIALOG DIALOGEX 0, 0, 544, 286
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN
+CAPTION "FileSync Client | 8.6.34.1"
+FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
-    LTEXT           "Server IP:", -1, 8, 10, 42, 12
-    EDITTEXT        IDC_EDIT_IP, 54, 8, 110, 14, ES_AUTOHSCROLL
-    LTEXT           "Port:", -1, 172, 10, 22, 12
-    EDITTEXT        IDC_EDIT_PORT, 198, 8, 50, 14, ES_AUTOHSCROLL | ES_NUMBER
-    LTEXT           "Watch:", -1, 8, 30, 32, 12
-    EDITTEXT        IDC_EDIT_WATCH, 54, 28, 500, 14, ES_AUTOHSCROLL
-    PUSHBUTTON      "Browse...", IDC_BTN_BROWSE, 560, 28, 66, 14
-    LTEXT           "Token:", -1, 8, 50, 30, 12
-    EDITTEXT        IDC_EDIT_TOKEN, 54, 48, 330, 14, ES_AUTOHSCROLL
-    PUSHBUTTON      "Start", IDC_BTN_START, 560, 8, 70, 20
-    PUSHBUTTON      "Stop", IDC_BTN_STOP, 636, 8, 56, 20
-    LTEXT           "Status: Idle", IDC_STATIC_STATUS, 8, 72, 684, 12
-    LTEXT           "Log:", -1, 8, 92, 20, 12
-    LISTBOX         IDC_LIST_LOG, 8, 102, 684, 150, LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_BORDER | WS_TABSTOP
+    LTEXT           "Sync connection", IDC_STATIC_TITLE, 12, 7, 516, 22
+    LTEXT           "Server &IP", IDC_STATIC, 12, 37, 49, 12
+    EDITTEXT        IDC_EDIT_IP, 65, 34, 105, 16, ES_AUTOHSCROLL
+    LTEXT           "&Port", IDC_STATIC, 179, 37, 24, 12
+    EDITTEXT        IDC_EDIT_PORT, 205, 34, 39, 16, ES_AUTOHSCROLL | ES_NUMBER
+    LTEXT           "&Token", IDC_STATIC, 253, 37, 31, 12
+    EDITTEXT        IDC_EDIT_TOKEN, 287, 34, 77, 16, ES_AUTOHSCROLL | ES_PASSWORD
+    CONTROL         "Sho&w", IDC_SHOW_TOKEN, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 368, 34, 40, 16
+    PUSHBUTTON      "&Start", IDC_BTN_START, 411, 33, 58, 18
+    PUSHBUTTON      "S&top", IDC_BTN_STOP, 475, 33, 57, 18
+    LTEXT           "&Watch folder", IDC_STATIC, 12, 60, 51, 12
+    EDITTEXT        IDC_EDIT_WATCH, 65, 57, 399, 16, ES_AUTOHSCROLL
+    PUSHBUTTON      "&Browse...", IDC_BTN_BROWSE, 471, 56, 61, 18
+
+    LTEXT           "Activity log", IDC_STATIC_LOG_HEADER, 12, 83, 126, 13
+    LTEXT           "WAL pending: --", IDC_STATIC_QUEUE, 12, 99, 520, 14, SS_ENDELLIPSIS
+    LISTBOX         IDC_LIST_LOG, 12, 117, 520, 145, LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_HSCROLL | WS_BORDER | WS_TABSTOP
+    LTEXT           "Status: Idle", IDC_STATIC_STATUS, 12, 267, 520, 14, SS_ENDELLIPSIS
 END
 
 STRINGTABLE
 BEGIN
     IDR_MAINFRAME           "FileClient"
 END
+
+#ifdef APSTUDIO_INVOKED
+1 TEXTINCLUDE
+BEGIN
+    "resource.h\0"
+END
+
+2 TEXTINCLUDE
+BEGIN
+    "#include ""winres.h""\r\n"
+    "\0"
+END
+
+3 TEXTINCLUDE
+BEGIN
+    "\0"
+END
+#endif
+#endif
+

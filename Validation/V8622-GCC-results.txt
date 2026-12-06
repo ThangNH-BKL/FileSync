@@ -1,0 +1,190 @@
+PASS 1366x768 scale100 panel=126 log=75 width=860 height=570
+PASS 1366x768 scale125 panel=124 log=74 width=1080 height=668
+PASS 1366x768 scale150 narrow panel=80 log=40 width=1260 height=650
+PASS 1600x900 scale125 panel=157 log=93 width=1140 height=720
+PASS 1920x1080 scale100 maximized panel=378 log=223 width=1860 height=970
+PASS 1920x1080 scale125 maximized panel=315 log=185 width=1860 height=970
+PASS 3840x2160 large panel=875 log=515 width=3560 height=1920
+PASS impossible-too-small rejected
+PASS server limits parser (bounds + invalid input + full ranges)
+PASS: V8.6.4 UI Server Tree + ALL disable/preserve + HostKey SMB
+PASS: v8.4 bounded AIMD + durability telemetry
+PASS: V8 durable event queue replay, ack, compaction, torn-tail rejection
+PASS V8.6.9: stable age, future timestamps, six-step backoff,
+       deduplication, no starvation, and protocol isolation
+PASS retention branch protocol v9 retains retry wire message
+PASS client/server retry handshake
+PASS server does not ACK failed SHA256
+PASS server uses per-file backoff
+PASS client defers locked snapshot file rather than abort
+PASS client eventually retries skipped file
+PASS client checks stable age
+PASS client transmits small file as literals
+PASS client forces literal after failed server hash
+PASS Server still hashes staging before commit
+PASS client only considers SHA-verified commit ACK success
+PASS no log rotation or publisher code
+PASS no old live source toggle
+PASS V8.6.11: unique drive-root view, legacy HostKey fallback suppressed, pause policies
+PASS V8.6.10 HostKey buttons 1366x768 100/125/150% and larger screens
+PASS V8.6.9 retry wire message preserved in v9
+PASS V8.6.9 stable deferred sync retained
+PASS HostKey live policy shared between dialog and session
+PASS Pause gate after authentication and before HELLO_ACK
+PASS Paused host uses retryable error, not permanent AuthFail
+PASS Pause checked during session and before file commit
+PASS Persistent operator pause and hidden history
+PASS Pausing state is not represented as already offline
+PASS Right click and two visible admin buttons
+PASS Delete history operation does not delete files
+PASS Delete limited to offline unpaused history
+PASS UI count of online offline paused and synced IP
+PASS Original Client drive path display
+PASS Virtual tree maps to physical Server paths independently
+PASS Lazy directory expansion bounded per opened folder
+PASS Root switch resets old HostKey list
+PASS No log publisher or producer rotation features
+PASS Original Safe Deferred Sync remains intact
+PASS V8.6.10 static source audit (not a Windows MFC build)
+PASS V8.6.11 source audit: unique Client drive-tree, safe IP fallback, unchanged protocol and server data layout
+PASS V8.6.12: client 9797 migration, instance identity, virtual IP tree policy
+PASS V8.6.17 mock: No/Yes takeover, visible replacement, bounded forced termination
+PASS V8.6.12 server UI label
+PASS V8.6.12 client UI label
+PASS IP Tree virtualization before disk enumeration
+PASS ServerRoot-scoped cached HostRoots avoid cross-root phantom paths
+PASS Tree clears nodes and storage cache each reload
+PASS HostKey list removes stale rows
+PASS Client 9000 -> 9797 migration
+PASS Server unchanged port settings
+PASS Separate machine-wide Server and Client-by-dir guards
+PASS Server startup guard before dialog
+PASS Client startup guard before dialog
+PASS Guard window identity on both dialogs
+PASS Guard window cleanup on both dialogs
+PASS Both apps process replacement messages
+PASS Both tray Exit starts watchdog and normal Stop
+PASS Informed consent before bounded forced exit
+PASS Watchdog terminates THIS process, not all background apps
+PASS Mutex abandons/crash recovery
+PASS No publisher or log rotation
+PASS Protocol v9 (explicit retention ACK)
+PASS V8.6.14: D/E/F in physical root, exact directories, overlaps, invalid paths
+PASS V8.6.14 CRC32 binding, reject old layout, corrupted and truncated records
+PASS V8.6.14 global LSM WAL keys retain full IP/Drive/Path hierarchy
+PASS V8.6.14 no duplicate .fsync_state, correct drive+path and legacy paths
+PASS Drive component is a physical folder with no colon
+PASS Shared Data+Metadata relative root
+PASS Protocol v9 with original message IDs
+PASS Handshake binds before ACK
+PASS Session metadata-root passes to versioning
+PASS No double .fsync_state from explicit Metadata root
+PASS Baseline derives ServerRoot from trusted caller, not fixed-depth or inner .fsync_state
+PASS Global WAL key uses all source path components
+PASS Dedicated v8614 registry is separate from mirrored metadata
+PASS Legacy ServerRoot cannot be activated automatically
+PASS Binding has V2 marker and CRC
+PASS Binding records are durable and never overwrite
+PASS Two HostKeys cannot write overlapping roots
+PASS Reparse parents guarded for Data and Metadata
+PASS Tree keeps Client drive marker with colon
+PASS Tree builds HostKeys from v8614 binding, not D metadata child
+PASS No new log publisher
+PASS VS2022 XML project structure
+PASS V8.6.15: sibling recovery not nested, no clobber, D/E/F data layout unchanged
+PASS ServerRoot preflight precedes socket/listen
+PASS Refusal stops engine before binding TCP
+PASS Successful startup logs ready
+PASS Root inspected without mutating files
+PASS ServerRoot ancestor junctions blocked
+PASS Missing root initialized only with safe existing parent
+PASS Active root marker verified
+PASS Legacy V8613 and unknown metadata are rejected
+PASS No implicit migration or metadata deletion
+PASS GUI only offers a separate root after explicit consent
+PASS No prompt or switch during automatic startup
+PASS Sibling candidate never nested in old root
+PASS Protocol v9 (explicit retention ACK)
+PASS Original Safe Deferred Sync retained
+PASS Original data and metadata mapping retained
+PASS Windows actual-root tests added
+PASS V8.6.15 source review and Visual Studio project XML
+PASS V8.6.16: first HostKey missing directory is allowed; denied, file and junction are rejected
+PASS use real Win32 attributes for first-time binding dir
+PASS no filesystem is_directory missing directory false error
+PASS missing directory must skip iteration and create atomic binding
+PASS only Win32 FILE_NOT_FOUND and PATH_NOT_FOUND accepted as missing
+PASS ACCESS_DENIED and unexpected errors fail closed
+PASS regular file and reparse path fail closed
+PASS directory enumeration errors fail closed
+PASS sibling overlap protection retained
+PASS old conflicting binding is checked before any new binding
+PASS corrupt marker and legacy roots still rejected
+PASS V8615 preflight still before TCP listen
+PASS TCP protocol v9 (retention ACK)
+PASS Safe Deferred Sync unchanged
+PASS Win32 test checks fresh root and first missing binding folder
+PASS Win32 test checks second hostkey and collision
+PASS Win32 test checks file in place of binding directory
+PASS MSVC Windows tests registered
+PASS MSVC project XML and V8.6.16 source review
+PASS V8.6.17: executable-root scope, old IP data guard, every Tree node physical D/E mapping
+PASS Only current FileServer executable directory can contain app support files
+PASS Existing IPv4-shaped data folder still rejected
+PASS Reparse/symlink blocked in app directory
+PASS Legacy metadata without marker still rejected
+PASS Data and metadata mapping unchanged
+PASS Drive D/E/F retained in tree route
+PASS Tree uses exact node storage mapping, no ancestor fallback
+PASS Both apps expose correct current version
+PASS Both apps asynchronous exit watchdog
+PASS Client Engine Stop moved off the MFC GUI thread
+PASS Server Stop already asynchronous
+PASS Takeover bounded and informed
+PASS New dialog visible after replacement
+PASS No data deletion in root preflight
+PASS TCP protocol v9 (explicit retention ACK)
+PASS Visual Studio XML integrity and V8.6.18 source audit
+PASS V8.6.18 Log folder policy, real extension filter, rename, WAL replay and burst tests
+PASS V8.6.18 exclusion source audit: inventory, watcher, old WAL, retry, server ingress, Tree, protocol
+PASS V8.6.19 Win32 mock: deletion eligibility, exclusive open, hardlinks, active transfer, denied operations, commit time stamp
+PASS V8.6.19 retention: exact UTC boundary, future/unknown timestamp, internal artifact protection, transfer/delete exclusion
+PASS Retention default OFF
+PASS One conditional worker and joined on Stop
+PASS Only validated binding roots, no arbitrary root scan
+PASS Reparse and private names rejected; ancestor handles pinned
+PASS Age and single-link check repeated on exact exclusive file handle
+PASS Only per-file handle disposition, never recursive delete
+PASS Gate acquired before resolving signatures
+PASS Gate released on existing transfer exit paths
+PASS Stage timestamp before publishing verified new file
+PASS Root-specific confirmed opt-in, default No
+PASS Checkbox and tree invalidation
+PASS V8.6.18 Log exclusions and protocol v9
+PASS Windows tests added to actual Tests project
+PASS V8.6.19 static audit and Visual Studio XML
+PASS V8620: real isolated history WAL/SST replay, drive/generation isolation, reservations not commits, exact skip ACK and progress
+PASS Explicit v9 skip ACK, not FILE_COMMITTED
+PASS No-resync defaults off and is scoped to selected root
+PASS Missing physical generation required, no skip for reservation alone
+PASS Durable history before physical deletion while holding gate
+PASS Verified commits/unchanged and explicit skip separate
+PASS History distinct from baseline index
+PASS History startup validation precedes listening
+PASS Bounded nonrecursive skip processing
+PASS Exact on-wire identity in WAL acknowledgment
+PASS Existing Windows test project contains actual loopback and retention tests
+PASS V8.6.20 source checks (not a Windows build)
+PASS V8.6.21 host status lifecycle, ordering, identity, 512-host simulated updates
+PASS Completion gated on inventory, spool, active, pending, scheduled buffer and failures
+PASS Publication protected by progress lock; same per-session snapshot read by UI
+PASS Deferred work publishes pending not DONE
+PASS Scheduled events publish after releasing mutex
+PASS Stable ordering updates identity lookup
+PASS Row selection/focus restored by identity, menu actions resolve fresh identity
+PASS No redraw of unchanged icon and no blink on done
+PASS Current server title and unchanged protocol v9
+PASS Windows real loopback checks DONE after initial sync/reconnect
+PASS V8.6.21 source audit (not a Windows build)
+PASS V8622 counts, transitions, 512 hosts, contextual compact log formatting
+PASS V8622 source wiring (not Windows runtime)

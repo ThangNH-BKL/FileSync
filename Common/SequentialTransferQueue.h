@@ -1,95 +1,81 @@
 #pragma once
-// Single-flight, server-driven file order: smallest size first; for equal sizes,
-// newest modification time first; stable lexical path for exact ties.
-// Pure C++17 to enable native unit testing without Windows/MFC.
+// Single-flight queue. Prefer small files until age threshold; then oldest
+// ready file first. Updates/defer preserve original arrival, not cooldown.
 #include <chrono>
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
-
+#include <algorithm>
 namespace fsyn {
 class SequentialTransferQueue {
 public:
-    using Clock = std::chrono::steady_clock;
-    using TimePoint = Clock::time_point;
+    using Clock=std::chrono::steady_clock;
+    using TimePoint=Clock::time_point;
+    static constexpr auto kAging=std::chrono::minutes(5);
     struct File {
-        std::string path;
-        uint64_t size = 0;
-        int64_t modifiedNs = 0;
-        TimePoint notBefore{};
+        std::string path;uint64_t size=0;int64_t modifiedNs=0;
+        TimePoint notBefore{}, firstQueued{};
+        bool deferred=false;
     };
-
-    // Update one file's priority when the watcher reports a change.
-    // It may be queued again while an older version of that file is active.
-    void Enqueue(const std::string& path, uint64_t size, int64_t modifiedNs,
-                 TimePoint notBefore = TimePoint{}) {
-        if (path.empty()) return;
-        auto old = files_.find(path);
-        if (old != files_.end()) {
-            order_.erase(old->second);
-            files_.erase(old);
+    struct Stats {size_t pending=0,deferred=0;uint64_t oldestSeconds=0;};
+    void Enqueue(const std::string& path,uint64_t size,int64_t modifiedNs,
+                 TimePoint notBefore=TimePoint{},TimePoint now=Clock::now()) {
+        if(path.empty())return;
+        auto old=files_.find(path);
+        auto first=now;bool deferred=notBefore>now;
+        if(old!=files_.end()){
+            first=old->second.firstQueued;deferred=deferred||old->second.deferred;
+            notBefore=(std::max)(notBefore,old->second.notBefore);
+            Erase(old->second);files_.erase(old);
         }
-        File item{path, size, modifiedNs, notBefore};
-        files_.emplace(path, item);
-        order_.insert(std::move(item));
+        Insert({path,size,modifiedNs,notBefore,first,deferred});
     }
-
-    bool BeginNext(File& out, TimePoint now = Clock::now()) {
-        if (active_) return false;  // Exactly one file may be in flight.
-        for (auto it = order_.begin(); it != order_.end(); ++it) {
-            if (it->notBefore > now) continue;
-            out = *it;
-            active_ = out;
-            files_.erase(it->path);
-            order_.erase(it);
-            return true;
+    bool BeginNext(File& out,TimePoint now=Clock::now()) {
+        if(active_)return false;
+        auto aged=age_.end();
+        for(auto it=age_.begin();it!=age_.end() && now-it->firstQueued>=kAging;++it){
+            if(it->notBefore<=now){aged=it;break;}
         }
-        return false;
+        if(aged!=age_.end())out=*aged;
+        else {
+            auto it=std::find_if(order_.begin(),order_.end(),[now](const File& e){return e.notBefore<=now;});
+            if(it==order_.end())return false;
+            out=*it;
+        }
+        active_=out;Erase(out);files_.erase(out.path);return true;
     }
-
-    const File* Active() const { return active_ ? &*active_ : nullptr; }
-    size_t PendingCount() const { return files_.size(); }
-    bool HasEligible(TimePoint now=Clock::now()) const {
-        for(const auto& e:order_) if(e.notBefore<=now) return true;
-        return false;
+    const File* Active() const {return active_?&*active_:nullptr;}
+    size_t PendingCount() const {return files_.size();}
+    bool HasEligible(TimePoint now=Clock::now()) const {return !due_.empty()&&due_.begin()->notBefore<=now;}
+    bool HasPending(const std::string& path) const {return files_.find(path)!=files_.end();}
+    Stats GetStats(TimePoint now=Clock::now()) const {
+        Stats s;s.pending=files_.size();
+        s.deferred=deferredCount_;
+        if(!age_.empty() && now>age_.begin()->firstQueued)
+            s.oldestSeconds=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(now-age_.begin()->firstQueued).count());
+        return s;
     }
-    bool HasPending(const std::string& path) const { return files_.find(path)!=files_.end(); }
-
-    bool Commit(const std::string& path) {
-        if (!active_ || active_->path != path) return false;
-        active_.reset();
+    bool Commit(const std::string& path){if(!active_||active_->path!=path)return false;active_.reset();return true;}
+    bool Defer(const std::string& path,TimePoint eligibleAt){
+        if(!active_||active_->path!=path)return false;
+        File prior=*active_;active_.reset();auto it=files_.find(path);
+        if(it!=files_.end()){
+            File updated=it->second;Erase(updated);files_.erase(it);
+            updated.firstQueued=(std::min)(updated.firstQueued,prior.firstQueued);
+            updated.notBefore=(std::max)(updated.notBefore,eligibleAt);updated.deferred=true;Insert(updated);
+        }else{prior.notBefore=eligibleAt;prior.deferred=true;Insert(prior);}
         return true;
     }
-
-    // Source changed / temporarily inaccessible: preserve staging data and
-    // retry later, allowing other ready files to proceed in the meantime.
-    bool Defer(const std::string& path, TimePoint eligibleAt) {
-        if (!active_ || active_->path != path) return false;
-        File prior = *active_;
-        active_.reset();
-        auto pending = files_.find(path);
-        if (pending == files_.end()) {
-            Enqueue(path, prior.size, prior.modifiedNs, eligibleAt);
-        } else {
-            File updated = pending->second;
-            if (updated.notBefore < eligibleAt) updated.notBefore = eligibleAt;
-            Enqueue(updated.path, updated.size, updated.modifiedNs, updated.notBefore);
-        }
-        return true;
-    }
-
 private:
-    struct Order {
-        bool operator()(const File& a, const File& b) const {
-            if (a.size != b.size) return a.size < b.size;
-            if (a.modifiedNs != b.modifiedNs) return a.modifiedNs > b.modifiedNs;
-            return a.path < b.path;
-        }
-    };
-    std::set<File, Order> order_;
-    std::map<std::string, File> files_;
-    std::optional<File> active_;
+    struct Order {bool operator()(const File& a,const File& b)const {if(a.size!=b.size)return a.size<b.size;if(a.modifiedNs!=b.modifiedNs)return a.modifiedNs>b.modifiedNs;return a.path<b.path;}};
+    struct Age {bool operator()(const File& a,const File& b)const {if(a.firstQueued!=b.firstQueued)return a.firstQueued<b.firstQueued;return a.path<b.path;}};
+    struct Due {bool operator()(const File& a,const File& b)const {if(a.notBefore!=b.notBefore)return a.notBefore<b.notBefore;return a.path<b.path;}};
+    void Insert(const File& f){files_.emplace(f.path,f);order_.insert(f);age_.insert(f);due_.insert(f);if(f.deferred)++deferredCount_;}
+    void Erase(const File& f){order_.erase(f);age_.erase(f);due_.erase(f);if(f.deferred)--deferredCount_;}
+    std::set<File,Order> order_;std::set<File,Age> age_;std::set<File,Due> due_;
+    size_t deferredCount_=0;
+    std::map<std::string,File> files_;std::optional<File> active_;
 };
-} // namespace fsyn
+}

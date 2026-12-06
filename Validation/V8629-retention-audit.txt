@@ -1,0 +1,14 @@
+PASS Retention default OFF
+PASS One conditional worker and joined on Stop
+PASS Only validated binding roots, no arbitrary root scan
+PASS Reparse and private names rejected; ancestor handles pinned
+PASS Age and single-link check repeated on exact exclusive file handle
+PASS Only per-file handle disposition, never recursive delete
+PASS Gate acquired before resolving signatures
+PASS Gate released on existing transfer exit paths
+PASS Stage timestamp before publishing verified new file
+PASS Root-specific confirmed opt-in, default No
+PASS Checkbox and tree invalidation
+PASS V8.6.18 Log exclusions and protocol v10
+PASS Windows tests added to actual Tests project
+PASS V8.6.19 static audit and Visual Studio XML

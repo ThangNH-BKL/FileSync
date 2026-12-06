@@ -1,0 +1,43 @@
+PASS Retention default OFF
+PASS One conditional worker and joined on Stop
+PASS Only validated binding roots, no arbitrary root scan
+PASS Reparse and private names rejected; ancestor handles pinned
+PASS Age and single-link check repeated on exact exclusive file handle
+PASS Only per-file handle disposition, never recursive delete
+PASS Gate acquired before resolving signatures
+PASS Gate released on existing transfer exit paths
+PASS Stage timestamp before publishing verified new file
+PASS Root-specific confirmed opt-in, default No
+PASS Checkbox and tree invalidation
+PASS V8.6.18 Log exclusions and protocol v10
+PASS Windows tests added to actual Tests project
+PASS V8.6.19 static audit and Visual Studio XML
+PASS V8620: real isolated history WAL/SST replay, drive/generation isolation, reservations not commits, exact skip ACK and progress
+PASS Explicit v10 skip ACK, not FILE_COMMITTED
+PASS No-resync defaults off and is scoped to selected root
+PASS Missing physical generation required, no skip for reservation alone
+PASS Durable history before physical deletion while holding gate
+PASS Verified commits/unchanged and explicit skip separate
+PASS History distinct from baseline index
+PASS History startup validation precedes listening
+PASS Bounded nonrecursive skip processing
+PASS Exact on-wire identity in WAL acknowledgment
+PASS Existing Windows test project contains actual loopback and retention tests
+PASS V8.6.20 source checks (not a Windows build)
+PASS V8.6.21 host status lifecycle, ordering, identity, 512-host simulated updates
+PASS Completion gated on inventory, spool, active, pending, scheduled buffer and failures
+PASS Publication protected by progress lock; same per-session snapshot read by UI
+PASS Deferred work publishes pending not DONE
+PASS Scheduled events publish after releasing mutex
+PASS Stable ordering updates identity lookup
+PASS Row selection/focus restored by identity, menu actions resolve fresh identity
+PASS No redraw of unchanged icon and no blink on done
+PASS Current server title and unchanged protocol v10
+PASS Windows real loopback checks DONE after initial sync/reconnect
+PASS V8.6.21 source audit (not a Windows build)
+PASS V8622 counts, transitions, 512 hosts, contextual compact log formatting
+PASS V8622 source wiring (not Windows runtime)
+PASS V8623 per-HostKey progress, partial inventory, retries, retention, large counts, duplicate/reconnect/offline, 512 hosts
+PASS V8623 source wiring and project XML (not Windows runtime)
+PASS V8624 bounded wire, malformed records, progress, independent FIFO lanes, isolated persistent index, torn WAL, batch flushes=4 for 500 entries
+PASS V8624 integration source audit and project XML (not Windows runtime)

@@ -1,0 +1,17 @@
+PASS V8630 four sources, legacy alias, same-root reconnect, overlap, collision, limits, admin policy, tree, 16-thread lease
+PASS V8.6.14 CRC32 binding, reject old layout, corrupted and truncated records
+PASS actual TCP peer, complete WatchRoot, legacy EXE field advisory
+PASS new binding SHA256, existing binding resolved by path
+PASS legacy record CRC, UTF8, recomputed physical path and corruption refusal
+PASS legacy aliases and original physical paths preserved
+PASS overlap, duplicate record, new name collision and bounded registry
+PASS Windows ordinal comparison and short alias protection for existing and new roots
+PASS no overwrite or adoption of unbound destinations
+PASS resolved key before policy, lease and ACK
+PASS lease held until stage and report closed
+PASS stable spool namespace and displayed source
+PASS admin keys use case canonicalization, history intact
+PASS tree and retention still consume single registry, no invented route on corruption
+PASS protocol 13 and .log/report wiring
+PASS actual Windows tests included in preexisting Tests project
+PASS project XML (not MSVC build)

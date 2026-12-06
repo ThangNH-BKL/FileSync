@@ -5,6 +5,8 @@
 #include <string>
 #include <mutex>
 #include <cstdio>
+#include <vector>
+#include <cstdint>
 
 namespace fsyn {
 
@@ -18,7 +20,7 @@ public:
     Logger& operator=(const Logger&) = delete;
 
     // Mở file (append). Trả false nếu không mở được.
-    bool Open(const std::wstring& pathUtf16);
+    bool Open(const std::wstring& pathUtf16, bool enableSnapshot = false);
 
     // Ghi 1 dòng. Nếu file chưa Open → ghi ra stderr.
     void Log(LogLevel lv, const std::string& msg);
@@ -26,7 +28,10 @@ public:
     // Log lỗi Win32 kèm mã lỗi.
     void LogWin32(LogLevel lv, const std::string& msg, DWORD err);
 
+    // Immutable, bounded copy of the current log under the writer mutex.
+    bool Snapshot(std::vector<uint8_t>& out);
     void Close();
+    void SetContext(std::string context);
 
     // Callback tuỳ chọn: nhận mỗi dòng log (đã có timestamp) để UI hiển thị.
     using Sink = void(*)(void* ctx, LogLevel lv, const std::string& line);
@@ -39,6 +44,8 @@ private:
     std::mutex  mu_;
     FILE*       fp_        = nullptr;
     std::wstring path_;
+    std::string context_;
+    bool        snapshotEnabled_ = false;
     uint64_t    size_      = 0;
     Sink        sink_      = nullptr;
     void*       sinkCtx_   = nullptr;

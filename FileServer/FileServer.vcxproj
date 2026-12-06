@@ -39,6 +39,8 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
       <WarningLevel>Level4</WarningLevel>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <DebugInformationFormat>OldStyle</DebugInformationFormat>
       <SDLCheck>true</SDLCheck>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
@@ -62,6 +64,8 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
       <WarningLevel>Level4</WarningLevel>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <DebugInformationFormat>OldStyle</DebugInformationFormat>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
@@ -81,6 +85,7 @@
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
+      <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
     </Link>
     <Manifest>
       <AdditionalManifestFiles>FileServer.manifest;%(AdditionalManifestFiles)</AdditionalManifestFiles>
@@ -89,8 +94,14 @@
   <ItemGroup>
     <ClInclude Include="CFServerApp.h" />
     <ClInclude Include="CFServerDlg.h" />
+    <ClInclude Include="SimpleExeCopyDialog.h" />
+    <ClInclude Include="SimpleExeCopy.h" />
+    <ClInclude Include="..\Common\ExeCopyPolicy.h" />
+    <ClInclude Include="..\Common\ExeCopyWin.h" />
     <ClInclude Include="ServerDialogLayout.h" />
     <ClInclude Include="resource.h" />
+    <ClInclude Include="..\Common\DashboardAppearance.h" />
+    <ClInclude Include="..\Common\DialogActivityLog.h" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="targetver.h" />
     <ClInclude Include="pch.h" />
@@ -98,6 +109,7 @@
   <ItemGroup>
     <ClCompile Include="CFServerApp.cpp" />
     <ClCompile Include="CFServerDlg.cpp" />
+    <ClCompile Include="SimpleExeCopyDialog.cpp" />
     <ClCompile Include="pch.cpp">
       <PrecompiledHeader>Create</PrecompiledHeader>
     </ClCompile>
@@ -107,7 +119,6 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="FileServer.manifest" />
-    <None Include="FileServer.rc2" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Common\Common.vcxproj">

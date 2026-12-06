@@ -79,15 +79,19 @@ bool Unmarshal(const uint8_t* p, uint32_t n, HelloMsg& out) {
 // ============================ HELLO_ACK ============================
 bool Marshal(const HelloAckMsg& m, std::vector<uint8_t>& out) {
     out.clear();
+    if (m.skipLogFiles > 1) return false;
     WU8(out, m.ok);
     WI64(out, m.serverTimeMs);
-    return true;
+    WU8(out, m.skipLogFiles);
+    return WStr(out,m.extensionSpec,4096);
 }
 bool Unmarshal(const uint8_t* p, uint32_t n, HelloAckMsg& out) {
     R r{ p, n };
     out.ok           = r.U8();
     out.serverTimeMs = r.I64();
-    return r.Tail();
+    out.skipLogFiles = r.U8();
+    out.extensionSpec = r.Str(4096);
+    return r.Tail() && out.skipLogFiles <= 1;
 }
 
 // ============================ TREE_SNAPSHOT ============================

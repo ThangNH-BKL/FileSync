@@ -6,6 +6,7 @@
 #include <string>
 #include <cstdint>
 #include "Logger.h"
+#include "ExeCopyPolicy.h"
 
 namespace fsyn {
 
@@ -34,11 +35,16 @@ public:
     // Client: 1 file đã gửi xong.
     virtual void OnFileDone(const std::string&, uint64_t) {}
 
+    // Client-only: a bounded request on the established Server connection.
+    // UI must validate the current installation/boot before orderly Exit.
+    virtual void OnClientExitForCopy(const exe_copy::Record&) {}
+
     // Server: danh sách client thay đổi (chỉ gọi khi có client connect/disconnect).
     virtual void OnClientListChanged() {}
 
     // Server: cây thư mục cập nhật (thêm 1 relPath).
     virtual void OnTreeUpdate(const std::string&) {}
+    virtual void OnRetentionSweep() {} // Server-only: batched Data deletion
 
     // Tiến trình (tùy chọn).
     virtual void OnProgress(uint64_t, uint64_t) {}

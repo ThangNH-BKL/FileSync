@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $PSScriptRoot '..'
 $dlg = Get-Content -LiteralPath (Join-Path $root 'FileServer\CFServerDlg.cpp') -Raw -Encoding UTF8
@@ -16,7 +16,7 @@ $checks = @(
  @{Name='UI passes active transfers to ServerEngine';OK=($dlg.Contains('cfg.maxActiveTransfers = maxTransfers;'))},
  @{Name='UI values override legacy environment';OK=($dlg.Contains('cfg.limitsFromDialog = true') -and $config.Contains('limitsFromDialog = false') -and ($engine -match 'if\s*\(!cfg_\.limitsFromDialog\s*&&'))},
  @{Name='Editable only when Server stopped';OK=($dlg.Contains('IDC_EDIT_MAX_CLIENTS)->EnableWindow(enabled)') -and $dlg.Contains('IDC_EDIT_ACTIVE_TRANSFERS)->EnableWindow(enabled)'))},
- @{Name='New version label';OK=($dlg.Contains('FileServer V8.6.5 - File Sync') -or $dlg.Contains('FileServer V8.6.6 - File Sync'))}
+ @{Name='New version label';OK=($dlg.Contains('FileServer V8.6.5 - File Sync') -or $dlg.Contains('FileServer V8.6.6 - File Sync') -or $dlg.Contains('FileServer V8.6.9 - File Sync') -or $dlg.Contains('FileServer V8.6.10 - File Sync') -or $dlg.Contains('FileServer V8.6.13 - File Sync') -or $dlg.Contains('FileServer V8.6.14 - File Sync') -or $dlg.Contains('FileServer V8.6.20 - File Sync') -or $dlg.Contains('FileServer V8.6.22 - File Sync'))}
 )
 $failed=0
 foreach ($c in $checks) { if($c.OK){ Write-Host ('PASS: '+$c.Name) } else { Write-Host ('FAIL: '+$c.Name) -ForegroundColor Red; $failed++ } }

@@ -1,0 +1,9 @@
+PASS torn tail recovery, complete CRC corruption fail-closed
+PASS count limit, disk reserve, pressure recovery, controlled reconciliation
+PASS selective compaction, pinned record, segment reclamation, bounded hot window
+PASS four concurrent producers and ACK consumer
+PASS byte quota with long paths, retained accepted durable records
+PASS abrupt process exit after durable event and ACK batches
+PASS legacy import, exact sequence ACK, later generation, persisted retry+age, reconnect, reclaim
+PASS simulated 1h live heartbeat; real RX silence still expires
+PASS scale pending=20000 bytes=4369090 flushes=79 insert_ms=237 total_ms=2028

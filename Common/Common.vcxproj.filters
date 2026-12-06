@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <Filter Include="Source"><UniqueIdentifier>{aaaaaaaa-0000-0000-0000-000000000001}</UniqueIdentifier></Filter>
@@ -41,6 +41,8 @@
     <ClInclude Include="FileVersionStore.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ShardedBaselineIndex.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="DurableEventLog.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="SegmentedEventLog.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ClientHealth.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="UsnJournalGuard.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="DiskBaselineLookup.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="DurableWalGroupCommit.h"><Filter>Header</Filter></ClInclude>
@@ -50,13 +52,25 @@
     <ClInclude Include="DiskSnapshotSpool.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="V5Wire.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="Protocol.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="DefaultTokenPolicy.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="FrameCodec.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="SessionActivity.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="Crypto.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="Util.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="CompactSyncLog.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="Logger.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="PathSanitizer.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="FileIo.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ExtensionFilter.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="LogFolderPolicy.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ClientReportPolicy.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="RetentionPolicy.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="RetentionHistory.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="FastUnchangedPolicy.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="VerificationBenchmark.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="FastUnchangedFile.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="VerifiedUnchangedIndex.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ServerRetention.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="DeltaSync.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="Scheduler.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="Callbacks.h"><Filter>Header</Filter></ClInclude>
@@ -65,7 +79,23 @@
     <ClInclude Include="ClientEngine.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ClientSession.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="SequentialTransferQueue.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="SafeDeferredSyncPolicy.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="InstanceIdentity.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ExecutableRootPolicy.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="UiMirroredTreeMapping.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="WinSingleInstance.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="UiTreeScanPolicy.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="UiHostRootScope.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ServerDataLayout.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="BindingDirectoryProbe.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ServerLayoutBinding.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="SourceHostIdentity.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ServerRootSuggestion.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="LsmClientKey.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="MetadataPathPolicy.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ServerEngine.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ExeCopyPolicy.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ExeCopyWin.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="SchedulerThread.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="pch.h"><Filter>Header</Filter></ClInclude>
   </ItemGroup>

@@ -1,4 +1,4 @@
-#include "framework.h"
+﻿#include "framework.h"
 #include "MiniTest.h"
 #include "FrameCodec.h"
 #include "Protocol.h"
@@ -85,9 +85,29 @@ TEST(framing_truncated_input_fails) {
     EXPECT_TRUE(SendFull(s1, &h, sizeof(h), 2000, stop, err));
     uint8_t half[50] = { 0 };
     EXPECT_TRUE(SendFull(s1, half, 50, 2000, stop, err));
-    // Không đóng socket → RecvFrame timeout (500ms)
+    // EOF on a partial frame must fail without waiting for the progress deadline.
+    shutdown(s1, SD_SEND);
     FrameCodec c2(s2);
     MsgType t; std::vector<uint8_t> got;
     EXPECT_FALSE(c2.RecvFrame(t, got, 500, stop, err));
     closesocket(s1); closesocket(s2);
+}
+
+TEST(framing_slow_payload_and_shared_rx) {
+    SOCKET s1=INVALID_SOCKET,s2=INVALID_SOCKET; MakeSocketPair(s1,s2);
+    std::atomic<bool> stop{false}, sent{false};
+    SessionActivity activity(1);
+    FrameHeader h{};h.magic=kMagic;h.version=kVersion;h.type=(uint16_t)MsgType::HEARTBEAT;h.payloadLen=2;
+    std::thread sender([&]{std::string e;uint8_t a=7,b=8;
+        bool ok=SendFull(s1,&h,sizeof(h),2000,stop,e)&&SendFull(s1,&a,1,2000,stop,e);
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        sent.store(ok&&SendFull(s1,&b,1,2000,stop,e));
+    });
+    FrameCodec nested(s2,&activity);MsgType t;std::vector<uint8_t> payload;std::string err;
+    bool ok=nested.RecvFrame(t,payload,500,stop,err);
+    sender.join();
+    EXPECT_TRUE(ok); EXPECT_TRUE(sent.load()); EXPECT_EQ(payload.size(),size_t(2));
+    EXPECT_TRUE(activity.RxAge()<2000);
+    EXPECT_FALSE(activity.ReceiveIdleExpired(SessionActivity::NowMs(),60000));
+    closesocket(s1);closesocket(s2);
 }

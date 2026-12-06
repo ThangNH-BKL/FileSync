@@ -1,0 +1,30 @@
+V8.6.33.1 Server dialog / project source review
+Environment: Linux; MSVC/MFC/Windows execution NOT RUN.
+
+PASS XML and referenced source/resource/project paths: Common/Common.vcxproj
+PASS XML and referenced source/resource/project paths: Common/Common.vcxproj.filters
+PASS XML and referenced source/resource/project paths: FileClient/FileClient.vcxproj
+PASS XML and referenced source/resource/project paths: FileClient/FileClient.vcxproj.filters
+PASS XML and referenced source/resource/project paths: FileServer/FileServer.vcxproj
+PASS XML and referenced source/resource/project paths: FileServer/FileServer.vcxproj.filters
+PASS solution terminates at EndGlobal: FileClient.sln
+PASS solution terminates at EndGlobal: FileServer.sln
+PASS solution terminates at EndGlobal: FileSync.sln
+PASS Server resource IDs unique; new dialog/button IDs defined.
+
+Manual code review:
+- All UNC/source reads and writes are in joined worker threads, never in the UI timer.
+- Immutable selected Target copies and one held Source handle per batch.
+- At most two mailbox records per selected HostKey; mutex protects records; completion published through atomic flag.
+- GUI uses timer drain; worker has no HWND/MFC references and invokes only gated Exit callback.
+- Dispatch mutex protects ServerEngine lifetime across scheduled Stop/move/destruction.
+- Explicit Server Exit defers its watchdog until current copy worker completes and dialog closes.
+- Stop closes no active copy handle; it prevents the next HostKey. Copy batch stops after its first failure.
+- All Online refreshes exact HostKey/IP/watchRoot liveness before selecting; each batch refreshes liveness.
+- Full failure detail is available by double-click after a HostKey operation.
+- Enter never starts copy; copy requires the explicit Copy Selected button.
+- Common/Client/Server projects contain every newly added header/source and no added external runtime.
+
+Not established by these checks:
+- Native Windows build/link, MFC rendering at every DPI, and live TCP/SMB behavior.
+- UNC permissions, SMB server ReplaceFile behavior, locked files, disconnects, or real client WAL shutdown.

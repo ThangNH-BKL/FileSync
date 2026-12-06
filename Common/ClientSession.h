@@ -7,11 +7,21 @@
 #include "ExtensionFilter.h"
 #include "SequentialTransferQueue.h"
 #include "TransferProgress.h"
+#include "SafeDeferredSyncPolicy.h"
 #include "V5Wire.h"
 #include "FileVersionStore.h"
 #include "GlobalTransferControl.h"
 #include "DiskSnapshotSpool.h"
 #include "PerfDiagnostics.h"
+#include "FastUnchangedPolicy.h"
+#include "VerificationBenchmark.h"
+#include "HostKeyPolicy.h"
+#include "SourceHostIdentity.h"
+#include "SessionActivity.h"
+#include "ClientReportPolicy.h"
+#include "Crypto.h"
+#include "ExeCopyPolicy.h"
+#include <shared_mutex>
 #include <array>
 #include <windows.h>
 #include <winsock2.h>
@@ -20,13 +30,19 @@
 #include <atomic>
 #include <mutex>
 #include <vector>
+#include <deque>
 #include <unordered_map>
 #include <memory>
+#include <chrono>
 
 namespace fsyn {
 class Logger;
+enum class LogLevel;
 class IUiCallbacks;
 class FileIo;
+class FrameCodec;
+namespace retention_history {class History;}
+namespace fast_unchanged {class VerifiedIndex;}
 
 class ClientSession {
 public:
@@ -37,6 +53,13 @@ public:
         std::string     expectedToken;
         ExtensionFilter filter;          // bản sao (thread-safe)
         std::shared_ptr<GlobalTransferControl> transferControl;
+        std::shared_ptr<HostKeyPolicy> hostKeyPolicy;
+        bool retentionEnabled = false;
+        bool noResyncDeleted = false;
+        std::shared_ptr<retention_history::History> deletionHistory;
+        std::shared_ptr<fast_unchanged::VerifiedIndex> verifiedIndex;
+        bool fastUnchangedEnabled=true;
+        bool comparisonLogEnabled=false;
     };
 
     ClientSession(Params params, IUiCallbacks* ui, Logger* log);
@@ -44,6 +67,8 @@ public:
 
     void Start();
     void Stop();
+    // Bounded enqueue only; the owning session thread performs network I/O.
+    bool EnqueueExitForCopy(const exe_copy::Record& request,std::string& error);
 
     bool IsInWindow() const       { return inWindow_.load(); }
     void SetInWindow(bool inWin);   // gọi từ SchedulerThread
@@ -52,7 +77,15 @@ public:
     std::string PeerIp() const     { std::lock_guard<std::mutex> g(metaMu_); return peerIp_; }
     ClientConnectionInfo ConnectionInfo() const {
         std::lock_guard<std::mutex> g(metaMu_);
-        return {hostKey_, peerIp_, clientWatchRoot_};
+        std::lock_guard<std::mutex> p(progressMu_);
+        auto health=publishedHealth_;
+        if(health.connected){
+            const auto now=client_health::NowMs();
+            health.uptimeSeconds=client_health::Elapsed(now,health.connectedMs)/1000;
+            health.rxAgeSeconds=sessionActivity_.RxAge(now)/1000;
+        }
+        return {hostKey_, peerIp_, clientWatchRoot_, publishedSyncState_,
+                HostFileProgress::From(publishedProgress_, publishedFileInventoryComplete_),publishedQueue_,health};
     }
     // Thread-safe snapshot; never expose the session-owned transfer queue to MFC.
     TransferProgress GetProgress() const {
@@ -61,17 +94,37 @@ public:
     }
 
 private:
+    void LogSession(LogLevel level,const std::string& message);
+    void LogSessionWin32(LogLevel level,const std::string& message,DWORD error);
     void ThreadProc();
+    bool SendPendingExitForCopy(FrameCodec& codec);
+    void CancelSession();
+    void PublishQueueStats();
     bool DoHandshake();
     void HandleFrame(MsgType type, const std::vector<uint8_t>& payload);
+    void ObserveHeartbeat(const std::vector<uint8_t>& payload,bool allowReport);
     void HandleTreeSnapshot(const std::vector<uint8_t>& payload);
+    void MaybeRequestClientReport();
+    void HandleClientReport(MsgType type,const std::vector<uint8_t>& payload);
+    void ResetClientReport();
+    bool reportRequested_=false, reportFinished_=false, reportSlot_=false, reportFailed_=false;
+    uint64_t reportBytes_=0;
+    std::chrono::steady_clock::time_point reportNext_{}, reportDeadline_{};
+    HANDLE reportHandle_=INVALID_HANDLE_VALUE;
+    std::unique_ptr<Sha256> reportHash_;
+    std::wstring reportStage_, reportDestination_;
     void HandleTreeEnd();
     void HandleFileEvent(const std::vector<uint8_t>& payload);
+    bool PrepareTransferStage(const std::wstring& destination, bool delta, std::wstring& stage) const;
+    bool PublishTransferStage(const std::wstring& stage, const std::wstring& destination,
+                              bool replace, const uint8_t expectedSha[32]);
     void HandleBlockHashes(const std::vector<uint8_t>& payload);
     void HandleFileChunk(const std::vector<uint8_t>& payload);
     void HandleFileDone(const std::vector<uint8_t>& payload);
     void HandleFileDeferred(const std::vector<uint8_t>& payload);
     bool SendV5Signatures(const std::string& path);
+    bool SendRetentionSkip(const std::string& path,const std::string& id);
+    bool RememberVerified(const std::wstring& destination,const std::string& id);
     void HandleV5Begin(const std::vector<uint8_t>&);
     void HandleV5Copy(const std::vector<uint8_t>&);
     void HandleV5Check(const std::vector<uint8_t>&);
@@ -79,6 +132,7 @@ private:
     void HandleV5Finish(const std::vector<uint8_t>&);
     void HandleV5Unchanged(const std::vector<uint8_t>&);
     void FailV5(const std::string& message);
+    void RetryBadReconstruction(const std::string& path);
     void TryStartNextFile();
     bool SendCommitted(const FileDoneMsg& committed, bool changed = true);
     void PublishProgress(); // called only on ThreadProc/session thread
@@ -102,14 +156,23 @@ private:
 
     std::thread      thread_;
     std::atomic<bool> stop_{false};
+    std::mutex socketMu_;
+    SessionActivity sessionActivity_;
     std::atomic<bool> dead_{false};
     std::atomic<bool> inWindow_{true};
+    std::atomic<bool> exitCopyReady_{false};
+    std::mutex exitCopyMu_;
+    exe_copy::Record exitCopyRequest_{};
+    bool exitCopyPending_=false,exitCopyOutstanding_=false;
+    std::chrono::steady_clock::time_point exitCopyDeadline_{};
 
     mutable std::mutex metaMu_;
     std::string        hostKey_;
+    source_host::SessionLease sourceLease_;
     std::string        clientWatchRoot_; // From authenticated HELLO, never used for server paths
     std::string        peerIp_;
-    std::wstring       clientRoot_;   // <serverRoot>\<hostKey>
+    std::wstring       clientRoot_;   // V8.6.14 physical: <serverRoot>\IP\Drive\ClientPath
+    std::wstring       metadataRoot_; // V8.6.14 metadata: <serverRoot>\.fsync_state\IP\Drive\ClientPath
 
     // Hàng đợi khi OUT_OF_WINDOW
     std::mutex                 pendingMu_;
@@ -158,18 +221,41 @@ private:
     uint64_t v5AdvertisedSize_ = 0;
     std::array<uint8_t,32> v5AdvertisedSha_{};
     SequentialTransferQueue                       transferQueue_;
+    safe_defer::RetryTracker                      retryDelays_;
+    std::atomic<bool>                             fatalSession_{false};
     DiskSnapshotSpool                             snapshotSpool_;
     bool                                          snapshotSpoolFinished_ = false;
     uint64_t                                      snapshotSpoolRemaining_ = 0;
     uint64_t                                      snapshotSpoolReservedBytes_ = 0;
     void ReleaseSnapshotSpoolBudget();
     bool LoadSnapshotBatch();
+    void HandleVerifyBatch(const std::vector<uint8_t>& payload);
+    std::deque<TreeEntry> snapshotCandidates_;
+    std::vector<TreeEntry> verifyBatch_;
+    std::chrono::steady_clock::time_point verifyDeadline_{},verifyStarted_{};
+    uint64_t fastVerified_=0,fastCacheHits_=0,fastFallback_=0,fastBatches_=0,fastWallUs_=0;
+    bool verifiedCacheWarned_=false;
+    verification_benchmark::SessionReport comparisonReport_;
+    void ReportComparison(HostSyncState state, bool closing, bool inventoryComplete);
     bool                                          activeTransferSlot_ = false;
+    bool                                          activeVerificationSlot_ = false;
+    std::shared_lock<std::shared_mutex> retentionLease_;
     void ReleaseTransferSlot();
     // Only session thread mutates these; UI reads the published copy under lock.
     TransferProgress                             progressCounters_;
     mutable std::mutex                           progressMu_;
     TransferProgress                             publishedProgress_;
+    QueueInfo publishedQueue_{};
+    client_health::Snapshot publishedHealth_{};
+    uint64_t retryCount_=0;
+    unsigned normalSinceInventory_=0;
+    bool preferNormalAfterInventory_=false;
+    std::chrono::steady_clock::time_point nextQueueStats_{},nextLongWarning_{},inventoryQueuedAt_{};
+    HostSyncState                                 publishedSyncState_ = HostSyncState::Syncing;
+    bool                                          publishedFileInventoryComplete_ = false;
+    // Session-thread-only flags; UI reads only the locked published state.
+    bool                                          uiDrainingEvents_ = false;
+    bool                                          uiRejectedEvent_ = false;
     bool                                          snapshotComplete_ = false;
     perf::Clock::time_point perfSnapshotStart_{}, perfActiveStart_{};
     uint64_t perfInventoryFiles_=0,perfInventoryFrames_=0,perfSpoolWriteUs_=0;

@@ -17,6 +17,6 @@ assert s.index('ResetClientReport();')<s.index('syncState_.clear();')<s.index('R
 assert 'params_.transferControl->PaceReceived(payload.size(),stop_)' in s and 'type==MsgType::CLIENT_REPORT_DATA' in s
 assert 'MsgType::CLIENT_REPORT_DATA' in read('Common/FrameCodec.cpp')
 assert 'v8628_loopback_completed_client_report' in read('Tests/test_loopback.cpp')
-assert 'kVersion      = 13' in read('Common/Protocol.h')
+assert 'kVersion      = 14' in read('Common/Protocol.h')
 for p in r.rglob('*.vcxproj*'): ET.parse(p)
 print('PASS V8628 integration source checks and project XML; Windows runtime not executed')

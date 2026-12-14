@@ -27,8 +27,9 @@ public:
             return true;
         }
         const auto logs=root_+L"\\Logs";
-        if((!CreateDirectoryW(logs.c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)||
-           !PlainRoot(logs)) {
+        if(!PlainRoot(logs) &&
+           ((!CreateDirectoryW(logs.c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)||
+            !PlainRoot(logs))) {
             detail_=L"Copy EXE unavailable: cannot access the local Logs folder.";
             return true;
         }

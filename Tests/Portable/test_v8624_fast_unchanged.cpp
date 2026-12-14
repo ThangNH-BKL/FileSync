@@ -14,7 +14,7 @@ using namespace fsyn;
 using namespace fsyn::fast_unchanged;
 namespace fs=std::filesystem;
 int main(){
-    static_assert(kVersion==13&&static_cast<int>(MsgType::FILE_SKIPPED)==26&&static_cast<int>(MsgType::VERIFY_BATCH_REQUEST)==27&&static_cast<int>(MsgType::VERIFY_BATCH_ACK)==29);
+    static_assert(kVersion==14&&static_cast<int>(MsgType::FILE_SKIPPED)==26&&static_cast<int>(MsgType::VERIFY_BATCH_REQUEST)==27&&static_cast<int>(MsgType::VERIFY_BATCH_ACK)==29);
     assert(Fits(0,0,4,0,10));assert(!Fits(500,0,4,0,10));
     assert(!Fits(0,0,4,kMaxFileBytes+1,10));assert(!Fits(2,kMaxBatchBytes,4,1,10));
     assert(!Fits(0,0,kMaxRequestBytes,0,10));assert(!Fits(0,0,4,0,1025));

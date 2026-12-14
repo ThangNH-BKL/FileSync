@@ -94,6 +94,7 @@
     <ClInclude Include="LsmClientKey.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="MetadataPathPolicy.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ServerEngine.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ExitAuthorization.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ExeCopyPolicy.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ExeCopyWin.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="SchedulerThread.h"><Filter>Header</Filter></ClInclude>

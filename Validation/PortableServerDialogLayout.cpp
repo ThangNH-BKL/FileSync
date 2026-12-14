@@ -6,7 +6,7 @@ using namespace fsyn::server_dialog_layout;
 static void Check(const char* description, int w, int h, int x100, int y100) {
     const Layout l = Compute(w, h, x100, y100);
     assert(l.fits && "dashboard panels must fit the client area");
-    const Rect r[] = {l.clientsHeader, l.treeHeader, l.hostSyncCounts, l.clients, l.tree,
+    const Rect r[] = {l.clientsHeader, l.treeHeader, l.hostSyncCounts, l.exportAll, l.exportButton, l.clients, l.tree,
         l.headline, l.progress, l.detail, l.logHeader, l.log, l.status};
     for (const auto& p : r) {
         assert(p.w > 0 && p.h > 0);
@@ -16,6 +16,9 @@ static void Check(const char* description, int w, int h, int x100, int y100) {
     }
     assert(l.hostSyncCounts.y >= l.clientsHeader.y + l.clientsHeader.h);
     assert(l.clients.y >= l.hostSyncCounts.y + l.hostSyncCounts.h);
+    assert(l.hostSyncCounts.x + l.hostSyncCounts.w <= l.exportAll.x);
+    assert(l.exportAll.x + l.exportAll.w <= l.exportButton.x);
+    assert(l.exportButton.y + l.exportButton.h <= l.clients.y);
     assert(l.clients.y == l.tree.y && l.clients.h == l.tree.h);
     assert(l.clients.x + l.clients.w < l.tree.x);
     assert(l.clients.y + l.clients.h < l.headline.y);

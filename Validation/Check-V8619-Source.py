@@ -15,7 +15,7 @@ checks={
  'Stage timestamp before publishing verified new file': c.count('retention::StampStage(')==3 and 'if(params_.retentionEnabled && !retention::StampStage(v5_.stagePath))' in c,
  'Root-specific confirmed opt-in, default No': 'RetentionApprovedRootV8619' in ui and 'MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2' in ui and 'CheckRetentionRoot();\n    cfg.autoDeleteAfter7Days' in ui,
  'Checkbox and tree invalidation': 'IDC_CHECK_RETENTION_7D' in r('FileServer/FileServer.rc') and 'retentionTreeDirty_.exchange(false)' in ui,
- 'V8.6.18 Log exclusions and protocol v10': 'kVersion      = 13' in r('Common/Protocol.h') and 'params_.filter.Accept(relPathUtf8)' in c,
+ 'V8.6.18 Log exclusions and protocol v10': 'kVersion      = 14' in r('Common/Protocol.h') and 'params_.filter.Accept(relPathUtf8)' in c,
  'Windows tests added to actual Tests project': 'test_v8619_retention.cpp' in r('Tests/Tests.vcxproj'),
 }
 for name,ok in checks.items():

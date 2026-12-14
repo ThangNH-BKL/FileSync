@@ -84,6 +84,8 @@
     <ClInclude Include="CFClientApp.h" />
     <ClInclude Include="CFClientDlg.h" />
     <ClInclude Include="ClientCopyGuard.h" />
+    <ClInclude Include="ClientService.h" />
+    <ClInclude Include="ServiceInstaller.h" />
     <ClInclude Include="..\Common\ExeCopyPolicy.h" />
     <ClInclude Include="..\Common\ExeCopyWin.h" />
     <ClInclude Include="ClientServerIpPolicy.h" />
@@ -97,6 +99,8 @@
   <ItemGroup>
     <ClCompile Include="CFClientApp.cpp" />
     <ClCompile Include="CFClientDlg.cpp" />
+    <ClCompile Include="ClientService.cpp" />
+    <ClCompile Include="ServiceInstaller.cpp" />
     <ClCompile Include="pch.cpp"><PrecompiledHeader>Create</PrecompiledHeader></ClCompile>
   </ItemGroup>
   <ItemGroup>

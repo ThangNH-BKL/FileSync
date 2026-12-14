@@ -39,6 +39,17 @@ bool ServerEngine::Start() {
     log_->Open(JoinPath(dir, L"server_conn.log"));
     if (ui_) log_->SetSink(LoggerSinkToUi, ui_);
     log_->Log(LogLevel::Info, "ServerEngine: starting");
+    if (!filter_.SetFolderSpec(cfg_.folderFilterSpec)) {
+        log_->Log(LogLevel::Error, "FILTER: invalid selected folder list");
+        return false;
+    }
+    if (!filter_.SetExclusionSpecs(cfg_.excludedFolders, cfg_.excludedFiles)) {
+        log_->Log(LogLevel::Error, "FILTER: invalid excluded folder or file names");
+        return false;
+    }
+    log_->Log(LogLevel::Info, filter_.FolderSpec().empty() ? "FILTER: selected folders OFF" : "FILTER: selected folders ON");
+    log_->Log(LogLevel::Info, filter_.ExcludedFolderSpec().empty() ? "FILTER: excluded folders OFF" : "FILTER: excluded folders ON");
+    log_->Log(LogLevel::Info, filter_.ExcludedFileSpec().empty() ? "FILTER: excluded files OFF" : "FILTER: excluded files ON");
     log_->Log(LogLevel::Info, cfg_.skipLogFiles ? "FILTER: Skip .log ON" : "FILTER: Skip .log OFF");
     log_->Log(LogLevel::Info,"FILTER: folders Log/Logs and live client diagnostic logs excluded recursively (case-insensitive)");
     // Fail before binding TCP if an old/unsafe ServerRoot was selected. A user
@@ -449,6 +460,10 @@ bool ServerEngine::RequestClientExitForCopy(const std::string& hostKey,const std
         if(!session->IsAlive())continue;
         const auto current=session->ConnectionInfo();
         if(current.hostKey!=hostKey||current.ip!=peerIp||current.watchRoot!=watchRoot)continue;
+        if(current.centralManaged) {
+            error="CENTRAL_SERVICE_UPDATE_REQUIRED: use maintenance on the Client PC";
+            return false;
+        }
         if(matched) {
             error="EXIT_TARGET_AMBIGUOUS: more than one matching live session";return false;
         }

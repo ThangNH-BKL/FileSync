@@ -85,7 +85,7 @@ public:
             health.rxAgeSeconds=sessionActivity_.RxAge(now)/1000;
         }
         return {hostKey_, peerIp_, clientWatchRoot_, publishedSyncState_,
-                HostFileProgress::From(publishedProgress_, publishedFileInventoryComplete_),publishedQueue_,health};
+                HostFileProgress::From(publishedProgress_, publishedFileInventoryComplete_),publishedQueue_,health,centralManaged_};
     }
     // Thread-safe snapshot; never expose the session-owned transfer queue to MFC.
     TransferProgress GetProgress() const {
@@ -113,7 +113,8 @@ private:
     HANDLE reportHandle_=INVALID_HANDLE_VALUE;
     std::unique_ptr<Sha256> reportHash_;
     std::wstring reportStage_, reportDestination_;
-    void HandleTreeEnd();
+    void HandleTreeEnd(const std::vector<uint8_t>& payload);
+    void HandleSourceStatus(const std::vector<uint8_t>& payload);
     void HandleFileEvent(const std::vector<uint8_t>& payload);
     bool PrepareTransferStage(const std::wstring& destination, bool delta, std::wstring& stage) const;
     bool PublishTransferStage(const std::wstring& stage, const std::wstring& destination,
@@ -122,6 +123,11 @@ private:
     void HandleFileChunk(const std::vector<uint8_t>& payload);
     void HandleFileDone(const std::vector<uint8_t>& payload);
     void HandleFileDeferred(const std::vector<uint8_t>& payload);
+    void HandleSourceMissingNotice(const std::vector<uint8_t>& payload);
+    void LogSourceSkipped(const std::string& path, uint64_t stagedBytes, uint64_t receivedBytes);
+    bool ProcessClientDeletion();
+    std::deque<FileEventMsg> clientDeletions_;
+    std::unordered_map<std::string, std::string> deletedGenerations_;
     bool SendV5Signatures(const std::string& path);
     bool SendRetentionSkip(const std::string& path,const std::string& id);
     bool RememberVerified(const std::wstring& destination,const std::string& id);
@@ -170,6 +176,7 @@ private:
     std::string        hostKey_;
     source_host::SessionLease sourceLease_;
     std::string        clientWatchRoot_; // From authenticated HELLO, never used for server paths
+    bool               centralManaged_ = false; // protected by metaMu_
     std::string        peerIp_;
     std::wstring       clientRoot_;   // V8.6.14 physical: <serverRoot>\IP\Drive\ClientPath
     std::wstring       metadataRoot_; // V8.6.14 metadata: <serverRoot>\.fsync_state\IP\Drive\ClientPath
@@ -257,6 +264,7 @@ private:
     bool                                          uiDrainingEvents_ = false;
     bool                                          uiRejectedEvent_ = false;
     bool                                          snapshotComplete_ = false;
+    bool                                          sourceReady_ = false;
     perf::Clock::time_point perfSnapshotStart_{}, perfActiveStart_{};
     uint64_t perfInventoryFiles_=0,perfInventoryFrames_=0,perfSpoolWriteUs_=0;
     uint64_t perfSpoolReadUs_=0,perfFileCompleted_=0,perfFileChanged_=0;

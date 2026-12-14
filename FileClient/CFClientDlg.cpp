@@ -3,6 +3,7 @@
 #include "resource.h"
 #include "Util.h"
 #include "DefaultTokenPolicy.h"
+#include "ExitAuthorization.h"
 #include "WinSingleInstance.h"
 #include "ClientServerIpPolicy.h"
 #include "ServerLimitSettings.h"
@@ -49,6 +50,34 @@ using namespace fsyn;
 #define WM_APP_CLIENT_STOP_COMPLETE (WM_APP + 204)
 #define WM_APP_COPY_EXIT (WM_APP + 205)
 
+namespace {
+class ExitPasswordDialog final : public CDialogEx {
+public:
+    explicit ExitPasswordDialog(CWnd* parent) : CDialogEx(IDD_EXIT_PASSWORD, parent) {}
+protected:
+    BOOL OnInitDialog() override {
+        CDialogEx::OnInitDialog();
+        GetDlgItem(IDC_EXIT_PASSWORD)->SendMessage(EM_LIMITTEXT, 128);
+        return TRUE;
+    }
+
+    void OnOK() override {
+        wchar_t password[129]{};
+        const int size = GetDlgItemTextW(IDC_EXIT_PASSWORD, password, static_cast<int>(std::size(password)));
+        const bool allowed = exit_authorization::CheckPassword(
+            std::wstring_view(password, static_cast<size_t>(size)));
+        SecureZeroMemory(password, sizeof(password));
+        SetDlgItemTextW(IDC_EXIT_PASSWORD, L"");
+        if (allowed) {
+            CDialogEx::OnOK();
+            return;
+        }
+        MessageBox(L"Incorrect Exit password.", L"Exit FileClient", MB_OK | MB_ICONWARNING);
+        GetDlgItem(IDC_EXIT_PASSWORD)->SetFocus();
+    }
+};
+}
+
 struct ClientCopyExitNotice {
     fsyn::exe_copy::Record request;
     ULONGLONG receivedMs=0;
@@ -56,6 +85,11 @@ struct ClientCopyExitNotice {
 
 CFClientDlg::CFClientDlg(CWnd* pParent)
     : CDialogEx(IDD_FILECLIENT_DIALOG, pParent) {}
+
+CFClientDlg::CFClientDlg(CWnd* parent, fsyn::client_service::SourceStatus source,
+    std::function<fsyn::client_service::SourceStatus()> status, std::function<void(bool)> action)
+    : CDialogEx(IDD_FILECLIENT_DIALOG, parent), managedSource_(std::move(source)),
+      managedStatus_(std::move(status)), managedAction_(std::move(action)) {}
 
 CFClientDlg::~CFClientDlg() {
     if (stopWorker_.joinable()) stopWorker_.join();
@@ -94,6 +128,30 @@ BOOL CFClientDlg::OnInitDialog() {
     CDialogEx::OnInitDialog();
     appearance_.Apply(*this, IDC_STATIC_TITLE, {IDC_STATIC_LOG_HEADER, IDC_STATIC_STATUS});
     InitLayout();
+    if (managedStatus_) {
+        listLog_.InitStorage(5000, 256);
+        SetWindowTextW(L"FileSync Client - Source details");
+        SetDlgItemTextW(IDC_STATIC_TITLE, L"Managed source");
+        SetDlgItemTextW(IDC_EDIT_IP, managedSource_.serverIp.c_str());
+        SetDlgItemTextW(IDC_EDIT_PORT, std::to_wstring(managedSource_.port).c_str());
+        SetDlgItemTextW(IDC_EDIT_WATCH, managedSource_.watchRoot.c_str());
+        for (const auto id : {IDC_EDIT_IP, IDC_EDIT_PORT, IDC_EDIT_WATCH})
+            GetDlgItem(id)->SendMessage(EM_SETREADONLY, TRUE);
+        GetDlgItem(IDC_BTN_BROWSE)->EnableWindow(FALSE);
+        GetDlgItem(IDC_EDIT_TOKEN)->EnableWindow(FALSE);
+        GetDlgItem(IDC_SHOW_TOKEN)->EnableWindow(FALSE);
+        const auto& id = managedSource_.id;
+        if (id.size() == 64 && id.find_first_not_of(L"0123456789abcdefABCDEF") == std::wstring::npos) {
+            PWSTR data = nullptr;
+            if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &data)) && data) {
+                managedLogPath_ = std::wstring(data) + L"\\FileSyncClient\\Workers\\" + id + L"\\Logs\\client_conn.log";
+            }
+            CoTaskMemFree(data);
+        }
+        SetTimer(kLogTimerId, 1000, nullptr);
+        RefreshManagedView();
+        return TRUE;
+    }
     if (!fsyn::win_instance::ClientGuard().AttachWindow(GetSafeHwnd())) {
         MessageBox(L"Cannot register the single-instance window. Replacement may be unavailable.",
                    L"FileClient", MB_OK | MB_ICONWARNING);
@@ -249,6 +307,7 @@ void CFClientDlg::OnBnClickedBtnBrowse() {
 }
 
 void CFClientDlg::OnBnClickedBtnStart() {
+    if (managedStatus_) { if (managedAction_) managedAction_(true); return; }
     if (running_ || stopping_ || exiting_) return;
 
     CString sIp, sPort, sWatch, sToken;
@@ -308,6 +367,7 @@ void CFClientDlg::OnBnClickedBtnStart() {
 }
 
 void CFClientDlg::OnBnClickedBtnStop() {
+    if (managedStatus_) { if (managedAction_) managedAction_(false); return; }
     if (stopping_ || !running_) return;
     const HWND hwnd = GetSafeHwnd();
     const char* reason = exiting_ ? exitReason_ : "Stop button/tray";
@@ -364,6 +424,7 @@ void CFClientDlg::OnSysCommand(UINT command, LPARAM parameter) {
 }
 
 void CFClientDlg::OnClose() {
+    if (managedStatus_) { EndDialog(IDCANCEL); return; }
     if (exiting_) return;
     InstallTrayIcon();
     allowDialogVisible_ = !trayInstalled_;
@@ -379,7 +440,7 @@ void CFClientDlg::FinishExit() {
 }
 
 void CFClientDlg::OnDestroy() {
-    fsyn::win_instance::ClientGuard().DetachWindow(GetSafeHwnd());
+    if (!managedStatus_) fsyn::win_instance::ClientGuard().DetachWindow(GetSafeHwnd());
     KillTimer(kLogTimerId);
     RemoveTrayIcon();
     CDialogEx::OnDestroy();
@@ -431,7 +492,14 @@ bool CFClientDlg::CompleteExitForCopy() {
 }
 
 void CFClientDlg::ExitApplication(const char* reason) {
-    if (exiting_) return;
+    if (exiting_ || exitPasswordOpen_) return;
+    if (!copyExit_) {
+        exitPasswordOpen_ = true;
+        ExitPasswordDialog dialog(this);
+        const bool authorized = dialog.DoModal() == IDOK;
+        exitPasswordOpen_ = false;
+        if (!authorized) return;
+    }
     exiting_ = true;
     exitReason_ = reason;
     if (running_) OnBnClickedBtnStop();
@@ -445,7 +513,7 @@ void CFClientDlg::OnClientExitForCopy(const fsyn::exe_copy::Record& request) {
 
 LRESULT CFClientDlg::OnCopyExit(WPARAM, LPARAM payload) {
     std::unique_ptr<ClientCopyExitNotice> notice(reinterpret_cast<ClientCopyExitNotice*>(payload));
-    if (!notice || exiting_ ||
+    if (!notice || exiting_ || exitPasswordOpen_ ||
         !fsyn::exe_copy::LocalRequestFresh(notice->receivedMs, GetTickCount64())) return 0;
 
     CStringW watch;
@@ -513,6 +581,7 @@ LRESULT CFClientDlg::OnTrayStartup(WPARAM, LPARAM) {
 }
 
 LRESULT CFClientDlg::OnTaskbarCreated(WPARAM, LPARAM) {
+    if (managedStatus_) return 0;
     // Windows Explorer can restart; recreate our icon in the new tray.
     trayInstalled_ = false;
     InstallTrayIcon();
@@ -530,6 +599,7 @@ void CFClientDlg::OnLog(LogLevel, const std::string& line) {
 
 void CFClientDlg::OnTimer(UINT_PTR nIDEvent) {
     if (nIDEvent == kLogTimerId) {
+        if (managedStatus_) { RefreshManagedView(); return; }
         std::deque<std::string> batch;
         {
             std::lock_guard<std::mutex> guard(logQueueMu_);
@@ -555,6 +625,72 @@ void CFClientDlg::OnTimer(UINT_PTR nIDEvent) {
         return;
     }
     CDialogEx::OnTimer(nIDEvent);
+}
+
+void CFClientDlg::RefreshManagedView() {
+    const auto source = managedStatus_();
+    if (source.error != ERROR_SUCCESS) {
+        CStringW message;
+        message.Format(L"Status: Windows error %lu", source.error);
+        UpdateStatus(message);
+    } else if (source.state == ConnStateUi::Stopping) UpdateStatus(L"Status: Stopping...");
+    else if (!source.enabled) UpdateStatus(L"Status: Stopped");
+    else if (!source.running) UpdateStatus(L"Status: Starting...");
+    else OnAppState(static_cast<WPARAM>(source.state), 0);
+    GetDlgItem(IDC_BTN_START)->EnableWindow(source.error != ERROR_NOT_FOUND &&
+        (!source.enabled || !source.running) && source.state != ConnStateUi::Stopping);
+    GetDlgItem(IDC_BTN_STOP)->EnableWindow(source.enabled && source.state != ConnStateUi::Stopping);
+    ReadManagedLog();
+}
+
+void CFClientDlg::ReadManagedLog() {
+    if (managedLogPath_.empty()) {
+        SetDlgItemTextW(IDC_STATIC_QUEUE, L"Service activity log is unavailable for this source.");
+        return;
+    }
+    fsyn::exe_copy::Handle log(CreateFileW(managedLogPath_.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!log) {
+        const DWORD error = GetLastError();
+        SetDlgItemTextW(IDC_STATIC_QUEUE, error == ERROR_ACCESS_DENIED ?
+            L"Open Control as administrator to view the service log." : L"Waiting for the service activity log.");
+        return;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(log.h, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) return;
+    SetDlgItemTextW(IDC_STATIC_QUEUE, L"Activity log from this source's Windows Service");
+    const uint64_t size = (uint64_t{info.nFileSizeHigh} << 32) | info.nFileSizeLow;
+    if (managedLogFile_.dwVolumeSerialNumber != info.dwVolumeSerialNumber ||
+        managedLogFile_.nFileIndexHigh != info.nFileIndexHigh || managedLogFile_.nFileIndexLow != info.nFileIndexLow ||
+        managedLogOffset_ > size) managedLogOffset_ = 0;
+    managedLogFile_ = info;
+    constexpr DWORD limit = 32 * 1024;
+    if (managedLogOffset_ == size) return;
+    const bool skipped = size - managedLogOffset_ > limit;
+    if (skipped) managedLogOffset_ = size - limit;
+    LARGE_INTEGER offset{};
+    offset.QuadPart = static_cast<LONGLONG>(managedLogOffset_);
+    if (!SetFilePointerEx(log.h, offset, nullptr, FILE_BEGIN)) return;
+    std::string bytes(static_cast<size_t>(size - managedLogOffset_), '\0');
+    DWORD read = 0;
+    if (!ReadFile(log.h, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr)) return;
+    bytes.resize(read);
+    size_t start = 0;
+    if (skipped) {
+        const auto newline = bytes.find('\n');
+        start = newline == std::string::npos ? bytes.size() : newline + 1;
+    } else if (managedLogOffset_ == 0 && bytes.rfind("\xef\xbb\xbf", 0) == 0) start = 3;
+    std::deque<std::string> lines;
+    for (auto newline = bytes.find('\n', start); newline != std::string::npos;
+         newline = bytes.find('\n', start)) {
+        const auto end = newline > start && bytes[newline - 1] == '\r' ? newline - 1 : newline;
+        lines.push_back(bytes.substr(start, end - start));
+        start = newline + 1;
+    }
+    managedLogOffset_ += start;
+    listLog_.Append(lines);
 }
 
 void CFClientDlg::OnConnState(ConnStateUi state) {

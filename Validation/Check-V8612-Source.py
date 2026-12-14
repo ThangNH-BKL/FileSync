@@ -26,7 +26,7 @@ checks={
  'Watchdog terminates THIS process, not all background apps': '::TerminateProcess(::GetCurrentProcess()' in guard,
  'Mutex abandons/crash recovery': 'wait==WAIT_ABANDONED' in guard,
  'No publisher or log rotation': not (root/'Tools/LiveLogPublisherWin.cpp').exists() and not (root/'Common/ProducerLogRotation.h').exists(),
- 'Protocol v10 (explicit retention ACK)': 'kVersion      = 13' in r('Common/Protocol.h'),
+ 'Protocol v10 (explicit retention ACK)': 'kVersion      = 14' in r('Common/Protocol.h'),
 }
 for label,ok in checks.items():
  if not ok:raise AssertionError('FAIL '+label)

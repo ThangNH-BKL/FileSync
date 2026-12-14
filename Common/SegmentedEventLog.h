@@ -1,4 +1,5 @@
 #pragma once
+#include "LogFolderPolicy.h"
 // V8.6.32: bounded disk-backed change-intent queue. The segment is its own
 // authoritative E/A/D journal, so reclamation has no cross-file ACK dependency.
 // Only the actor performs disk I/O. Network/watcher threads use a bounded
@@ -140,6 +141,13 @@ public:
         if(removed)*removed=true;
         return true;
     }
+    bool AckArchived(const FileEventMsg& event) {
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = FindPath(Target(event));
+        if (it == hot_.end() || it->second.phase != Phase::Sent ||
+            it->second.identity != event.instanceId) return true;
+        return RetireLocked(it, 'A', 0, 0);
+    }
     bool AckMissing(uint64_t seq){
         std::lock_guard<std::mutex> lock(mu_);auto it=hot_.find(seq);
         return it!=hot_.end()&&it->second.phase==Phase::Offered&&RetireLocked(it,'A',0,0);
@@ -160,7 +168,7 @@ private:
     struct Segment {uint32_t id=0,high=0;uint64_t bytes=0,dead=0;std::map<uint64_t,Item> live;};
     struct Summary {uint64_t bytes=0,count=0,deferred=0,oldest=0,retries=0;Clock::time_point scan{};};
     using HotMap=std::map<uint64_t,Hot>;
-    static const std::string& Target(const FileEventMsg& e){return Legacy::Target(e);}
+    static std::string Target(const FileEventMsg& e){return log_folder::EventQueueKey(e);}
     HotMap::iterator FindPath(const std::string& p){auto it=paths_.find(p);return it==paths_.end()?hot_.end():hot_.find(it->second);}
     HotMap::const_iterator FindPath(const std::string& p)const{auto it=paths_.find(p);return it==paths_.end()?hot_.end():hot_.find(it->second);}
     bool Add(const FileEventMsg& e,uint64_t due,uint32_t tries){std::lock_guard<std::mutex> lock(mu_);return AddLocked(e,due,tries);}

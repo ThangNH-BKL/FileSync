@@ -8,7 +8,7 @@
 #include <vector>
 using namespace fsyn;
 int main() {
-    static_assert(kVersion == 13, "branch must reject incompatible clients");
+    static_assert(kVersion == 14, "branch must reject incompatible clients");
     static_assert(static_cast<int>(MsgType::FILE_RETRY_FULL) == 25, "retry type");
     using namespace fsyn::safe_defer;
     constexpr int64_t s = 1000000000LL;

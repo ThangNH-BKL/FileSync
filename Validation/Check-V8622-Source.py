@@ -11,6 +11,6 @@ assert 'compact_log::Start(m.path,m.size)' in s and 'compact_log::Done(v5_.path'
 assert 'compact_log::Start(path,size)' in c and 'compact_log::Done(committed.relPath,committed.finalSize)' in c
 assert 'if (!unchanged)' in c and 'if(!perf::QuietSuccess())' in s
 assert 'line += context_;' in l and 'context_.swap(context)' in l
-assert 'kVersion      = 13' in r('Common/Protocol.h')
+assert 'kVersion      = 14' in r('Common/Protocol.h')
 for p in ('Common/Common.vcxproj','Common/Common.vcxproj.filters','FileServer/FileServer.vcxproj','FileClient/FileClient.vcxproj'):ET.parse(root/p)
 print('PASS V8622 source wiring (not Windows runtime)')

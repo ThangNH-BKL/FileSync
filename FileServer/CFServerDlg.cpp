@@ -1,6 +1,7 @@
 ﻿#include "pch.h"
 #include "CFServerDlg.h"
 #include "SimpleExeCopyDialog.h"
+#include "ClientCsvExport.h"
 #include "resource.h"
 #include "Util.h"
 #include "DefaultTokenPolicy.h"
@@ -19,6 +20,8 @@
 #include "ServerRootSuggestion.h"
 #include "ServerDataLayout.h"
 #include "WinSingleInstance.h"
+#include "ExeCopyWin.h"
+#include <afxdlgs.h>
 #include <filesystem>
 #include <map>
 #include "PathSanitizer.h"
@@ -43,10 +46,50 @@ static UINT WM_INSTANCE_EXIT = fsyn::win_instance::ExitMessage();
 using namespace fsyn;
 namespace {
 constexpr int kHealthColumn=5;
+struct PathExclusionControl {
+    UINT checkbox, edit;
+    LPCWSTR enabledKey, namesKey, title;
+};
+constexpr PathExclusionControl pathExclusionControls[] = {
+    {IDC_CHECK_EXCLUDE_FOLDERS, IDC_EDIT_EXCLUDE_FOLDERS,
+        L"ExcludeFoldersEnabledV1", L"ExcludedFolderNamesV1", L"Exclude folders"},
+    {IDC_CHECK_EXCLUDE_FILES, IDC_EDIT_EXCLUDE_FILES,
+        L"ExcludeFilesEnabledV1", L"ExcludedFileNamesV1", L"Exclude files"},
+};
 CStringW HealthHeartbeatLabel(uint64_t seconds){
     if(!seconds||seconds>32535215999ull)return CStringW(L"--"); // CTime year <= 3000
     const CTime time(static_cast<__time64_t>(seconds));
     return time.Format(L"%m-%d %H:%M:%S");
+}
+
+std::wstring OfflineHistorySection(const std::wstring& serverRoot) {
+    return fsyn::ui_host_root_scope::ProfileSection(serverRoot) + L"_OfflineV1";
+}
+std::wstring SourceModeSection(const std::wstring& serverRoot) {
+    return fsyn::ui_host_root_scope::ProfileSection(serverRoot) + L"_SourceModeV1";
+}
+
+DWORD SaveClientCsv(const std::wstring& destination, const std::string& csv) {
+    if (csv.size() > MAXDWORD) return ERROR_FILE_TOO_LARGE;
+    exe_copy::Id id{};
+    if (!exe_copy::Random(id)) return ERROR_GEN_FAILURE;
+    const auto temp = std::filesystem::path(destination).parent_path() /
+        (L".FileSync-Clients-" + exe_copy::Hex(id.data(), id.size()) + L".tmp");
+    exe_copy::Handle file(CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!file) return GetLastError();
+    DWORD written = 0;
+    DWORD error = ERROR_SUCCESS;
+    if (!WriteFile(file.h, csv.data(), static_cast<DWORD>(csv.size()), &written, nullptr))
+        error = GetLastError();
+    else if (written != csv.size()) error = ERROR_WRITE_FAULT;
+    else if (!FlushFileBuffers(file.h)) error = GetLastError();
+    file.reset();
+    if (error == ERROR_SUCCESS &&
+        !MoveFileExW(temp.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        error = GetLastError();
+    if (error != ERROR_SUCCESS) DeleteFileW(temp.c_str());
+    return error;
 }
 }
 
@@ -88,12 +131,17 @@ BEGIN_MESSAGE_MAP(CFServerDlg, CDialogEx)
     ON_BN_CLICKED(IDC_CHECK_FAST_UNCHANGED, &CFServerDlg::OnBnClickedVerificationOptions)
     ON_BN_CLICKED(IDC_CHECK_COMPARE_LOG, &CFServerDlg::OnBnClickedVerificationOptions)
     ON_BN_CLICKED(IDC_CHECK_SKIP_LOG, &CFServerDlg::OnBnClickedSkipLog)
-    ON_CONTROL_RANGE(BN_CLICKED, IDC_CHECK_FILTER_XML, IDC_CHECK_FILTER_ALL, &CFServerDlg::OnBnClickedFilterOption)
+    ON_BN_CLICKED(IDC_CHECK_FOLDER_FILTER, &CFServerDlg::UpdateFilterControls)
+    ON_BN_CLICKED(IDC_CHECK_EXCLUDE_FOLDERS, &CFServerDlg::UpdateFilterControls)
+    ON_BN_CLICKED(IDC_CHECK_EXCLUDE_FILES, &CFServerDlg::UpdateFilterControls)
+    ON_CONTROL_RANGE(BN_CLICKED, IDC_CHECK_FILTER_TXT, IDC_CHECK_FILTER_ALL, &CFServerDlg::OnBnClickedFilterOption)
     ON_NOTIFY(NM_DBLCLK, IDC_LIST_CLIENTS, &CFServerDlg::OnNmDblClickClients)
     ON_NOTIFY(NM_CUSTOMDRAW, IDC_LIST_CLIENTS, &CFServerDlg::OnClientHealthDraw)
     ON_BN_CLICKED(IDC_BTN_HOST_PAUSE, &CFServerDlg::OnBnClickedHostPause)
     ON_BN_CLICKED(IDC_BTN_HOST_DELETE, &CFServerDlg::OnBnClickedHostDelete)
     ON_BN_CLICKED(IDC_BTN_EXE_COPY, &CFServerDlg::OnBnClickedExeCopy)
+    ON_BN_CLICKED(IDC_CHECK_CLIENTS_ALL, &CFServerDlg::OnToggleAllClientExports)
+    ON_BN_CLICKED(IDC_BTN_CLIENTS_EXPORT, &CFServerDlg::OnExportClients)
     ON_NOTIFY(NM_RCLICK, IDC_LIST_CLIENTS, &CFServerDlg::OnRClickClients)
     ON_NOTIFY(LVN_ITEMCHANGED, IDC_LIST_CLIENTS, &CFServerDlg::OnSelChangeClients)
     ON_NOTIFY(TVN_ITEMEXPANDING, IDC_TREE_FILES, &CFServerDlg::OnTreeItemExpanding)
@@ -127,7 +175,7 @@ BOOL CFServerDlg::OnInitDialog() {
     // Online/Offline in text (useful when the user cannot distinguish colors).
     listClients_.InsertColumn(0, _T("Client folder"), LVCFMT_LEFT, 275);
     listClients_.InsertColumn(1, _T("IP"), LVCFMT_LEFT, 88);
-    listClients_.InsertColumn(2, _T("Status"), LVCFMT_LEFT, 66);
+    listClients_.InsertColumn(2, _T("Status / Offline since"), LVCFMT_LEFT, 155);
     listClients_.InsertColumn(3, _T("Total / Copied"), LVCFMT_RIGHT, 95);
     listClients_.InsertColumn(4, _T("Pending / Deferred / Oldest / Retry"), LVCFMT_LEFT, 240);
     listClients_.InsertColumn(5,L"Health",LVCFMT_LEFT,105);
@@ -145,7 +193,7 @@ BOOL CFServerDlg::OnInitDialog() {
     int columnOrder[] = {0,5,2,3,4,6,7,8,9,10,11,12,13,14,1};
     listClients_.SetColumnOrderArray(static_cast<int>(sizeof(columnOrder)/sizeof(columnOrder[0])),columnOrder);
     listClients_.SetExtendedStyle(listClients_.GetExtendedStyle() |
-        LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+        LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP | LVS_EX_CHECKBOXES);
     treeFiles_.SetExtendedStyle(TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
     BuildClientStatusIcons();
     clientLastBlinkMs_ = ::GetTickCount64();
@@ -252,7 +300,7 @@ void CFServerDlg::OnGetMinMaxInfo(MINMAXINFO* info) {
     const int workW = mi.rcWork.right - mi.rcWork.left;
     const int workH = mi.rcWork.bottom - mi.rcWork.top;
     const int minW = (558 * fontUnits.right + 50)/100 + nonClientWidth;
-    const int minH = (248 * fontUnits.bottom + 50)/100 + nonClientHeight;
+    const int minH = (266 * fontUnits.bottom + 50)/100 + nonClientHeight;
     info->ptMinTrackSize.x = (std::min)(minW, (std::max)(1, workW - 16));
     info->ptMinTrackSize.y = (std::min)(minH, (std::max)(1, workH - 16));
 }
@@ -272,7 +320,7 @@ void CFServerDlg::LayoutDashboard() {
     const auto layout = fsyn::server_dialog_layout::Compute(
         client.Width(), client.Height(), fontUnits.right, fontUnits.bottom);
     if (!layout.fits) return;
-    HDWP batch = ::BeginDeferWindowPos(15);
+    HDWP batch = ::BeginDeferWindowPos(17);
     if (!batch) return;
     const auto move = [&](UINT id, const fsyn::server_dialog_layout::Rect& r) {
         if (!batch) return;
@@ -297,6 +345,8 @@ void CFServerDlg::LayoutDashboard() {
     move(IDC_BTN_HOST_DELETE,deleteButton);
     move(IDC_STATIC_TREE_HEADER, layout.treeHeader);
     move(IDC_STATIC_HOST_SYNC_COUNTS, layout.hostSyncCounts);
+    move(IDC_CHECK_CLIENTS_ALL, layout.exportAll);
+    move(IDC_BTN_CLIENTS_EXPORT, layout.exportButton);
     move(IDC_LIST_CLIENTS, layout.clients);
     move(IDC_TREE_FILES, layout.tree);
     move(IDC_STATIC_PROGRESS, layout.headline);
@@ -319,7 +369,7 @@ void CFServerDlg::LayoutDashboard() {
     // available instead of truncating away IP/path columns).
     const auto columnPixels = [&](int dialogUnits) { return MulDiv(dialogUnits, fontUnits.right, 100); };
     const int healthWidth = columnPixels(55);
-    const int statusWidth = columnPixels(46);
+    const int statusWidth = columnPixels(104);
     const int filesWidth = columnPixels(66);
     const int hostWidth = (std::max)(columnPixels(94),
         layout.clients.w - healthWidth - statusWidth - filesWidth - columnPixels(12));
@@ -342,7 +392,7 @@ void CFServerDlg::EnableConfig(bool enabled) {
     GetDlgItem(IDC_CHECK_FAST_UNCHANGED)->EnableWindow(enabled);
     GetDlgItem(IDC_CHECK_COMPARE_LOG)->EnableWindow(enabled);
     GetDlgItem(IDC_CHECK_SKIP_LOG)->EnableWindow(enabled);
-    const UINT filterIds[] = { IDC_CHECK_FILTER_XML, IDC_CHECK_FILTER_JSON,
+    const UINT filterIds[] = { IDC_CHECK_FILTER_TXT, IDC_CHECK_FILTER_CSV,
         IDC_CHECK_FILTER_RAW, IDC_CHECK_FILTER_INI, IDC_CHECK_FILTER_RTF,
         IDC_CHECK_FILTER_OTHER, IDC_CHECK_FILTER_ALL };
     for (const UINT id : filterIds) GetDlgItem(id)->EnableWindow(enabled);
@@ -398,6 +448,17 @@ void CFServerDlg::LoadSettings() {
     CheckDlgButton(IDC_CHECK_FAST_UNCHANGED,app->GetProfileInt(L"Server",L"FastUnchangedV8625",1)==1?BST_CHECKED:BST_UNCHECKED);
     CheckDlgButton(IDC_CHECK_COMPARE_LOG,app->GetProfileInt(L"Server",L"CompareLogV8625",0)==1?BST_CHECKED:BST_UNCHECKED);
     CheckDlgButton(IDC_CHECK_SKIP_LOG,app->GetProfileInt(L"Server",L"SkipLogFilesV8629",0)==1?BST_CHECKED:BST_UNCHECKED);
+    CheckDlgButton(IDC_CHECK_FOLDER_FILTER, app->GetProfileInt(L"Server", L"FolderFilterEnabledV1", 0)
+        ? BST_CHECKED : BST_UNCHECKED);
+    GetDlgItem(IDC_EDIT_FOLDER_FILTER)->SetWindowTextW(app->GetProfileString(L"Server", L"FolderFilterNamesV1", L""));
+    SendDlgItemMessage(IDC_EDIT_FOLDER_FILTER, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Data, Images"));
+    SendDlgItemMessage(IDC_EDIT_EXCLUDE_FOLDERS, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Temp, Cache"));
+    SendDlgItemMessage(IDC_EDIT_EXCLUDE_FILES, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"draft.txt, backup.zip"));
+    for (const auto& control : pathExclusionControls) {
+        CheckDlgButton(control.checkbox, app->GetProfileInt(L"Server", control.enabledKey, 0)
+            ? BST_CHECKED : BST_UNCHECKED);
+        GetDlgItem(control.edit)->SetWindowTextW(app->GetProfileString(L"Server", control.namesKey, L""));
+    }
     const CStringW savedFilter = app->GetProfileString(L"Server", L"Filter", L"*");
     const auto parsed = fsyn::ui_filter::Parse(fsyn::WideToUtf8(static_cast<LPCWSTR>(savedFilter)));
     // Keep the previous extension choices separately from the active ALL filter.
@@ -405,8 +466,8 @@ void CFServerDlg::LoadSettings() {
     const CStringW savedDraft = app->GetProfileString(L"Server", L"FilterLastSelection", L"");
     const auto prior = fsyn::ui_filter::Parse(fsyn::WideToUtf8(static_cast<LPCWSTR>(savedDraft)));
     const auto displayed = savedDraft.IsEmpty() ? parsed : fsyn::ui_filter::DisplaySelection(parsed, prior);
-    CheckDlgButton(IDC_CHECK_FILTER_XML, displayed.xml ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(IDC_CHECK_FILTER_JSON, displayed.json ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(IDC_CHECK_FILTER_TXT, displayed.txt ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(IDC_CHECK_FILTER_CSV, displayed.csv ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(IDC_CHECK_FILTER_RAW, displayed.raw ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(IDC_CHECK_FILTER_INI, displayed.ini ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(IDC_CHECK_FILTER_RTF, displayed.rtf ? BST_CHECKED : BST_UNCHECKED);
@@ -463,10 +524,21 @@ void CFServerDlg::SaveSettings() {
     GetDlgItem(IDC_EDIT_ROOT)->GetWindowTextW(s);        app->WriteProfileString(L"Server", L"Root", s);
     CStringW filter, error;
     if (BuildSelectedFilter(filter, error)) app->WriteProfileString(L"Server", L"Filter", filter);
+    CStringW folders;
+    GetDlgItem(IDC_EDIT_FOLDER_FILTER)->GetWindowTextW(folders);
+    if (app->WriteProfileString(L"Server", L"FolderFilterNamesV1", folders))
+        app->WriteProfileInt(L"Server", L"FolderFilterEnabledV1",
+            IsDlgButtonChecked(IDC_CHECK_FOLDER_FILTER) == BST_CHECKED);
+    for (const auto& control : pathExclusionControls) {
+        CStringW names;
+        GetDlgItem(control.edit)->GetWindowTextW(names);
+        if (app->WriteProfileString(L"Server", control.namesKey, names))
+            app->WriteProfileInt(L"Server", control.enabledKey, IsDlgButtonChecked(control.checkbox) == BST_CHECKED);
+    }
     // Persist the previous explicit choices even when '*' is currently active.
     fsyn::ui_filter::Selection draft;
-    draft.xml = IsDlgButtonChecked(IDC_CHECK_FILTER_XML) == BST_CHECKED;
-    draft.json = IsDlgButtonChecked(IDC_CHECK_FILTER_JSON) == BST_CHECKED;
+    draft.txt = IsDlgButtonChecked(IDC_CHECK_FILTER_TXT) == BST_CHECKED;
+    draft.csv = IsDlgButtonChecked(IDC_CHECK_FILTER_CSV) == BST_CHECKED;
     draft.raw = IsDlgButtonChecked(IDC_CHECK_FILTER_RAW) == BST_CHECKED;
     draft.ini = IsDlgButtonChecked(IDC_CHECK_FILTER_INI) == BST_CHECKED;
     draft.rtf = IsDlgButtonChecked(IDC_CHECK_FILTER_RTF) == BST_CHECKED;
@@ -498,9 +570,16 @@ void CFServerDlg::UpdateFilterControls() {
     const bool other = IsDlgButtonChecked(IDC_CHECK_FILTER_OTHER) == BST_CHECKED;
     const bool all = IsDlgButtonChecked(IDC_CHECK_FILTER_ALL) == BST_CHECKED;
     const auto controlState = fsyn::ui_filter::GetControlState(enabled, all, other);
+    GetDlgItem(IDC_CHECK_FOLDER_FILTER)->EnableWindow(enabled);
+    GetDlgItem(IDC_EDIT_FOLDER_FILTER)->EnableWindow(
+        enabled && IsDlgButtonChecked(IDC_CHECK_FOLDER_FILTER) == BST_CHECKED);
+    for (const auto& control : pathExclusionControls) {
+        GetDlgItem(control.checkbox)->EnableWindow(enabled);
+        GetDlgItem(control.edit)->EnableWindow(enabled && IsDlgButtonChecked(control.checkbox) == BST_CHECKED);
+    }
     // ALL (*) keeps all options visible, but locks them for both mouse and keyboard.
     // Do not erase checked states; they are restored as soon as ALL is unchecked.
-    const UINT extensionIds[] = { IDC_CHECK_FILTER_XML, IDC_CHECK_FILTER_JSON,
+    const UINT extensionIds[] = { IDC_CHECK_FILTER_TXT, IDC_CHECK_FILTER_CSV,
         IDC_CHECK_FILTER_RAW, IDC_CHECK_FILTER_INI, IDC_CHECK_FILTER_RTF,
         IDC_CHECK_FILTER_OTHER };
     for (const UINT id : extensionIds) {
@@ -527,8 +606,8 @@ void CFServerDlg::OnBnClickedFilterOption(UINT nID) {
 bool CFServerDlg::BuildSelectedFilter(CStringW& result, CStringW& validationMessage) {
     fsyn::ui_filter::Selection selected;
     selected.all = IsDlgButtonChecked(IDC_CHECK_FILTER_ALL) == BST_CHECKED;
-    selected.xml = IsDlgButtonChecked(IDC_CHECK_FILTER_XML) == BST_CHECKED;
-    selected.json = IsDlgButtonChecked(IDC_CHECK_FILTER_JSON) == BST_CHECKED;
+    selected.txt = IsDlgButtonChecked(IDC_CHECK_FILTER_TXT) == BST_CHECKED;
+    selected.csv = IsDlgButtonChecked(IDC_CHECK_FILTER_CSV) == BST_CHECKED;
     selected.raw = IsDlgButtonChecked(IDC_CHECK_FILTER_RAW) == BST_CHECKED;
     selected.ini = IsDlgButtonChecked(IDC_CHECK_FILTER_INI) == BST_CHECKED;
     selected.rtf = IsDlgButtonChecked(IDC_CHECK_FILTER_RTF) == BST_CHECKED;
@@ -714,6 +793,40 @@ void CFServerDlg::BeginSchedule(bool autoLaunch) {
         else UpdateStatus(L"Status: Invalid file extension filter");
         return;
     }
+    std::string folderSpec;
+    if (IsDlgButtonChecked(IDC_CHECK_FOLDER_FILTER) == BST_CHECKED) {
+        CStringW folders;
+        GetDlgItem(IDC_EDIT_FOLDER_FILTER)->GetWindowTextW(folders);
+        folderSpec = fsyn::WideToUtf8(static_cast<LPCWSTR>(folders));
+        fsyn::ExtensionFilter probe;
+        if (folderSpec.empty() || !probe.SetFolderSpec(folderSpec)) {
+            UpdateStatus(L"Status: Invalid folder filter");
+            if (!autoLaunch) {
+                MessageBox(L"Enter folder names separated by commas, for example Data, Images. Use names up to 255 characters "
+                           L"without paths or wildcards (4096 UTF-8 bytes total).", L"Selected folders", MB_ICONERROR);
+                GetDlgItem(IDC_EDIT_FOLDER_FILTER)->SetFocus();
+            }
+            return;
+        }
+    }
+    std::string excluded[std::size(pathExclusionControls)];
+    fsyn::ExtensionFilter exclusionProbe;
+    for (size_t i = 0; i < std::size(pathExclusionControls); ++i) {
+        const auto& control = pathExclusionControls[i];
+        if (IsDlgButtonChecked(control.checkbox) != BST_CHECKED) continue;
+        CStringW names;
+        GetDlgItem(control.edit)->GetWindowTextW(names);
+        excluded[i] = fsyn::WideToUtf8(names.GetString());
+        if (excluded[i].empty() || !exclusionProbe.SetExclusionSpecs(excluded[0], excluded[1])) {
+            UpdateStatus(L"Status: Invalid excluded folder or file names");
+            if (!autoLaunch) {
+                MessageBox(L"Enter exact names separated by commas. Use folder names or full file names "
+                           L"including extensions. Paths and wildcards are unsupported.", control.title, MB_ICONERROR);
+                GetDlgItem(control.edit)->SetFocus();
+            }
+            return;
+        }
+    }
     unsigned port = 0;
     if (!fsyn::ui_server_limits::Parse(sPort.GetString(), 1, 65535, port)) {
         UpdateStatus(L"Status: Port must be a whole number from 1 to 65535");
@@ -813,6 +926,9 @@ void CFServerDlg::BeginSchedule(bool autoLaunch) {
     cfg.serverRootUtf16 = static_cast<LPCWSTR>(sRoot);
     cfg.skipLogFiles = IsDlgButtonChecked(IDC_CHECK_SKIP_LOG)==BST_CHECKED;
     cfg.extFilterSpec = fsyn::WideToUtf8(static_cast<LPCWSTR>(sFilter));
+    cfg.folderFilterSpec = std::move(folderSpec);
+    cfg.excludedFolders = std::move(excluded[0]);
+    cfg.excludedFiles = std::move(excluded[1]);
     cfg.maxClients = maxClients;
     cfg.hostKeyPolicy = pausedHosts_;
     cfg.maxActiveTransfers = maxTransfers;
@@ -1094,6 +1210,10 @@ void CFServerDlg::OnLog(LogLevel, const std::string& line) {
 void CFServerDlg::OnClientListChanged() {
     clientListDirty_.store(true, std::memory_order_relaxed);
 }
+void CFServerDlg::OnClientDisconnected(const fsyn::ClientDisconnectInfo& disconnected) {
+    std::lock_guard<std::mutex> lock(clientDisconnectMu_);
+    if (clientDisconnects_.size() < 4096) clientDisconnects_.push_back(disconnected);
+}
 void CFServerDlg::OnTreeUpdate(const std::string& relPath) {
     // Worker threads enqueue paths; never flood the MFC message queue.
     std::lock_guard<std::mutex> g(treeQueueMu_);
@@ -1295,6 +1415,57 @@ void CFServerDlg::UpdateHostActionButtons() {
         !entries[static_cast<size_t>(row)].online);
 }
 
+void CFServerDlg::UpdateClientExportControls() {
+    const auto count = displayedClientKeys_.size();
+    const auto selected = checkedClientKeys_.size();
+    const auto state = selected == 0 ? BST_UNCHECKED : selected == count ? BST_CHECKED : BST_INDETERMINATE;
+    CheckDlgButton(IDC_CHECK_CLIENTS_ALL, state);
+    GetDlgItem(IDC_CHECK_CLIENTS_ALL)->EnableWindow(count != 0);
+    GetDlgItem(IDC_BTN_CLIENTS_EXPORT)->EnableWindow(selected != 0);
+}
+
+void CFServerDlg::OnToggleAllClientExports() {
+    const bool select = checkedClientKeys_.size() != displayedClientKeys_.size();
+    checkedClientKeys_.clear();
+    if (select) checkedClientKeys_.insert(displayedClientKeys_.begin(), displayedClientKeys_.end());
+    clientRowsUpdating_ = true; // Suppress per-row notifications from this batch.
+    for (int row = 0; row < listClients_.GetItemCount(); ++row)
+        listClients_.SetCheck(row, select);
+    clientRowsUpdating_ = false;
+    UpdateClientExportControls();
+}
+
+void CFServerDlg::OnExportClients() {
+    RefreshClientList();
+    if (checkedClientKeys_.empty()) return;
+
+    // Snapshot the selection and its data before opening the modal save dialog.
+    std::string csv = fsyn::client_csv::Header;
+    for (const auto& entry : clientPresence_.Entries()) {
+        if (!checkedClientKeys_.count(fsyn::ClientPresence::Identity(entry))) continue;
+        const std::string_view fields[] = {entry.ip, entry.hostKey, entry.watchRoot};
+        for (const auto field : fields) {
+            fsyn::client_csv::AppendText(csv, field);
+            csv.push_back(',');
+        }
+        const auto status = ClientStatusLabel(entry);
+        fsyn::client_csv::AppendText(csv, fsyn::WideToUtf8(status.GetString()));
+        csv.push_back(',');
+        if (entry.files.known) csv += std::to_string(entry.files.updated);
+        csv += "\r\n";
+    }
+    CFileDialog save(FALSE, L"csv", L"FileSync-Clients.csv",
+        OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        L"CSV files (*.csv)|*.csv|All files (*.*)|*.*||", this);
+    if (save.DoModal() != IDOK) return;
+    const DWORD error = SaveClientCsv(save.GetPathName().GetString(), csv);
+    if (error != ERROR_SUCCESS) {
+        CStringW message;
+        message.Format(L"Cannot save Client folders. Windows error %lu.", error);
+        MessageBox(message, L"Export Client folders", MB_OK | MB_ICONERROR);
+    }
+}
+
 void CFServerDlg::OnBnClickedExeCopy() {
     if(exiting_ || copyDialog_) return;
     RefreshClientList();
@@ -1310,7 +1481,7 @@ void CFServerDlg::OnBnClickedExeCopy() {
             const auto stored = storedHostRoots_.find(fsyn::Utf8ToWide(entry.hostKey));
             if(stored != storedHostRoots_.end()) root = fsyn::WideToUtf8(stored->second);
         }
-        targets.push_back(fsyn::exe_copy::MakeTarget(entry.hostKey, entry.ip, root, entry.online));
+        targets.push_back(fsyn::exe_copy::MakeTarget(entry.hostKey, entry.ip, root, entry.online, entry.centralManaged));
         if(selectedRow >= 0 && i == static_cast<size_t>(selectedRow))
             initialSelection = targets.size() - 1;
     }
@@ -1394,6 +1565,19 @@ void CFServerDlg::OnClientHealthDraw(NMHDR* pNMHDR,LRESULT* pResult){
     }
 }
 
+CStringW CFServerDlg::ClientStatusLabel(const fsyn::ClientPresence::Entry& entry) const {
+    const bool paused = pausedHosts_->IsPaused(entry.hostKey);
+    switch (fsyn::HostRowStatus(entry.online, paused, entry.syncState)) {
+        case fsyn::HostRowState::Syncing: return L"SYNCING";
+        case fsyn::HostRowState::Done: return L"DONE";
+        case fsyn::HostRowState::Error: return L"ERROR";
+        case fsyn::HostRowState::Paused: return entry.online ? L"PAUSING" : L"PAUSED";
+        default:
+            if (!entry.offlineSince || entry.offlineSince > 32535215999ull) return L"Offline (unknown)";
+            return CTime(static_cast<__time64_t>(entry.offlineSince)).Format(L"%Y-%m-%d %H:%M:%S");
+    }
+}
+
 void CFServerDlg::RefreshClientList() {
     // TrackPopupMenu runs a nested message loop. Keep its target row stable
     // until the operator chooses an action; do not reorder mid-menu.
@@ -1406,6 +1590,11 @@ void CFServerDlg::RefreshClientList() {
             ? displayedClientKeys_[static_cast<size_t>(row)] : std::string{};
     };
     const auto selectedKey=oldKey(oldSelected), focusedKey=oldKey(oldFocused);
+    std::vector<fsyn::ClientDisconnectInfo> disconnects;
+    {
+        std::lock_guard<std::mutex> lock(clientDisconnectMu_);
+        disconnects.swap(clientDisconnects_);
+    }
     const std::vector<fsyn::ClientConnectionInfo> live = engine_
         ? engine_->ClientListDetails() : std::vector<fsyn::ClientConnectionInfo>{};
     bool unhid=false;
@@ -1417,7 +1606,26 @@ void CFServerDlg::RefreshClientList() {
     }
     if(unhid && !PersistHostAdminLists())
         AppendLog("WARN: could not persist restored HostKey history; verify Windows registry write permissions");
-    clientPresence_.ReconcileDetailed(live);
+    disconnects.erase(std::remove_if(disconnects.begin(), disconnects.end(),
+        [&](const auto& notice) { return hiddenHistory_->IsPaused(notice.client.hostKey); }),
+        disconnects.end());
+    auto changed = clientPresence_.ReconcileDetailed(live, disconnects);
+    if (!changed.empty()) {
+        std::sort(changed.begin(), changed.end());
+        changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
+        const auto profileSection = OfflineHistorySection(loadedTreeRoot_);
+        const auto modeSection = SourceModeSection(loadedTreeRoot_);
+        for (const auto row : changed) {
+            const auto& entry = clientPresence_.Entries()[row];
+            const auto hostKey = fsyn::Utf8ToWide(entry.hostKey);
+            const fsyn::ClientPresence::OfflineHistory history{entry.offlineSince, entry.files};
+            const auto value = fsyn::Utf8ToWide(history.Serialize());
+            if (!AfxGetApp()->WriteProfileString(profileSection.c_str(), hostKey.c_str(), value.c_str()))
+                AppendLog("WARN: could not persist Client offline history for current ServerRoot");
+            if (!AfxGetApp()->WriteProfileInt(modeSection.c_str(), hostKey.c_str(), entry.centralManaged ? 1 : 0))
+                AppendLog("WARN: could not persist Client installation mode for current ServerRoot");
+        }
+    }
     clientPresence_.SortForDisplay([&](const std::string& key){return pausedHosts_->IsPaused(key);});
     const auto& entries=clientPresence_.Entries();
     std::vector<std::string> nextKeys;
@@ -1452,15 +1660,7 @@ void CFServerDlg::RefreshClientList() {
         CStringW hostLabel;
         if(!watchRoot.IsEmpty()) hostLabel.Format(L"%s | %s",static_cast<LPCWSTR>(ip),static_cast<LPCWSTR>(watchRoot));
         else hostLabel.Format(L"%s | (WatchRoot unavailable)",static_cast<LPCWSTR>(ip));
-        const bool paused=pausedHosts_->IsPaused(entry.hostKey);
-        CStringW status;
-        switch(fsyn::HostRowStatus(entry.online,paused,entry.syncState)) {
-            case fsyn::HostRowState::Syncing: status=L"SYNCING"; break;
-            case fsyn::HostRowState::Done: status=L"DONE"; break;
-            case fsyn::HostRowState::Error: status=L"ERROR"; break;
-            case fsyn::HostRowState::Paused: status=entry.online?L"PAUSING":L"PAUSED"; break;
-            default: status=L"OFF"; break;
-        }
+        const auto status = ClientStatusLabel(entry);
         const CStringW fileProgress=fsyn::Utf8ToWide(entry.files.Label()).c_str();
         const CStringW queueInfo=fsyn::Utf8ToWide(entry.queue.Label()).c_str();
         if(row>=listClients_.GetItemCount()) {
@@ -1495,6 +1695,12 @@ void CFServerDlg::RefreshClientList() {
         listClients_.DeleteItem(listClients_.GetItemCount()-1);
     displayedClientKeys_.swap(nextKeys);
     if(reordered) {
+        for (auto it = checkedClientKeys_.begin(); it != checkedClientKeys_.end();) {
+            if (clientPresence_.RowOf(*it) < 0) it = checkedClientKeys_.erase(it);
+            else ++it;
+        }
+        for (int row = 0; row < listClients_.GetItemCount(); ++row)
+            listClients_.SetCheck(row, checkedClientKeys_.count(displayedClientKeys_[row]) != 0);
         listClients_.SetItemState(-1,0,LVIS_SELECTED|LVIS_FOCUSED);
         const int selected=clientPresence_.RowOf(selectedKey);
         const int focused=clientPresence_.RowOf(focusedKey);
@@ -1506,6 +1712,7 @@ void CFServerDlg::RefreshClientList() {
     clientRowsUpdating_=false;
     UpdateDashboardCounts();
     UpdateHostActionButtons();
+    if (reordered || displayedClientKeys_.empty()) UpdateClientExportControls();
 }
 
 // Each node stores its REAL ServerRoot-relative path separately from the
@@ -1647,7 +1854,11 @@ void CFServerDlg::LoadStoredHosts() {
     CStringW root;
     GetDlgItem(IDC_EDIT_ROOT)->GetWindowTextW(root);
     loadedTreeRoot_=static_cast<LPCWSTR>(root);
-    storedHostRoots_.clear();syncedIPs_.clear();clientPresence_.Clear();
+    {
+        std::lock_guard<std::mutex> lock(clientDisconnectMu_);
+        clientDisconnects_.clear();
+    }
+    storedHostRoots_.clear();syncedIPs_.clear();clientPresence_.Clear();checkedClientKeys_.clear();
     displayedClientKeys_.clear();
     listClients_.DeleteAllItems();
     {
@@ -1664,6 +1875,8 @@ void CFServerDlg::LoadStoredHosts() {
     const bool isV8614=std::filesystem::exists(layoutRoot/L"ACTIVE_V8614",ec) && !ec;
     ec.clear();
     const auto profileSection=fsyn::ui_host_root_scope::ProfileSection(loadedTreeRoot_);
+    const auto historySection=OfflineHistorySection(loadedTreeRoot_);
+    const auto modeSection=SourceModeSection(loadedTreeRoot_);
     const CStringW oldRoot=AfxGetApp()->GetProfileString(L"Server",L"Root",L"");
     const bool migrateLegacy=AfxGetApp()->GetProfileInt(
         L"Server",L"HostRootsScopedMigrationV8612",0)==0 &&
@@ -1756,9 +1969,14 @@ void CFServerDlg::LoadStoredHosts() {
         if(!fsyn::ui_client_tree::HasClientDrivePath(
             fsyn::ui_client_tree::RootSegments(ip8,static_cast<LPCWSTR>(source)))) source=L"";
         storedHostRoots_[hostKey]=static_cast<LPCWSTR>(source);
-        if(!hiddenHistory_->IsPaused(fsyn::WideToUtf8(hostKey)))
+        if(!hiddenHistory_->IsPaused(fsyn::WideToUtf8(hostKey))) {
+            const auto historyText = AfxGetApp()->GetProfileString(historySection.c_str(), hostKey.c_str(), L"");
+            const auto history = fsyn::ClientPresence::OfflineHistory::Parse(
+                fsyn::WideToUtf8(static_cast<LPCWSTR>(historyText)));
             clientPresence_.RememberOffline(fsyn::WideToUtf8(hostKey),ip8,
-                fsyn::WideToUtf8(static_cast<LPCWSTR>(source)));
+                fsyn::WideToUtf8(static_cast<LPCWSTR>(source)), history,
+                AfxGetApp()->GetProfileInt(modeSection.c_str(), hostKey.c_str(), 0) != 0);
+        }
         // Count IPs with physical data; do NOT count metadata-only directories.
         const auto dataDir=base/physical;
         ec.clear();
@@ -1850,9 +2068,18 @@ void CFServerDlg::OnTreeItemExpanding(NMHDR* hdr,LRESULT* result) {
     FindClose(handle);
 }
 
-void CFServerDlg::OnSelChangeClients(NMHDR*,LRESULT* result) {
+void CFServerDlg::OnSelChangeClients(NMHDR* header,LRESULT* result) {
     *result=0;
-    if(!clientRowsUpdating_) UpdateHostActionButtons();
+    if(clientRowsUpdating_) return;
+    const auto* change = reinterpret_cast<const NMLISTVIEW*>(header);
+    if (change->iItem >= 0 && static_cast<size_t>(change->iItem) < displayedClientKeys_.size() &&
+        (change->uChanged & LVIF_STATE) && ((change->uOldState ^ change->uNewState) & LVIS_STATEIMAGEMASK)) {
+        const auto& key = displayedClientKeys_[change->iItem];
+        if (listClients_.GetCheck(change->iItem)) checkedClientKeys_.insert(key);
+        else checkedClientKeys_.erase(key);
+        UpdateClientExportControls();
+    }
+    UpdateHostActionButtons();
 }
 
 void CFServerDlg::OnBnClickedHostPause() {
@@ -2105,6 +2332,9 @@ void CFServerDlg::OnNmDblClickClients(NMHDR* pNMHDR, LRESULT* pResult) {
     const int row = activation ? activation->iItem : -1;
     const auto& entries = clientPresence_.Entries();
     if (row < 0 || static_cast<size_t>(row) >= entries.size()) return;
+    UINT hit = 0;
+    listClients_.HitTest(activation->ptAction, &hit);
+    if (hit & LVHT_ONITEMSTATEICON) return;
     OpenClientDataFolder(entries[static_cast<size_t>(row)]);
 }
 

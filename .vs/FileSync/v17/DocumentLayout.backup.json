@@ -1,0 +1,54 @@
+{
+  "Version": 1,
+  "WorkspaceRootPath": "D:\\FileSync\\",
+  "Documents": [
+    {
+      "AbsoluteMoniker": "D:0:0:{22222222-2222-2222-2222-222222222222}|FileServer\\FileServer.vcxproj|D:\\FileSync\\FileServer\\FileServer.rc||{D0E1A5C6-B359-4E41-9B60-3365922C2A22}",
+      "RelativeMoniker": "D:0:0:{22222222-2222-2222-2222-222222222222}|FileServer\\FileServer.vcxproj|solutionrelative:FileServer\\FileServer.rc||{D0E1A5C6-B359-4E41-9B60-3365922C2A22}"
+    },
+    {
+      "AbsoluteMoniker": "D:0:0:{44444444-4444-4444-4444-444444444444}|FileClient\\FileClient.vcxproj|D:\\FileSync\\FileClient\\FileClient.rc||{D0E1A5C6-B359-4E41-9B60-3365922C2A22}",
+      "RelativeMoniker": "D:0:0:{44444444-4444-4444-4444-444444444444}|FileClient\\FileClient.vcxproj|solutionrelative:FileClient\\FileClient.rc||{D0E1A5C6-B359-4E41-9B60-3365922C2A22}"
+    }
+  ],
+  "DocumentGroupContainers": [
+    {
+      "Orientation": 0,
+      "VerticalTabListWidth": 256,
+      "DocumentGroups": [
+        {
+          "DockedWidth": 200,
+          "SelectedChildIndex": 0,
+          "Children": [
+            {
+              "$type": "Document",
+              "DocumentIndex": 0,
+              "Title": "FileServer.rc",
+              "DocumentMoniker": "D:\\FileSync\\FileServer\\FileServer.rc",
+              "RelativeDocumentMoniker": "FileServer\\FileServer.rc",
+              "ToolTip": "D:\\FileSync\\FileServer\\FileServer.rc",
+              "RelativeToolTip": "FileServer\\FileServer.rc",
+              "ViewState": "AgIAADYAAAAAAAAAAAAAAEUAAAADAAAAAAAAAA==",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.001005|",
+              "WhenOpened": "2026-12-07T03:38:04.337Z",
+              "EditorCaption": ""
+            },
+            {
+              "$type": "Document",
+              "DocumentIndex": 1,
+              "Title": "FileClient.rc",
+              "DocumentMoniker": "D:\\FileSync\\FileClient\\FileClient.rc",
+              "RelativeDocumentMoniker": "FileClient\\FileClient.rc",
+              "ToolTip": "D:\\FileSync\\FileClient\\FileClient.rc",
+              "RelativeToolTip": "FileClient\\FileClient.rc",
+              "ViewState": "AgIAABIAAAAAAAAAAAAAACMAAAALAAAAAAAAAA==",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.001005|",
+              "WhenOpened": "2026-12-07T03:29:37.177Z",
+              "EditorCaption": ""
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

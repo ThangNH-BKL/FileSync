@@ -1,0 +1,21 @@
+﻿  pch.cpp
+  ByteRangeDelta.cpp
+  V5Wire.cpp
+  Protocol.cpp
+  FrameCodec.cpp
+  Crypto.cpp
+  Util.cpp
+  Logger.cpp
+  PathSanitizer.cpp
+  FileIo.cpp
+  ExtensionFilter.cpp
+  DeltaSync.cpp
+  Scheduler.cpp
+  Callbacks.cpp
+  SyncQueue.cpp
+  Watcher.cpp
+  ClientEngine.cpp
+  ClientSession.cpp
+  ServerEngine.cpp
+  SchedulerThread.cpp
+  Common.vcxproj -> D:\FileSync\build\x64\Release\Common.lib

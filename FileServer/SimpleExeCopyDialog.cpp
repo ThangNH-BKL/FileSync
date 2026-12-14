@@ -84,10 +84,20 @@ void SimpleExeCopyDialog::RefreshOnline() {
     const auto live = liveSnapshot_ ? liveSnapshot_() : std::vector<fsyn::ClientConnectionInfo>{};
     using Identity = std::tuple<std::string_view, std::string_view, std::string_view>;
     std::set<Identity> online;
-    for (const auto& session : live)
+    std::set<Identity> managed;
+    for (const auto& session : live) {
         online.emplace(session.hostKey, session.ip, session.watchRoot);
-    for(auto& target : targets_) {
-        target.online = online.find(Identity{target.hostKey, target.ip, target.watchRoot}) != online.end();
+        if (session.centralManaged) managed.emplace(session.hostKey, session.ip, session.watchRoot);
+    }
+    for(size_t i=0; i<targets_.size(); ++i) {
+        auto& target=targets_[i];
+        const Identity key{target.hostKey, target.ip, target.watchRoot};
+        target.online = online.find(key) != online.end();
+        if(!target.centralManaged && managed.find(key) != managed.end()) {
+            target=fsyn::exe_copy::MakeTarget(target.hostKey, target.ip, target.watchRoot, target.online, true);
+            list_.SetCheck(static_cast<int>(i), FALSE);
+            Render(i);
+        }
     }
 }
 void SimpleExeCopyDialog::OnAllKnown() {
@@ -175,6 +185,10 @@ void SimpleExeCopyDialog::StartBatch(Action action) {
     std::vector<RowResult> selected;
     for(size_t i = 0; i < targets_.size(); ++i) {
         if(!list_.GetCheck(static_cast<int>(i))) continue;
+        if(targets_[i].centralManaged) {
+            list_.SetCheck(static_cast<int>(i), FALSE);
+            continue;
+        }
         if(targets_[i].unc.empty()) {
             targets_[i].status = L"BLOCKED";
             targets_[i].detail = L"This HostKey has no supported Client UNC folder.";

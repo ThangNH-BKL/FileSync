@@ -132,6 +132,7 @@
     <ClInclude Include="MetadataPathPolicy.h" />
     <ClInclude Include="ServerEngine.h" />
     <ClInclude Include="ExeCopyPolicy.h" />
+    <ClInclude Include="ExitAuthorization.h" />
     <ClInclude Include="ExeCopyWin.h" />
     <ClInclude Include="SchedulerThread.h" />
     <ClInclude Include="framework.h" />

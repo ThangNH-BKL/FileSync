@@ -14,7 +14,7 @@ checks={
  'Independent commit deadlines': c.count('commitDeadline_=CommitDeadline(size);')==3 and 'now>=commitDeadline_' in c,
  'Stop/Exit provenance': 'CLIENT_STOP requested reason=' in c and 'engine->Stop(reason)' in d,
  'Queue telemetry and aging': 'LONG_WAIT' in c and 'LONG_WAIT' in s and 'Pending / Deferred / Oldest / Retry' in r('FileServer/CFServerDlg.cpp') and 'kAging=std::chrono::minutes(5)' in r('Common/SequentialTransferQueue.h'),
- 'Protocol 13, filter carried by HELLO_ACK': 'kVersion      = 13' in p and 'extensionSpec' in p and 'serverFilter_.Accept' in c,
+ 'Protocol 13, filter carried by HELLO_ACK': 'kVersion      = 14' in p and 'extensionSpec' in p and 'serverFilter_.Accept' in c,
 }
 for label,ok in checks.items():
  if not ok:raise AssertionError(label)

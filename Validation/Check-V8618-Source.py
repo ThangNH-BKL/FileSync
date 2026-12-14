@@ -16,7 +16,7 @@ assert '!params_.filter.Accept(item.relPath)' in server
 assert 'if (!log_folder::NormalizeEvent(ev, params_.filter.SkipLog())) return;' in server
 assert 'if(!params_.filter.Accept(relPathUtf8)) return;' in server
 assert 'log_folder::DirectoryName(name)' in ui and 'log_folder::DirectoryName(tail[i])' in ui
-assert 'kVersion      = 13' in r('Common/Protocol.h')
+assert 'kVersion      = 14' in r('Common/Protocol.h')
 for p in ('Common/Common.vcxproj','Common/Common.vcxproj.filters','Tests/Tests.vcxproj'):
     ET.parse(root/p)
 print('PASS V8.6.18 exclusion source audit: inventory, watcher, old WAL, retry, server ingress, Tree, protocol')

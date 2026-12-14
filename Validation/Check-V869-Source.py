@@ -4,7 +4,7 @@ server=(root/'Common/ClientSession.cpp').read_text(encoding='utf-8-sig')
 client=(root/'Common/ClientEngine.cpp').read_text(encoding='utf-8-sig')
 proto=(root/'Common/Protocol.h').read_text(encoding='utf-8-sig')
 checks={
- 'retention branch protocol v10 retains retry wire message': 'kVersion      = 13' in proto,
+ 'retention branch protocol v10 retains retry wire message': 'kVersion      = 14' in proto,
  'client/server retry handshake': all(x in client and x in server for x in ('FILE_RETRY_FULL',)),
  'server does not ACK failed SHA256': server.index('RetryBadReconstruction(done.relPath)') < server.index('const bool committed = v5_.destinationExistedAtStart'),
  'server uses per-file backoff': 'retryDelays_.Next(msg.relPath)' in server and 'retryDelays_.Next(path)' in server,

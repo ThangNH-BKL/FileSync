@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Protocol.h"
+#include "ExtensionFilter.h"
 
 namespace fsyn {
 namespace {
@@ -83,7 +84,12 @@ bool Marshal(const HelloAckMsg& m, std::vector<uint8_t>& out) {
     WU8(out, m.ok);
     WI64(out, m.serverTimeMs);
     WU8(out, m.skipLogFiles);
-    return WStr(out,m.extensionSpec,4096);
+    if (!WStr(out,m.extensionSpec,4096)) return false;
+    const bool exclusions = !m.excludedFolders.empty() || !m.excludedFiles.empty();
+    if (!exclusions && m.folderSpec.empty()) return true;
+    if (!WStr(out,m.folderSpec,ExtensionFilter::kMaxFolderSpecBytes)) return false;
+    return !exclusions || (WStr(out, m.excludedFolders, ExtensionFilter::kMaxFolderSpecBytes) &&
+                           WStr(out, m.excludedFiles, ExtensionFilter::kMaxFolderSpecBytes));
 }
 bool Unmarshal(const uint8_t* p, uint32_t n, HelloAckMsg& out) {
     R r{ p, n };
@@ -91,6 +97,16 @@ bool Unmarshal(const uint8_t* p, uint32_t n, HelloAckMsg& out) {
     out.serverTimeMs = r.I64();
     out.skipLogFiles = r.U8();
     out.extensionSpec = r.Str(4096);
+    out.folderSpec.clear();
+    out.excludedFolders.clear();
+    out.excludedFiles.clear();
+    if (!r.Tail()) {
+        out.folderSpec = r.Str(ExtensionFilter::kMaxFolderSpecBytes);
+        if (r.Tail()) return !out.folderSpec.empty() && out.skipLogFiles <= 1;
+        out.excludedFolders = r.Str(ExtensionFilter::kMaxFolderSpecBytes);
+        out.excludedFiles = r.Str(ExtensionFilter::kMaxFolderSpecBytes);
+        if (out.excludedFolders.empty() && out.excludedFiles.empty()) return false;
+    }
     return r.Tail() && out.skipLogFiles <= 1;
 }
 

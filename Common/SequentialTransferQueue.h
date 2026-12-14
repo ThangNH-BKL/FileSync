@@ -50,6 +50,12 @@ public:
     size_t PendingCount() const {return files_.size();}
     bool HasEligible(TimePoint now=Clock::now()) const {return !due_.empty()&&due_.begin()->notBefore<=now;}
     bool HasPending(const std::string& path) const {return files_.find(path)!=files_.end();}
+    void RemovePending(const std::string& path) {
+        const auto found = files_.find(path);
+        if (found == files_.end()) return;
+        Erase(found->second);
+        files_.erase(found);
+    }
     Stats GetStats(TimePoint now=Clock::now()) const {
         Stats s;s.pending=files_.size();
         s.deferred=deferredCount_;

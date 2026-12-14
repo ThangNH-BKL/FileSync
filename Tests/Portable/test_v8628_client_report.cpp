@@ -5,7 +5,7 @@
 #include <iostream>
 int main(){
  using namespace fsyn;using namespace client_report;
- static_assert(kVersion==13 && static_cast<unsigned>(MsgType::CLIENT_REPORT_ACK)==33);
+ static_assert(kVersion==14 && static_cast<unsigned>(MsgType::CLIENT_REPORT_ACK)==33);
  assert(Ready(true,true,false,false));assert(!Ready(false,true,false,false));
  assert(!Ready(true,false,false,false));assert(!Ready(true,true,true,false));assert(!Ready(true,true,false,true));
  assert(ClientReady(0,0,0,false,false));assert(!ClientReady(1,0,0,false,false));

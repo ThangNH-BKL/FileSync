@@ -8,12 +8,16 @@
   <ItemGroup>
     <ClCompile Include="CFClientApp.cpp"><Filter>Source</Filter></ClCompile>
     <ClCompile Include="CFClientDlg.cpp"><Filter>Source</Filter></ClCompile>
+    <ClCompile Include="ClientService.cpp"><Filter>Source</Filter></ClCompile>
+    <ClCompile Include="ServiceInstaller.cpp"><Filter>Source</Filter></ClCompile>
     <ClCompile Include="pch.cpp"><Filter>Source</Filter></ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="CFClientApp.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="CFClientDlg.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ClientCopyGuard.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ClientService.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ServiceInstaller.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="..\Common\ExeCopyPolicy.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="..\Common\ExeCopyWin.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ClientServerIpPolicy.h"><Filter>Header</Filter></ClInclude>

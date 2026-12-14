@@ -9,7 +9,7 @@ protocol=read('Common/Protocol.h')
 resource=read('FileServer/FileServer.rc')
 client=read('Common/ClientEngine.cpp')
 checks={
-    'V8.6.9 retry wire message preserved in v10': 'kVersion      = 13' in protocol and 'FILE_RETRY_FULL' in protocol,
+    'V8.6.9 retry wire message preserved in v10': 'kVersion      = 14' in protocol and 'FILE_RETRY_FULL' in protocol,
     'V8.6.9 stable deferred sync retained': 'ProcessSourceRetries(fc)' in client and 'RetryBadReconstruction(done.relPath)' in session,
     'HostKey live policy shared between dialog and session': 'cfg.hostKeyPolicy = pausedHosts_' in ui and 'p.hostKeyPolicy = cfg_.hostKeyPolicy' in engine,
     'Pause gate after authentication and before HELLO_ACK': session.index('ConstantTimeEquals(hello.token') < session.index('hostKeyPolicy->IsPaused(key)') < session.index('MsgType::HELLO_ACK'),

@@ -75,7 +75,7 @@ public:
         HashResult r;if(path_.empty()||Size()>kMaxFileBytes||stop.load()||std::chrono::steady_clock::now()>=deadline)return r;
         LARGE_INTEGER zero{};if(!SetFilePointerEx(h_,zero,nullptr,FILE_BEGIN))return r;
         Sha256 sha;if(!sha.IsValid())return r;
-        std::array<uint8_t,65536> buf{};uint64_t left=Size();
+        std::array<uint8_t,65536> buf;uint64_t left=Size();
         while(left){if(stop.load()||std::chrono::steady_clock::now()>=deadline)return r;
             DWORD n=static_cast<DWORD>((std::min)(left,uint64_t(buf.size()))),got=0;
             if(!ReadFile(h_,buf.data(),n,&got,nullptr)||got!=n||!sha.Update(buf.data(),got))return r;

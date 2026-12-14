@@ -4,12 +4,12 @@
 #include "ClientReportPolicy.h"
 #include <vector>
 #include <chrono>
+#include <share.h>
 
 namespace fsyn {
 namespace {
 
 constexpr uint64_t kRotateBytes = 5ull * 1024ull * 1024ull; // 5 MB
-constexpr int      kKeepOld     = 1;
 
 std::string TimestampMs() {
     SYSTEMTIME st;
@@ -25,11 +25,24 @@ const char* LvStr(LogLevel lv) {
     switch (lv) {
         case LogLevel::Info:  return "INFO";
         case LogLevel::Warn:  return "WARN";
-        case LogLevel::Error: return "ERR ";
+        case LogLevel::Error: return "ERR";
     }
     return "???";
 }
 
+void AppendSingleLine(std::string& out, const std::string& text) {
+    bool separate = false;
+    for (unsigned char ch : text) {
+        if (ch < 32 || ch == 127) {
+            separate = true;
+            continue;
+        }
+        if (separate && ch != ' ' && !out.empty() && out.back() != ' ')
+            out.push_back(' ');
+        separate = false;
+        out.push_back(static_cast<char>(ch));
+    }
+}
 } // namespace
 
 Logger::~Logger() { Close(); }
@@ -39,14 +52,27 @@ bool Logger::Open(const std::wstring& pathUtf16, bool enableSnapshot) {
     if (fp_) { std::fclose(fp_); fp_ = nullptr; }
     path_ = pathUtf16;
     snapshotEnabled_=enableSnapshot;
-    errno_t e = _wfopen_s(&fp_, pathUtf16.c_str(), snapshotEnabled_?L"a+b":L"ab");
-    if((e!=0||!fp_)&&snapshotEnabled_){
-        snapshotEnabled_=false;fp_=nullptr;e=_wfopen_s(&fp_,pathUtf16.c_str(),L"ab");
+    return OpenFile_();
+}
+
+bool Logger::OpenFile_() {
+    fp_ = _wfsopen(path_.c_str(), snapshotEnabled_ ? L"a+b" : L"ab", _SH_DENYWR);
+    if (!fp_ && snapshotEnabled_) {
+        snapshotEnabled_ = false;
+        fp_ = _wfsopen(path_.c_str(), L"ab", _SH_DENYWR);
     }
-    if (e != 0 || !fp_) { fp_ = nullptr; return false; }
-    // Đo kích thước hiện tại
-    _fseeki64(fp_, 0, SEEK_END);
-    size_ = (uint64_t)_ftelli64(fp_);
+    if (!fp_) return false;
+    const auto size = _fseeki64(fp_, 0, SEEK_END) == 0 ? _ftelli64(fp_) : -1;
+    if (size < 0) {
+        std::fclose(fp_);
+        fp_ = nullptr;
+        return false;
+    }
+    size_ = static_cast<uint64_t>(size);
+    if (!size_) {
+        constexpr unsigned char bom[] = {0xef, 0xbb, 0xbf};
+        size_ = std::fwrite(bom, 1, sizeof(bom), fp_);
+    }
     return true;
 }
 
@@ -58,15 +84,8 @@ void Logger::RotateIfNeeded_() {
 
     // Đổi tên path -> path.old (xoay vòng đơn giản, giữ 1 file cũ)
     std::wstring oldPath = path_ + L".old";
-    DeleteFileW(oldPath.c_str());
-    MoveFileW(path_.c_str(), oldPath.c_str());
-
-    errno_t e = _wfopen_s(&fp_, path_.c_str(), snapshotEnabled_?L"a+b":L"ab");
-    if((e!=0||!fp_)&&snapshotEnabled_){
-        snapshotEnabled_=false;fp_=nullptr;e=_wfopen_s(&fp_,path_.c_str(),L"ab");
-    }
-    if (e != 0 || !fp_) { fp_ = nullptr; return; }
-    size_ = 0;
+    MoveFileExW(path_.c_str(), oldPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    OpenFile_();
 }
 
 void Logger::WriteLine_(LogLevel lv, const std::string& msg) {
@@ -76,18 +95,17 @@ void Logger::WriteLine_(LogLevel lv, const std::string& msg) {
     line += " [";
     line += LvStr(lv);
     line += "] ";
-    line += context_;
-    line += msg;
-    line += "\n";
+    AppendSingleLine(line, context_);
+    AppendSingleLine(line, msg);
+    while (!line.empty() && line.back() == ' ') line.pop_back();
 
+    FILE* stream = fp_ ? fp_ : stderr;
+    const auto written = std::fwrite(line.data(), 1, line.size(), stream);
+    const auto newline = std::fwrite("\r\n", 1, 2, stream);
+    std::fflush(stream);
     if (fp_) {
-        std::fwrite(line.data(), 1, line.size(), fp_);
-        std::fflush(fp_);
-        size_ += line.size();
+        size_ += written + newline;
         RotateIfNeeded_();
-    } else {
-        std::fwrite(line.data(), 1, line.size(), stderr);
-        std::fflush(stderr);
     }
 
     if (sink_) sink_(sinkCtx_, lv, line);

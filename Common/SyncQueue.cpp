@@ -1,17 +1,19 @@
 #include "pch.h"
 #include "SyncQueue.h"
+#include "LogFolderPolicy.h"
 
 namespace fsyn {
 
 void SyncQueue::Push(const FileEventMsg& ev) {
     std::lock_guard<std::mutex> g(mu_);
-    auto it = items_.find(ev.relPath);
+    const auto key = ev.action == FileAction::Deleted ? log_folder::EventQueueKey(ev) : ev.relPath;
+    auto it = items_.find(key);
     if (it != items_.end()) {
         it->second = ev;   // merge: giữ vị trí, cập nhật payload
         return;
     }
-    items_[ev.relPath] = ev;
-    order_.push_back(ev.relPath);
+    items_[key] = ev;
+    order_.push_back(key);
     while (order_.size() > kMax) {
         overflowed_ = true;  // A fresh snapshot is now mandatory.
         items_.erase(order_.front());

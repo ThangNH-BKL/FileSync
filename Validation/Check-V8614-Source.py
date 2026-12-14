@@ -12,7 +12,7 @@ ui=r('FileServer/CFServerDlg.cpp')
 checks={
  'Drive component is a physical folder with no colon': "out += static_cast<wchar_t>(std::towupper(watchRoot[0]));" in layout,
  'Shared Data+Metadata relative root': '(base/relative).wstring()' in bind and '(base/L".fsync_state"/relative).wstring()' in bind,
- 'Protocol v10 with original message IDs': 'kVersion      = 13' in r('Common/Protocol.h'),
+ 'Protocol v10 with original message IDs': 'kVersion      = 14' in r('Common/Protocol.h'),
  'Handshake binds before ACK':server.index('server_layout_binding::Prepare') < server.index('MsgType::HELLO_ACK'),
  'Session metadata-root passes to versioning':server.count('metadataRoot_)')>=5,
  'No double .fsync_state from explicit Metadata root': 'metadata_path_policy::RelativeSourceState' in meta,

@@ -36,6 +36,9 @@ public:
         std::string  token;
         bool durableQueue = true; // production default; native duplicate-session test can opt out
         std::string  hostname;   // rỗng → tự lấy
+        std::wstring queueDirectory; // optional service-owned WAL directory
+        std::wstring logDirectory;   // optional service-owned diagnostics directory
+        bool centralManaged = false; // membership in the shared service on this PC
     };
 
     ClientEngine(const Config& cfg, IUiCallbacks* ui);
@@ -59,6 +62,9 @@ private:
     client_health::Report HealthReport(uint64_t attempts,client_health::ReconnectReason reason) const;
     void CloseSocket();
     void PublishQueueStatus();
+    void TrackSourceIdentity(const std::string& path, const std::string& identity);
+    std::mutex sourceIdentitiesMu_;
+    std::unordered_map<std::string, std::string> sourceIdentities_;
     void OnWatcherEvent(const FileEventMsg& ev);
 
     bool DoConnect(std::string& err);
@@ -66,15 +72,19 @@ private:
     bool SendSnapshot(FrameCodec& fc);
     void HandleFrame(FrameCodec& fc, MsgType type, const std::vector<uint8_t>& payload);
     void HandleExitForCopy(const std::vector<uint8_t>& payload);
+    bool PublishSourceStatus(FrameCodec& fc);
     void SendCompletedReport(FrameCodec& fc);
     bool SendFileEvent(FrameCodec& fc, const FileEventMsg& ev, bool* sentOnWire = nullptr, std::string* wireIdentity = nullptr);
     void HandleSyncRequestInit(FrameCodec& fc, const SyncRequestInitMsg& m);
     void HandleVerifyRequest(FrameCodec& fc,const std::vector<uint8_t>& payload);
     size_t verifyAckCount_=0;
+    int lastSourceStatus_ = -1;
     void HandleV5SignaturePage(FrameCodec& fc, const std::vector<uint8_t>& payload);
     void SendV5Delta(FrameCodec& fc);
     void HandleSyncRequestBlocks(FrameCodec& fc, const SyncRequestBlocksMsg& m);
     void DeferFile(FrameCodec& fc, const std::string& relPath, const std::string& reason);
+    bool SourceMissing(const std::wstring& path) const;
+    bool ReportMissingGeneration(FrameCodec& fc, const std::string& path, const std::string& id);
     void QueueSourceRetry(const FileEventMsg& event, const std::string& reason);
     void ProcessSourceRetries(FrameCodec& fc);
     bool IsSourceStable(int64_t modifiedNs) const;

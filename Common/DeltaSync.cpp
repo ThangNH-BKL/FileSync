@@ -11,13 +11,14 @@ struct FileBlockReader::Impl {
     FileIo fio;
 };
 
-FileBlockReader::FileBlockReader(const std::wstring& path)
+FileBlockReader::FileBlockReader(const std::wstring& path, bool shareChanges)
     : p_(std::make_unique<Impl>()) {
-    p_->fio.OpenForRead(path);
+    p_->fio.OpenForRead(path, shareChanges);
 }
 FileBlockReader::~FileBlockReader() = default;
 
 uint64_t FileBlockReader::Size() const { return p_->fio.Size(); }
+bool FileBlockReader::TrySize(uint64_t& out) const { return p_->fio.TrySize(out); }
 
 uint64_t FileBlockReader::ReadAt(uint64_t offset, void* buf, uint32_t len) {
     return p_->fio.ReadAt(offset, buf, len);
@@ -28,7 +29,8 @@ bool ComputeBlockHashes(IBlockReader& reader,
                         std::vector<BlockEntry>& out,
                         uint64_t maxBytes) {
     out.clear();
-    uint64_t size = reader.Size();
+    uint64_t size = 0;
+    if (!reader.TrySize(size)) return false;
     if (maxBytes > 0 && maxBytes < size) size = maxBytes;
 
     std::vector<uint8_t> buf(kBlockSize);
@@ -59,7 +61,8 @@ bool ComputeFileSha256(IBlockReader& reader, uint8_t out[32]) {
     Sha256 h;
     if (!h.IsValid()) return false;
 
-    uint64_t size = reader.Size();
+    uint64_t size = 0;
+    if (!reader.TrySize(size)) return false;
     std::vector<uint8_t> buf(kBlockSize);
     uint64_t off = 0;
     while (off < size) {

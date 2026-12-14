@@ -34,6 +34,8 @@ public:
         std::string  token;
         std::wstring serverRootUtf16;
         bool         skipLogFiles = false; // independent of All (*)
+        std::string  folderFilterSpec; // empty disables filtering by directory name
+        std::string  excludedFolders, excludedFiles;
         std::string  extFilterSpec;   // "*.txt,*.log" hoặc "*"
         SchedConfig  sched;
         size_t       maxClients = 512;

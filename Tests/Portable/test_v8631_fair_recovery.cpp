@@ -70,7 +70,7 @@ static void codec(){
     assert(a.extensionSpec==".ini,.raw,.xml");std::vector<uint8_t> b;assert(Marshal(a,b));HelloAckMsg c{};assert(Unmarshal(b.data(),static_cast<uint32_t>(b.size()),c));
     ExtensionFilter peer;peer.Parse(c.extensionSpec);peer.SetSkipLog(c.skipLogFiles!=0);assert(peer.Accept("Images/a.RAW")&&!peer.Accept("Images/atm.log")&&!peer.Accept("a.json")&&!peer.Accept("Log/a.xml"));
     assert(!Unmarshal(b.data(),static_cast<uint32_t>(b.size()-1),c));b[9]=2;assert(!Unmarshal(b.data(),static_cast<uint32_t>(b.size()),c));
-    a.extensionSpec=std::string(4097,'x');assert(!Marshal(a,b));static_assert(kVersion==13);
+    a.extensionSpec=std::string(4097,'x');assert(!Marshal(a,b));static_assert(kVersion==14);
     ClientPresence presence;ClientConnectionInfo item;item.hostKey="ip\\src_a";item.ip="ip";item.queue={10,2,1801,12,true};presence.ReconcileDetailed({item});assert(presence.Entries()[0].queue.Label()=="10 / 2 / 1801s / 12");presence.ReconcileDetailed({});assert(presence.Entries()[0].queue.Label()=="--");
 }
 int main(){fair();heartbeat();wal();codec();std::cout<<"PASS V8631 fairness 10k + 1k arrivals, shared RX/TX, exception join, WAL generation/replay/compaction/torn tail/CRC, filter codec, queue UI model\n";}

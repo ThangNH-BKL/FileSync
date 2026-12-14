@@ -24,7 +24,7 @@ public:
     FileIo& operator=(const FileIo&) = delete;
 
     // Mở file để đọc (share READ|WRITE|DELETE).
-    bool OpenForRead(const std::wstring& path);
+    bool OpenForRead(const std::wstring& path, bool shareChanges = true);
 
     // Mở file để ghi tuần tự/random, tạo mới nếu chưa có, share READ|WRITE|DELETE.
     // Không truncate mặc định — caller quyết định qua SetEndOfFile.
@@ -35,6 +35,8 @@ public:
     bool IsOpen() const { return h_ != nullptr && h_ != INVALID_HANDLE_VALUE; }
 
     uint64_t Size() const;  // 0 nếu lỗi
+    bool TrySize(uint64_t& out) const;
+    bool IsDeletePending() const;
 
     // Đọc tối đa `len` byte tại offset; trả số byte đọc thực (0 = EOF, (uint64_t)-1 = lỗi).
     uint64_t ReadAt(uint64_t offset, void* buf, uint32_t len);

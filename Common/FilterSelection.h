@@ -9,8 +9,8 @@ namespace fsyn {
 namespace ui_filter {
 struct Selection {
     bool all = false;
-    bool xml = false;
-    bool json = false;
+    bool txt = false;
+    bool csv = false;
     bool raw = false;
     bool ini = false;
     bool rtf = false;
@@ -64,8 +64,8 @@ inline Selection Parse(const std::string& saved) {
         if (!tok.empty()) {
             std::string canonical;
             const std::string norm = CanonicalToken(tok, canonical) ? canonical : tok;
-            if (norm == "*.xml") s.xml = true;
-            else if (norm == "*.json") s.json = true;
+            if (norm == "*.txt") s.txt = true;
+            else if (norm == "*.csv") s.csv = true;
             else if (norm == "*.raw") s.raw = true;
             else if (norm == "*.ini") s.ini = true;
             else if (norm == "*.rtf") s.rtf = true;
@@ -84,8 +84,8 @@ inline bool Compose(const Selection& s, std::string& result, std::string& error)
     result.clear(); error.clear();
     if (s.all) { result = "*"; return true; }
     std::vector<std::string> tokens;
-    if (s.xml) tokens.push_back("*.xml");
-    if (s.json) tokens.push_back("*.json");
+    if (s.txt) tokens.push_back("*.txt");
+    if (s.csv) tokens.push_back("*.csv");
     if (s.raw) tokens.push_back("*.raw");
     if (s.ini) tokens.push_back("*.ini");
     if (s.rtf) tokens.push_back("*.rtf");
@@ -96,7 +96,7 @@ inline bool Compose(const Selection& s, std::string& result, std::string& error)
             const size_t comma = s.custom.find(',', pos);
             std::string canonical;
             if (!CanonicalToken(s.custom.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos), canonical)) {
-                error = "Invalid custom extension. Use *.csv,*.log";
+                error = "Invalid custom extension. Use *.xml,*.log";
                 return false;
             }
             if (std::find(tokens.begin(), tokens.end(), canonical) == tokens.end()) tokens.push_back(canonical);

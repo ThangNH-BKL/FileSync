@@ -18,6 +18,6 @@ for side in ('Client','Server'):
     assert f'File{side} V8.6.33 - File Sync' in read(f'File{side}/File{side}.rc')
 assert 'cfg.token           = std::string(CStringA(sToken).GetString());' in read('FileClient/CFClientDlg.cpp')
 assert 'cfg.token = CStringA(sToken);' in read('FileServer/CFServerDlg.cpp')
-assert 'kVersion      = 13' in read('Common/Protocol.h')
+assert 'kVersion      = 14' in read('Common/Protocol.h')
 for p in root.rglob('*.vcxproj*'): ET.parse(p)
 print('PASS source audit: both profiles, automatic startup, engine token, protocol, version and project XML')

@@ -60,6 +60,11 @@ inline bool ExcludedFile(std::wstring_view s, bool skipLog=false) noexcept {
 inline const std::string& Target(const FileEventMsg& e) noexcept {
     return e.action==FileAction::Renamed && !e.newRelPath.empty()?e.newRelPath:e.relPath;
 }
+// Keep a delete and a new creation at the same pathname as separate intents.
+inline std::string EventQueueKey(const FileEventMsg& e) {
+    if (e.action != FileAction::Deleted) return Target(e);
+    return std::string(1, '\0') + e.instanceId + e.relPath;
+}
 // Moving a file out of Log makes it eligible; never propagate the excluded old name.
 // Moving into Log is ignored; existing committed Server data is retained.
 inline bool NormalizeEvent(FileEventMsg& e, bool skipLog=false) {

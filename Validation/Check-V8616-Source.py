@@ -20,7 +20,7 @@ checks={
   'old conflicting binding is checked before any new binding': binding.index('if(selected.error)') < binding.index('if(!isBound)') and 'corrupt or invalid binding record' in binding,
   'corrupt marker and legacy roots still rejected': 'MARKER_CORRUPT' in binding and 'EXISTING_SERVERROOT_UNSUPPORTED' in binding,
   'V8615 preflight still before TCP listen': server.index('RootActivatedOrFresh') < server.index('::listen'),
-  'TCP protocol v10 (retention ACK)': 'kVersion      = 13' in protocol,
+  'TCP protocol v10 (retention ACK)': 'kVersion      = 14' in protocol,
   'Safe Deferred Sync unchanged': 'ProcessSourceRetries(fc)' in client,
   'Win32 test checks fresh root and first missing binding folder': 'v8616_first_connection_creates_missing_binding_folder' in win_tests and 'RootActivatedOrFresh(root,err)' in win_tests,
   'Win32 test checks second hostkey and collision': 'v8616_second_hostkey_and_other_drive_admitted_no_collision' in win_tests,

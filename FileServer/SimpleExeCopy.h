@@ -15,12 +15,19 @@ struct Target {
     std::string hostKey,ip,watchRoot;
     std::wstring root,unc,status=L"NOT CHECKED",detail;
     bool online=false;
+    bool centralManaged=false;
 };
 inline Target MakeTarget(const std::string& hostKey,const std::string& ip,
-                         const std::string& watchRoot,bool online) {
+                         const std::string& watchRoot,bool online,bool centralManaged=false) {
     Target target;
     target.hostKey=hostKey;target.ip=ip;target.watchRoot=watchRoot;target.online=online;
     target.root=NormalizeRoot(Utf8ToWide(watchRoot));
+    target.centralManaged=centralManaged;
+    if(centralManaged) {
+        target.status=L"MANAGED SERVICE";
+        target.detail=L"Update FileClientControl.exe on this Client PC. All managed sources share that executable.";
+        return target;
+    }
     target.unc=UncRoot(ip,target.root);
     if(target.unc.empty()){target.status=L"BLOCKED";target.detail=L"UNSUPPORTED_PATH: an IPv4 HostKey with an absolute Client folder is required.";}
     else if(!online) {
@@ -95,7 +102,11 @@ struct Snapshot {
     Digest oldHash{};
     bool exclusive=false;
 };
+inline bool SharingBusy(DWORD error) {
+    return error==ERROR_SHARING_VIOLATION||error==ERROR_LOCK_VIOLATION;
+}
 inline bool SnapshotTarget(Target& target,Snapshot& state) {
+    if(target.centralManaged) return false;
     target.status=L"BLOCKED";
     if(target.unc.empty()||!PlainRoot(target.unc)) {
         target.detail=PathError(L"UNC_FOLDER_UNAVAILABLE",target.unc,GetLastError());return false;
@@ -118,6 +129,23 @@ inline bool SnapshotTarget(Target& target,Snapshot& state) {
     }
     if(!ReadRecord(state.guard.h,state.record)||state.record.root!=root) {
         target.detail=L"CLIENT_RECORD_MISMATCH: the UNC folder does not identify this Client root, or the record is incomplete.";return false;
+    }
+    if(!state.exclusive&&IsStoppedRecord(state.record)) {
+        // A tray instance can briefly read the guard between our two opens.
+        // A stopped receipt still requires an exclusive handle on the same record.
+        state.guard.reset();
+        const auto deadline=GetTickCount64()+2000;
+        do {
+            state.guard=OpenRead(guardPath,0);
+            if(state.guard||!SharingBusy(GetLastError()))break;
+            Sleep(100);
+        } while(GetTickCount64()<deadline);
+        Record confirmed{};
+        if(!state.guard||!ReadRecord(state.guard.h,confirmed)||!SameRecord(confirmed,state.record)) {
+            target.detail=L"SAFE_EXIT_UNCONFIRMED: the stopped Client record is busy or changed; retry after refreshing HostKeys.";
+            return false;
+        }
+        state.exclusive=true;
     }
     if(state.exclusive?!IsStoppedRecord(state.record):state.record.kind!=Kind::Running) {
         target.detail=L"SAFE_EXIT_UNCONFIRMED: no clean Exit proof. Open the patched Client and use Exit normally before copying.";return false;
@@ -324,8 +352,17 @@ inline bool Copy(Target& target,const Source& source,const ExitRequester& reques
     const auto stoppedAt=GetTickCount64();
     Sleep(static_cast<DWORD>(MinStoppedDelayMs));
     snapshot.old.reset();
-    Handle destination(CreateFileW(ExePath(target.unc).c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,
-        OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr));
+    const auto destinationPath=ExePath(target.unc);
+    const auto deadline=GetTickCount64()+10000;
+    Handle destination;
+    do {
+        destination.reset(CreateFileW(destinationPath.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,
+            OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr));
+        // The exclusive guard stays held while tray instances exit. Never
+        // retry replacement itself because its result may be ambiguous.
+        if(destination||!detail::SharingBusy(GetLastError()))break;
+        Sleep(125);
+    } while(GetTickCount64()<deadline);
     Digest oldNow{},stagedNow{};
     if(!destination||!PlainHandle(destination.h)||!detail::SamePaths(target)||
        !ReadRecord(snapshot.guard.h,observed)||!Hash(destination.h,oldNow)||

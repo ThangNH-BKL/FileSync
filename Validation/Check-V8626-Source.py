@@ -16,6 +16,6 @@ assert 'cfg.serverIp        = std::string(CStringA(sIp).GetString());' in start
 assert start.index('SaveSettings();') < start.index('engine_->Start()')
 assert '107.107.179.162' not in read('Tests/test_loopback.cpp')
 assert read('Tests/test_loopback.cpp').count('127.0.0.1')>=9
-assert 'kVersion      = 13' in read('Common/Protocol.h')
+assert 'kVersion      = 14' in read('Common/Protocol.h')
 for p in root.rglob('*.vcxproj*'): ET.parse(p)
 print('PASS source wiring: profile migration before auto-start; same IP used by engine; loopback test target; project XML; protocol 12')

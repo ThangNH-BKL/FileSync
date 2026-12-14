@@ -15,7 +15,7 @@ checks={
  'tail/CRC and disk protection': 'Legacy::Crc(crc.data(),crc.size())' in q and 'resize_file(file,valid,ec)' in q and 'EventBudget()' in q and 'sp.available-reserve' in q,
  'heartbeat unaffected by queue age and local disk I/O': 'LONG_COMMIT_WAIT' in c and 'LONG_LITERAL_WAIT' in c and 'LONG_VERIFY_WAIT' in s and 'ReceiveIdleExpired' in c and 'ReceiveIdleExpired' in s,
  'controlled reconciliation not every overflow': 'ConsumeReconcileReady()' in c and 'nextReconcile_=now+std::chrono::minutes(5)' in c and 'BeginInventory()' in c,
- 'protocol 13 and existing host lease unchanged': 'kVersion      = 13' in r('Common/Protocol.h') and 'sourceLease_.Release()' in s,
+ 'protocol 13 and existing host lease unchanged': 'kVersion      = 14' in r('Common/Protocol.h') and 'sourceLease_.Release()' in s,
  'new queue telemetry': 'walBytes' in h and 'walReclaimed' in h and 'walRejected' in h and 'LONG_WAIT' in c,
 }
 for label,ok in checks.items():

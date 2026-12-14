@@ -10,6 +10,8 @@
 
 namespace fsyn {
 
+struct ClientDisconnectInfo;
+
 // Trạng thái kết nối hiển thị trên UI
 enum class ConnStateUi {
     Idle = 0,
@@ -41,6 +43,7 @@ public:
 
     // Server: danh sách client thay đổi (chỉ gọi khi có client connect/disconnect).
     virtual void OnClientListChanged() {}
+    virtual void OnClientDisconnected(const ClientDisconnectInfo&) {}
 
     // Server: cây thư mục cập nhật (thêm 1 relPath).
     virtual void OnTreeUpdate(const std::string&) {}

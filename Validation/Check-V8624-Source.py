@@ -3,7 +3,7 @@ import xml.etree.ElementTree as ET
 root=Path(__file__).resolve().parent.parent
 r=lambda p:(root/p).read_text(encoding='utf-8-sig')
 s=r('Common/ClientSession.cpp'); c=r('Common/ClientEngine.cpp'); f=r('Common/FastUnchangedFile.h'); l=r('Common/ServerLsmBaselineIndex.h'); i=r('Common/VerifiedUnchangedIndex.h')
-assert 'kVersion      = 13' in r('Common/Protocol.h')
+assert 'kVersion      = 14' in r('Common/Protocol.h')
 assert 'snapshotSpoolRemaining_ + snapshotCandidates_.size() + verifyBatch_.size()' in s
 assert 'transferQueue_.HasPending(item.relPath)' in s
 assert 'TryEnterVerification(this)' in s and 'CancelVerification(this)' in s

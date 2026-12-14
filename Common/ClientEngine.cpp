@@ -1,4 +1,5 @@
 ﻿#include "pch.h"
+#include "ExitAuthorization.h"
 #include "ClientEngine.h"
 #include "Watcher.h"
 #include "Logger.h"
@@ -50,6 +51,7 @@ bool ClientEngine::Start() {
     std::wstring dir(exe);
     size_t slash = dir.find_last_of(L"\\/");
     if (slash != std::wstring::npos) dir.resize(slash);
+    if (!cfg_.logDirectory.empty()) dir = cfg_.logDirectory;
     log_->Open(JoinPath(dir, L"client_conn.log"),true);
     if (ui_) log_->SetSink(LoggerSinkToUi, ui_);
     log_->SetContext(compact_log::Context("",WideToUtf8(cfg_.watchRootUtf16)));
@@ -74,17 +76,20 @@ bool ClientEngine::Start() {
     // Durable change intents by default, same scope as V8 experimental WAL.
     walHealthy_.store(true);retryCount_=0;nextQueueStatus_={};nextLongWarning_={};nextDeferLog_={};nextReconcile_={};walOfferSeq_=0;walOfferDeferred_=false;
     if(cfg_.durableQueue) {
-        wchar_t appData[32768]{};
-        DWORD size=GetEnvironmentVariableW(L"LOCALAPPDATA",appData,32768);
-        if(!size || size>=32768) {
-            log_->Log(LogLevel::Error,"V8 durable queue requires LOCALAPPDATA");
-            WSACleanup();return false;
+        std::filesystem::path root(cfg_.queueDirectory);
+        if (root.empty()) {
+            wchar_t appData[32768]{};
+            DWORD size=GetEnvironmentVariableW(L"LOCALAPPDATA",appData,32768);
+            if(!size || size>=32768) {
+                log_->Log(LogLevel::Error,"V8 durable queue requires LOCALAPPDATA");
+                WSACleanup();return false;
+            }
+            root=std::filesystem::path(appData)/L"FileSync"/L"event_queues";
         }
         uint64_t hash=14695981039346656037ull;
         const std::wstring scope=cfg_.watchRootUtf16+L"|"+
             Utf8ToWide(cfg_.serverIp)+L"|"+std::to_wstring(cfg_.port); 
         for(wchar_t c:scope) {hash^=uint16_t(c);hash*=1099511628211ull;}
-        const auto root=std::filesystem::path(appData)/L"FileSync"/L"event_queues";
         std::wstring queueRoot,watchRoot;
         if(!PathSanitizer::NormalizeRoot(root.wstring(),queueRoot)||!PathSanitizer::NormalizeRoot(cfg_.watchRootUtf16,watchRoot)){
             log_->Log(LogLevel::Error,"WAL/source path normalization failed");WSACleanup();return false;
@@ -203,13 +208,20 @@ void ClientEngine::Stop(const char* reason) {
     log_->Close();
 }
 
+void ClientEngine::TrackSourceIdentity(const std::string& path, const std::string& identity) {
+    std::lock_guard<std::mutex> guard(sourceIdentitiesMu_);
+    sourceIdentities_[path] = identity;
+}
+
 void ClientEngine::OnWatcherEvent(const FileEventMsg& incoming) {
     FileEventMsg ev=incoming;
     if(!log_folder::NormalizeEvent(ev, skipLogFiles_.load())) return;
-    // Deleted: chỉ log phía client, không gửi server
     if (ev.action == FileAction::Deleted) {
-        log_->Log(LogLevel::Info,"SOURCE_DELETED "+compact_log::Quote(ev.relPath));
-        return;
+        std::lock_guard<std::mutex> guard(sourceIdentitiesMu_);
+        const auto id = sourceIdentities_.find(ev.relPath);
+        if (id == sourceIdentities_.end()) return;
+        ev.instanceId = id->second;
+        sourceIdentities_.erase(id);
     }
     if(durableQueue_) {
         if(!durableQueue_->Push(ev)) {
@@ -368,6 +380,7 @@ void ClientEngine::WorkerThreadProc() {
         HeartbeatJoin heartbeatJoin(heartbeatThread,heartbeatDone,[this]{CancelConnection(client_health::ReconnectReason::None);});
         awaitingCommit_.clear();
         verifyAckCount_=0;commitThrough_=0;
+        lastSourceStatus_ = -1;
         awaitingUnchanged_ = false;
         v5_ = V5Context{};
         awaitingSize_ = 0;
@@ -403,6 +416,7 @@ void ClientEngine::WorkerThreadProc() {
                 commitDeadline_=now+std::chrono::minutes(5);
             }
             PublishQueueStatus();
+            if (!PublishSourceStatus(fc)) break;
             if(now-connectedAt>=std::chrono::minutes(2))backoffMs=1000;
             if(durableQueue_){
                 if(queue_->ConsumeOverflow())durableQueue_->RequireReconciliation();
@@ -566,7 +580,7 @@ bool ClientEngine::DoConnect(std::string& err) {
 bool ClientEngine::DoHandshake(FrameCodec& fc, std::string& err) {
     HelloMsg hello;
     hello.hostname  = cfg_.hostname.empty() ? GetLocalHostname() : cfg_.hostname;
-    hello.ip        = cfg_.serverIp;
+    hello.ip        = kNamedExclusionsCapability;
     hello.watchRoot = WideToUtf8(cfg_.watchRootUtf16);
     hello.token     = cfg_.token;
     // Legacy advisory field only. V8.6.30 Server identifies full WatchRoot.
@@ -584,7 +598,8 @@ bool ClientEngine::DoHandshake(FrameCodec& fc, std::string& err) {
         }
     }
 
-    if(hello.exeFolder.size()>kMaxHostnameLen)hello.exeFolder="source";
+    if(cfg_.centralManaged) hello.exeFolder=kManagedSourceMarker;
+    else if(hello.exeFolder.size()>kMaxHostnameLen)hello.exeFolder="source";
     std::vector<uint8_t> payload;
     if (!Marshal(hello, payload)) { err = "marshal HELLO"; return false; }
     if (!fc.SendFrame(MsgType::HELLO, payload.data(), (uint32_t)payload.size(),
@@ -607,6 +622,11 @@ bool ClientEngine::DoHandshake(FrameCodec& fc, std::string& err) {
     HelloAckMsg ack;
     if (!Unmarshal(resp.data(), (uint32_t)resp.size(), ack) || ack.ok != 1) {
         err = "bad HELLO_ACK";
+        return false;
+    }
+    if (!serverFilter_.SetFolderSpec(ack.folderSpec) ||
+        !serverFilter_.SetExclusionSpecs(ack.excludedFolders, ack.excludedFiles)) {
+        err = "invalid server folder filter";
         return false;
     }
     serverFilter_.Parse(ack.extensionSpec);
@@ -743,7 +763,19 @@ bool ClientEngine::SendSnapshot(FrameCodec& fc) {
             // Fail closed for access-denied / I/O errors: silently skipping a
             // subtree would falsely mark an incomplete inventory as complete.
             const DWORD e = GetLastError();
-            if (e == ERROR_FILE_NOT_FOUND) continue; // empty directory
+            if (e == ERROR_FILE_NOT_FOUND) {
+                const DWORD attrs = GetFileAttributesW(dir.c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY))
+                    continue; // an existing empty directory
+            }
+            if (dir != cfg_.watchRootUtf16 &&
+                (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_DELETE_PENDING) &&
+                SourceMissing(dir)) {
+                ++skipped;
+                log_->Log(LogLevel::Info, "Snapshot: source directory removed " +
+                    compact_log::Quote(WideToUtf8(dir)));
+                continue;
+            }
             log_->LogWin32(LogLevel::Warn, "Snapshot: FindFirstFileW at " + WideToUtf8(dir), e);
             report(false);
             return false;
@@ -777,6 +809,7 @@ bool ClientEngine::SendSnapshot(FrameCodec& fc) {
             e.instanceId = GetFileInstanceId(full);
             if(trace) identityUs+=perf::Us(beforeId,perf::Clock::now());
             if (IsValidFileInstanceId(e.instanceId)) {
+                TrackSourceIdentity(e.relPath, e.instanceId);
                 entries.push_back(std::move(e));
                 if (entries.size() == kSnapshotBatch && !flush()) { ok = false; break; }
             } else {
@@ -809,7 +842,8 @@ bool ClientEngine::SendSnapshot(FrameCodec& fc) {
     }
     if (stop_.load() || !flush()) { report(false); return false; }
     const auto beginEnd=perf::Clock::now();
-    const bool done=fc.SendFrame(MsgType::TREE_END, nullptr, 0, 10000, connectionStop_, err);
+    const uint8_t sourceStatusSupported = 1;
+    const bool done=fc.SendFrame(MsgType::TREE_END, &sourceStatusSupported, 1, 10000, connectionStop_, err);
     if(trace) sendUs+=perf::Us(beginEnd,perf::Clock::now());
     if(!done) log_->Log(LogLevel::Warn,"Snapshot TREE_END failed: " + err);
     report(done);
@@ -822,10 +856,11 @@ bool ClientEngine::SendFileEvent(FrameCodec& fc, const FileEventMsg& ev, bool* s
     FileEventMsg current = ev;
     // Includes replay of an old durable WAL: a skipped event is not sent,
     // and the worker retires its WAL record using the existing AckMissing path.
-    if (!log_folder::NormalizeEvent(current, skipLogFiles_.load()) || !serverFilter_.Accept(log_folder::Target(current)) || current.action==FileAction::Deleted) {
+    if (!log_folder::NormalizeEvent(current, skipLogFiles_.load()) || !serverFilter_.Accept(log_folder::Target(current))) {
         sourceRetries_.erase(log_folder::Target(ev));
         return true;
     }
+    if (current.action == FileAction::Deleted && !IsValidFileInstanceId(current.instanceId)) return true;
     if (current.action != FileAction::Deleted) {
         const std::string rel = log_folder::Target(current);
         std::wstring source;
@@ -845,13 +880,21 @@ bool ClientEngine::SendFileEvent(FrameCodec& fc, const FileEventMsg& ev, bool* s
             DWORD sourceError=a==INVALID_FILE_ATTRIBUTES?GetLastError():ERROR_SUCCESS;
             if(a!=INVALID_FILE_ATTRIBUTES&&(a&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))){sourceRetries_.erase(rel);return true;}
             if(a==INVALID_FILE_ATTRIBUTES &&
-               (sourceError==ERROR_FILE_NOT_FOUND || sourceError==ERROR_PATH_NOT_FOUND)) {
+               (sourceError==ERROR_FILE_NOT_FOUND || sourceError==ERROR_PATH_NOT_FOUND ||
+                sourceError==ERROR_DELETE_PENDING) && SourceMissing(source)) {
                 sourceRetries_.erase(rel);
-                return true; // file has vanished; no remote-delete semantics
+                // No transfer was offered for this event. Report the missing
+                // path without giving the receiver permission to delete data.
+                std::vector<uint8_t> notice;
+                std::string error;
+                return Marshal(ResyncMsg{rel}, notice) &&
+                    fc.SendFrame(MsgType::SOURCE_MISSING_NOTICE, notice.data(),
+                        static_cast<uint32_t>(notice.size()), 10000, connectionStop_, error);
             }
             QueueSourceRetry(current, "identity temporarily unavailable");
             return true; // not sent; caller retains durable record until FILE_COMMITTED
         }
+        TrackSourceIdentity(rel, current.instanceId);
         WIN32_FILE_ATTRIBUTE_DATA stats{};
         if (GetFileAttributesExW(source.c_str(),GetFileExInfoStandard,&stats)) {
             current.size = (uint64_t(stats.nFileSizeHigh) << 32) | stats.nFileSizeLow;
@@ -876,11 +919,12 @@ bool ClientEngine::SendFileEvent(FrameCodec& fc, const FileEventMsg& ev, bool* s
         CancelConnection();
         return false;
     }
+    lastSourceStatus_ = -1; // Server invalidates readiness when it receives a file event.
     if(sentOnWire) *sentOnWire=true;
+    if(wireIdentity) *wireIdentity=current.instanceId;
     if (current.action != FileAction::Deleted) {
         const auto& path=(current.action==FileAction::Renamed && !current.newRelPath.empty())
             ? current.newRelPath : current.relPath;
-        if(wireIdentity)*wireIdentity=current.instanceId;
         sourceRetries_.erase(path);
     }
     return true;
@@ -898,7 +942,7 @@ void ClientEngine::HandleVerifyRequest(FrameCodec& fc,const std::vector<uint8_t>
     uint64_t bytes=0;
     for(const auto& e:entries){
         if(e.size>kMaxFileBytes||bytes>kMaxBatchBytes-e.size||!IsValidFileInstanceId(e.instanceId)||
-           log_folder::ExcludedFile(e.relPath, skipLogFiles_.load())){
+           !serverFilter_.Accept(e.relPath)){
             log_->Log(LogLevel::Warn,"VERIFY_BATCH invalid entry");CancelConnection();return;
         }
         bytes+=e.size;
@@ -916,17 +960,35 @@ void ClientEngine::HandleVerifyRequest(FrameCodec& fc,const std::vector<uint8_t>
                 const auto first=file.Hash(stop_,deadline);
                 if(first.available){
                     const auto second=file.Hash(stop_,deadline);
-                    if(SameDigest(first,second)&&GetFileInstanceId(path)==e.instanceId&&file.StillAtPath())r=second;
+                    if(SameDigest(first,second)&&GetFileInstanceId(path)==e.instanceId)r=second;
                 }
             }
         }
         hashes.push_back(r);
     }
+    verifyAckCount_ = hashes.size();
+    if (!PublishSourceStatus(fc)) return;
     auto wire=Encode(hashes);std::string error;
     if(wire.empty()||!fc.SendFrame(MsgType::VERIFY_BATCH_HASHES,wire.data(),static_cast<uint32_t>(wire.size()),10000,connectionStop_,error)){
         log_->Log(LogLevel::Warn,"VERIFY_BATCH send failed: "+error);CancelConnection();return;
     }
-    verifyAckCount_=hashes.size();
+}
+
+bool ClientEngine::PublishSourceStatus(FrameCodec& fc) {
+    const bool walReady = !durableQueue_ || (durableQueue_->Healthy()
+        && !durableQueue_->NeedsReconciliation() && durableQueue_->Size() == 0);
+    const uint8_t ready = watcher_->IsMonitoring() && !watcher_->HasPending()
+        && !queue_->Overflowed() && queue_->Size() == 0 && sourceRetries_.empty()
+        && awaitingCommit_.empty() && verifyAckCount_ == 0 && walReady;
+    if (lastSourceStatus_ == ready) return true;
+    std::string error;
+    if (!fc.SendFrame(MsgType::SOURCE_STATUS, &ready, 1, 10000, connectionStop_, error)) {
+        log_->Log(LogLevel::Warn, "SOURCE_STATUS send failed: " + error);
+        CancelConnection();
+        return false;
+    }
+    lastSourceStatus_ = ready;
+    return true;
 }
 
 void ClientEngine::SendCompletedReport(FrameCodec& fc) {
@@ -958,8 +1020,9 @@ void ClientEngine::SendCompletedReport(FrameCodec& fc) {
 
 void ClientEngine::HandleExitForCopy(const std::vector<uint8_t>& payload) {
     exe_copy::Record request{};
-    if(!exe_copy::Decode(payload.data(),payload.size(),request)||request.kind!=exe_copy::Kind::Request) {
-        log_->Log(LogLevel::Warn,"EXE_COPY Exit request ignored: invalid length or record");return;
+    if (!exit_authorization::Decode(payload.data(), payload.size(), cfg_.token, request)) {
+        log_->Log(LogLevel::Warn, "EXE_COPY Exit request ignored: invalid authorization");
+        return;
     }
     if(stop_.load()||!ui_)return;
     // Never stop/reconnect the socket here. The UI checks root/boot/job and
@@ -1013,6 +1076,34 @@ void ClientEngine::HandleFrame(FrameCodec& fc, MsgType type, const std::vector<u
             fullLiteralPaths_.insert(retry.relPath);
             log_->Log(LogLevel::Warn,"RETRY_PENDING Server SHA mismatch: " + retry.relPath +
                 "; retry as full file when requested");
+            break;
+        }
+        case MsgType::CLIENT_DELETE_ACK: {
+            FileEventMsg deleted;
+            std::wstring source;
+            if (!Unmarshal(payload.data(), static_cast<uint32_t>(payload.size()), deleted) ||
+                deleted.action != FileAction::Deleted || !IsValidFileInstanceId(deleted.instanceId) ||
+                !PathSanitizer::Validate(cfg_.watchRootUtf16, deleted.relPath, source)) {
+                CancelConnection();
+                break;
+            }
+            if (durableQueue_ && !durableQueue_->AckArchived(deleted)) {
+                CancelConnection();
+                break;
+            }
+            const auto current = GetFileInstanceId(source);
+            if (durableQueue_ && ((IsValidFileInstanceId(current) && current != deleted.instanceId) ||
+                (current.empty() && SourceMissing(source))) &&
+                !durableQueue_->AckSkippedGeneration(deleted.relPath, deleted.instanceId)) {
+                CancelConnection();
+                break;
+            }
+            if (IsValidFileInstanceId(current) && current != deleted.instanceId) {
+                FileEventMsg created;
+                created.action = FileAction::Created;
+                created.relPath = deleted.relPath;
+                SendFileEvent(fc, created);
+            }
             break;
         }
         case MsgType::FILE_SKIPPED: {
@@ -1101,6 +1192,42 @@ void ClientEngine::HandleFrame(FrameCodec& fc, MsgType type, const std::vector<u
     }
 }
 
+bool ClientEngine::SourceMissing(const std::wstring& path) const {
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    const DWORD error = GetLastError();
+    if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND &&
+        error != ERROR_DELETE_PENDING) return false;
+    // Avoid interpreting an unavailable source drive as a mass deletion.
+    const DWORD root = GetFileAttributesW(cfg_.watchRootUtf16.c_str());
+    return root != INVALID_FILE_ATTRIBUTES && (root & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool ClientEngine::ReportMissingGeneration(FrameCodec& fc, const std::string& path,
+                                           const std::string& id) {
+    if (!IsValidFileInstanceId(id)) return false;
+    FileEventMsg deleted{};
+    deleted.action = FileAction::Deleted;
+    deleted.relPath = path;
+    deleted.instanceId = id;
+    {
+        std::lock_guard<std::mutex> lock(sourceIdentitiesMu_);
+        const auto known = sourceIdentities_.find(path);
+        if (known != sourceIdentities_.end() && known->second == id)
+            sourceIdentities_.erase(known);
+    }
+    if (durableQueue_ && !durableQueue_->Push(deleted)) {
+        if (walHealthy_.exchange(false))
+            log_->Log(LogLevel::Warn, "WAL unavailable for removed source; retaining event in RAM");
+        queue_->Push(deleted);
+    }
+    // Send the exact deletion ahead of the transfer interruption. A legacy
+    // receiver still recognizes both frames and processes its normal delete
+    // queue after the active transfer is released.
+    if (SendFileEvent(fc, deleted)) DeferFile(fc, path, "source deleted");
+    else CancelConnection();
+    return true;
+}
+
 void ClientEngine::DeferFile(FrameCodec& fc, const std::string& relPath,
                              const std::string& reason) {
     log_->Log(LogLevel::Warn, "DEFER " + compact_log::Quote(relPath) + " " + reason);
@@ -1120,7 +1247,7 @@ void ClientEngine::DeferFile(FrameCodec& fc, const std::string& relPath,
 }
 
 void ClientEngine::HandleSyncRequestInit(FrameCodec& fc, const SyncRequestInitMsg& m) {
-    if(log_folder::ExcludedFile(m.relPath, skipLogFiles_.load())) {
+    if(!serverFilter_.Accept(m.relPath)) {
         log_->Log(LogLevel::Warn,"FILTER: rejected excluded source request; reconnect for filtered inventory");
         CancelConnection(); return;
     }
@@ -1168,7 +1295,7 @@ void ClientEngine::HandleSyncRequestInit(FrameCodec& fc, const SyncRequestInitMs
 
 void ClientEngine::HandleSyncRequestBlocks(FrameCodec& fc,
                                            const SyncRequestBlocksMsg& m) {
-    if(log_folder::ExcludedFile(m.relPath, skipLogFiles_.load())) {
+    if(!serverFilter_.Accept(m.relPath)) {
         log_->Log(LogLevel::Warn,"FILTER: rejected excluded blocks request");
         CancelConnection(); return;
     }
@@ -1309,7 +1436,7 @@ void ClientEngine::HandleV5SignaturePage(FrameCodec& fc,
 void ClientEngine::SendV5Delta(FrameCodec& fc) {
     const std::string path = v5_.path;
     commitThrough_=durableQueue_?durableQueue_->CaptureSentThrough(path):0;
-    if(log_folder::ExcludedFile(path, skipLogFiles_.load())) {
+    if(!serverFilter_.Accept(path)) {
         log_->Log(LogLevel::Warn,"FILTER: rejected excluded delta request");
         CancelConnection(); return;
     }
@@ -1320,7 +1447,12 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
     }
     const std::string currentId = GetFileInstanceId(source);
     if (currentId != v5_.expectedInstanceId) {
-        DeferFile(fc, path, "source file was deleted/recreated");
+        if (!IsValidFileInstanceId(currentId)) {
+            if (!SourceMissing(source) || !ReportMissingGeneration(fc, path, v5_.expectedInstanceId))
+                DeferFile(fc, path, "source identity temporarily unavailable");
+            return;
+        }
+        DeferFile(fc, path, "source file was recreated");
         FileEventMsg changed{};
         changed.action = FileAction::Created;
         changed.relPath = path;
@@ -1329,9 +1461,18 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
     }
     FileBlockReader sourceReader(source);
     FileIo sourceMeta;
+    const auto retireIfDeleted = [&] {
+        // A Windows DeleteFile can leave the path temporarily inaccessible
+        // while our own read handles are open. Probe the open generation too.
+        return (sourceMeta.IsDeletePending() || SourceMissing(source)) &&
+            ReportMissingGeneration(fc, path, currentId);
+    };
+    const auto deferUnavailable = [&](const char* reason) {
+        if (!retireIfDeleted()) DeferFile(fc, path, reason);
+    };
     int64_t mtime = 0;
     if (!sourceMeta.OpenForRead(source) || !sourceMeta.GetMtimeNs(mtime)) {
-        DeferFile(fc, path, "source unavailable");return;
+        deferUnavailable("source unavailable");return;
     }
     const uint64_t size = sourceMeta.Size();
     if (!IsSourceStable(mtime)) {
@@ -1339,7 +1480,7 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
     }
     uint8_t initialSha[32];
     if (!ComputeFileSha256(sourceReader, initialSha)) {
-        DeferFile(fc, path, "source SHA256 failed");return;
+        deferUnavailable("source SHA256 failed");return;
     }
     // Fast path: the committed Server file is byte-identical. Avoid copying
     // the full base into a temp file and avoid streaming any file data.
@@ -1351,8 +1492,9 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
             sourceMeta.Size() != size ||
             !ComputeFileSha256(sourceReader, checked) ||
             std::memcmp(initialSha, checked, 32) != 0) {
-            DeferFile(fc, path, "unchanged source changed during verification");return;
+            deferUnavailable("unchanged source changed during verification");return;
         }
+        if (retireIfDeleted()) return;
         FileDoneMsg confirmed{};
         confirmed.relPath=path;confirmed.finalSize=size;
         std::memcpy(confirmed.sha256,initialSha,32);
@@ -1382,15 +1524,16 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
     } else if (!BuildBytePlan(size,
             [&](uint64_t pos, void* b, uint32_t n) {return sourceReader.ReadAt(pos,b,n);},
             v5_.blockSize, v5_.signatures, v5_.prefix, operations)) {
-        DeferFile(fc, path, "delta plan failed (file busy or too many fragments)");return;
+        deferUnavailable("delta plan failed (file busy or too many fragments)");return;
     }
     uint8_t checkedSha[32]; int64_t checkedTime = 0;
     if (GetFileInstanceId(source) != currentId ||
         !ComputeFileSha256(sourceReader, checkedSha) ||
         !sourceMeta.GetMtimeNs(checkedTime) || mtime != checkedTime ||
         sourceMeta.Size() != size || std::memcmp(initialSha,checkedSha,32) != 0) {
-        DeferFile(fc, path, "source changed while building delta");return;
+        deferUnavailable("source changed while building delta");return;
     }
+    if (retireIfDeleted()) return;
     V5Begin begin;
     begin.path=path; begin.size=size;
     std::memcpy(begin.targetSha.data(), initialSha, 32);
@@ -1404,8 +1547,14 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
     }
     log_->Log(LogLevel::Info,compact_log::Start(path,size));
     uint64_t copied = 0, literals = 0, resent = 0;
+    auto nextDeleteProbe = std::chrono::steady_clock::now();
     for (const auto& op : operations) {
         if (stop_.load() || connectionStop_.load()) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= nextDeleteProbe) {
+            if (retireIfDeleted()) return;
+            nextDeleteProbe = now + std::chrono::milliseconds(500);
+        }
         if (op.kind == ByteOp::Copy) {
             V5Copy cmd;cmd.path=path;cmd.dest=op.destination;
             cmd.source=op.source;cmd.length=op.length;
@@ -1419,7 +1568,7 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
             // At most 64 KiB of new content held in memory per operation.
             std::vector<uint8_t> bytes(op.length);
             if (sourceReader.ReadAt(op.destination,bytes.data(),op.length)!=op.length) {
-                DeferFile(fc,path,"read literal failed");return;
+                deferUnavailable("read literal failed");return;
             }
             V5Check cmd;cmd.path=path;cmd.dest=op.destination;cmd.length=op.length;
             if (!Sha256::HashBuffer(bytes.data(),bytes.size(),cmd.sha.data()) ||
@@ -1482,8 +1631,9 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
         !sourceMeta.GetMtimeNs(finalMtime) || finalMtime!=mtime ||
         sourceMeta.Size()!=size || !ComputeFileSha256(sourceReader,finalSha) ||
         std::memcmp(finalSha,initialSha,32)!=0) {
-        DeferFile(fc,path,"source changed during delta transfer");return;
+        deferUnavailable("source changed during delta transfer");return;
     }
+    if (retireIfDeleted()) return;
     FileDoneMsg done{};done.relPath=path;done.finalSize=size;
     std::memcpy(done.sha256,finalSha,32);
     if (!Marshal(done,payload) || !fc.SendFrame(MsgType::V5_FINISH,payload.data(),

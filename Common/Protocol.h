@@ -18,7 +18,7 @@ namespace fsyn {
 // Hằng số protocol
 // ============================================================================
 constexpr uint32_t kMagic        = 0x4E595346u; // 'FSYN' — F=0x46 S=0x53 Y=0x59 N=0x4E; LE u32 = 0x4E595346
-constexpr uint16_t kVersion      = 13; // V8.6.31: complete extension policy in HELLO_ACK
+constexpr uint16_t kVersion      = 14; // Durable Client deletion notifications and acknowledgements
 constexpr uint32_t kMaxPayload   = 1024u * 1024u;   // 1 MB (theo đề)
 constexpr uint32_t kHeaderSize   = 20;               // header cố định
 constexpr uint32_t kBlockSize    = 64u * 1024u;      // 64 KB block delta
@@ -26,7 +26,11 @@ constexpr uint32_t kMaxChunkData = 64u * 1024u;      // dataLen tối đa FILE_C
 
 // Giới hạn chuỗi (byte, sau UTF-8 encode)
 constexpr uint16_t kMaxHostnameLen = 256;
+// Reserved value for HELLO.exeFolder. ':' cannot occur in a Windows folder name.
+inline constexpr char kManagedSourceMarker[] = "filesync:managed-source-v1";
 constexpr uint16_t kMaxIpLen       = 64;
+// HELLO.ip is a legacy advisory field. Peer identity always comes from TCP.
+inline constexpr char kNamedExclusionsCapability[] = "filesync:named-exclusions-v1";
 constexpr uint16_t kMaxRelPathLen  = 1024;
 constexpr uint16_t kMaxTokenLen    = 256;
 constexpr uint16_t kMaxErrMsgLen   = 512;
@@ -74,6 +78,9 @@ enum class MsgType : uint16_t {
     CLIENT_REPORT_END     = 32, // empty = defer; 32 bytes = SHA256; 1 byte = unavailable
     CLIENT_REPORT_ACK     = 33, // Server -> Client: 0 failed, 1 stored
     CLIENT_EXIT_FOR_COPY  = 34, // Server -> Client: fixed ExeCopyPolicy Request; UI owns safe Exit
+    SOURCE_STATUS         = 35, // Client -> Server after TREE_END: 0 pending, 1 ready
+    CLIENT_DELETE_ACK     = 36, // Server -> Client: exact Deleted FileEventMsg
+    SOURCE_MISSING_NOTICE = 37, // Client -> Server: diagnostic only, source vanished before offer
     FILE_SKIPPED        = 26,   // Server -> Client: retention policy, path + exact source identity
 };
 
@@ -132,6 +139,8 @@ struct HelloAckMsg {
     int64_t serverTimeMs; // unix ms
     uint8_t skipLogFiles = 0; // 0/1, Server policy for this connection
     std::string extensionSpec = "*";
+    std::string folderSpec; // optional HELLO_ACK tail, present only when enabled
+    std::string excludedFolders, excludedFiles; // sent only to capable clients
 };
 
 struct TreeEntry {

@@ -29,6 +29,7 @@ public:
     bool Start();
     void Stop();
     bool IsMonitoring() const { return monitoring_.load(); }
+    bool HasPending() const { return hasPending_.load(); }
 
 private:
     void ThreadProc();
@@ -51,6 +52,7 @@ private:
     HANDLE          ovEvent_   = nullptr;
     HANDLE          stopEvent_ = nullptr;
     std::atomic<bool> monitoring_{false};
+    std::atomic<bool> hasPending_{false};
     std::vector<BYTE> buf_;
     std::thread     th_;
 

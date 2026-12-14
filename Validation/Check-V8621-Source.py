@@ -11,7 +11,7 @@ checks={
  'Stable ordering updates identity lookup': 'std::stable_sort(entries_.begin(),entries_.end(),less)' in p and 'positions_.emplace(Identity(entries_[i]),i)' in p,
  'Row selection/focus restored by identity, menu actions resolve fresh identity': all(x in ui for x in ('RowOf(selectedKey)','RowOf(focusedKey)','RowOf(target)','RowOf(fsyn::ClientPresence::Identity(entry))','clientRowsUpdating_ || clientMenuOpen_')),
  'No redraw of unchanged icon and no blink on done': 'item.iImage!=desired' in ui and 'case HostRowState::Done: return 0;' in r('Common/ClientConnectionInfo.h'),
- 'Current server title and unchanged protocol v10': 'FileServer V8.6.33 - File Sync' in ui and 'kVersion      = 13' in r('Common/Protocol.h'),
+ 'Current server title and unchanged protocol v10': 'FileServer V8.6.33 - File Sync' in ui and 'kVersion      = 14' in r('Common/Protocol.h'),
  'Windows real loopback checks DONE after initial sync/reconnect': 'HostSyncState::Done' in r('Tests/test_loopback.cpp'),
 }
 for k,v in checks.items():

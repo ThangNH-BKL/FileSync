@@ -35,6 +35,7 @@ public:
     void OnLog(fsyn::LogLevel lv, const std::string& line) override;
     void OnConnState(fsyn::ConnStateUi) override {}
     void OnClientListChanged() override;
+    void OnClientDisconnected(const fsyn::ClientDisconnectInfo&) override;
     void OnTreeUpdate(const std::string& relPath) override;
     void OnRetentionSweep() override { retentionTreeDirty_.store(true); }
 
@@ -58,6 +59,8 @@ protected:
     afx_msg void OnBnClickedHostPause();
     afx_msg void OnBnClickedHostDelete();
     afx_msg void OnBnClickedExeCopy();
+    afx_msg void OnToggleAllClientExports();
+    afx_msg void OnExportClients();
     afx_msg void OnRClickClients(NMHDR* pNMHDR,LRESULT* pResult);
     afx_msg void OnSelChangeClients(NMHDR* pNMHDR,LRESULT* pResult);
     afx_msg void OnTreeItemExpanding(NMHDR* pNMHDR,LRESULT* pResult);
@@ -93,6 +96,7 @@ private:
     bool exiting_ = false;
     void AppendLog(const std::string& line);
     void RefreshClientList();
+    CStringW ClientStatusLabel(const fsyn::ClientPresence::Entry&) const;
     void BuildClientStatusIcons();
     void UpdateClientStatusIcons();
     void AddTreePath(const std::string& relPath);
@@ -104,6 +108,7 @@ private:
     void LoadStoredHosts();
     void UpdateDashboardCounts();
     void UpdateHostActionButtons();
+    void UpdateClientExportControls();
     bool PersistHostAdminLists();
     void RefreshTransferProgress();
     void LoadSettings();
@@ -167,6 +172,7 @@ private:
     CImageList  clientStatusIcons_;
     fsyn::ClientPresence clientPresence_;
     std::vector<std::string> displayedClientKeys_;
+    std::unordered_set<std::string> checkedClientKeys_;
     bool clientRowsUpdating_ = false;
     bool clientMenuOpen_ = false;
     std::shared_ptr<fsyn::HostKeyPolicy> pausedHosts_ = std::make_shared<fsyn::HostKeyPolicy>();
@@ -178,6 +184,8 @@ private:
     ULONGLONG   clientLastBlinkMs_ = 0;
     ULONGLONG   clientLastPollMs_ = 0;
     std::atomic<bool> clientListDirty_{false};
+    std::mutex clientDisconnectMu_;
+    std::vector<fsyn::ClientDisconnectInfo> clientDisconnects_;
     CTreeCtrl   treeFiles_;
     CProgressCtrl progressFiles_;
     fsyn::TransferProgress lastProgress_{};

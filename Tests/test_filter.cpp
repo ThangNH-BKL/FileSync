@@ -78,3 +78,106 @@ TEST(v8629_skip_log_checkbox_policy_and_ack) {
     bytes[9]=2; EXPECT_FALSE(Unmarshal(bytes.data(),static_cast<uint32_t>(bytes.size()),b));
     f.SetSkipLog(false); EXPECT_TRUE(f.Accept("outside.LOG"));
 }
+
+TEST(folder_filter_matches_ancestors_and_file_types) {
+    ExtensionFilter filter;
+    filter.Parse("*.xml");
+    REQUIRE_TRUE(filter.SetFolderSpec(u8" Data , \u1ea2nh ; Photos "));
+    EXPECT_TRUE(filter.Accept("data/1.XML"));
+    EXPECT_TRUE(filter.Accept("camera\\DATA\\nested\\1.xml"));
+    EXPECT_TRUE(filter.Accept(u8"source/\u1ea3NH/1.xml"));
+    EXPECT_TRUE(filter.Accept("Photos/1.xml"));
+    EXPECT_FALSE(filter.Accept("DataBackup/1.xml"));
+    EXPECT_FALSE(filter.Accept("Data.xml"));
+    EXPECT_FALSE(filter.Accept("Data/1.json"));
+    EXPECT_FALSE(filter.Accept("Data/Logs/1.xml"));
+    EXPECT_FALSE(filter.SetFolderSpec("   "));
+    EXPECT_FALSE(filter.SetFolderSpec("Data,"));
+    EXPECT_FALSE(filter.SetFolderSpec(".."));
+    EXPECT_FALSE(filter.SetFolderSpec("D:\\Data"));
+    EXPECT_FALSE(filter.SetFolderSpec("Data*"));
+    EXPECT_FALSE(filter.SetFolderSpec("Data/Nested"));
+    EXPECT_FALSE(filter.SetFolderSpec(std::string(4097, 'x')));
+    EXPECT_FALSE(filter.SetFolderSpec(std::string("\xC3", 1)));
+    EXPECT_TRUE(filter.Accept("Data/1.xml"));
+    EXPECT_FALSE(filter.Accept("Other/1.xml"));
+    REQUIRE_TRUE(filter.SetFolderSpec(""));
+    EXPECT_TRUE(filter.Accept("Other/1.xml"));
+}
+
+TEST(folder_filter_optional_handshake_field) {
+    HelloAckMsg message{};
+    message.ok = 1;
+    std::vector<uint8_t> wire;
+    REQUIRE_TRUE(Marshal(message, wire));
+    EXPECT_EQ(wire.size(), size_t(13)); // unchanged when OFF
+    HelloAckMsg result{};
+    message.folderSpec = u8"Data,\u1ea2nh";
+    REQUIRE_TRUE(Marshal(message, wire));
+    REQUIRE_TRUE(Unmarshal(wire.data(), static_cast<uint32_t>(wire.size()), result));
+    EXPECT_EQ(result.folderSpec, message.folderSpec);
+    wire.pop_back();
+    EXPECT_FALSE(Unmarshal(wire.data(), static_cast<uint32_t>(wire.size()), result));
+    message.folderSpec = std::string(4097, 'x');
+    EXPECT_FALSE(Marshal(message, wire));
+    message.folderSpec.clear();
+    REQUIRE_TRUE(Marshal(message, wire));
+    REQUIRE_TRUE(Unmarshal(wire.data(), static_cast<uint32_t>(wire.size()), result));
+    EXPECT_TRUE(result.folderSpec.empty()); // OFF clears previous session policy
+}
+
+TEST(named_exclusions_use_exact_folder_components_and_file_names) {
+    ExtensionFilter filter;
+    filter.Parse("*.txt");
+    REQUIRE_TRUE(filter.SetExclusionSpecs(u8"cache, \u1ea2nh", "draft.txt; export.txt"));
+    EXPECT_FALSE(filter.Accept("parent\\CaChE\\nested\\good.txt"));
+    EXPECT_FALSE(filter.Accept(u8"parent/\u1ea3NH/good.txt"));
+    EXPECT_FALSE(filter.Accept("Draft.TXT"));
+    EXPECT_FALSE(filter.Accept("nested/export.TXT"));
+    EXPECT_TRUE(filter.Accept("CacheBackup/good.txt"));
+    EXPECT_TRUE(filter.Accept("nested/draft.txt.bak.txt"));
+    EXPECT_TRUE(filter.Accept("draft.txt/good.txt"));
+    EXPECT_TRUE(filter.Accept("cache.txt"));
+    EXPECT_FALSE(filter.Accept("nested/good.csv"));
+    REQUIRE_TRUE(filter.SetFolderSpec("parent,cache"));
+    EXPECT_TRUE(filter.Accept("parent/good.txt"));
+    EXPECT_FALSE(filter.Accept("cache/good.txt"));
+    EXPECT_FALSE(filter.Accept("parent/draft.txt"));
+    EXPECT_FALSE(filter.SetExclusionSpecs("other", "bad*.txt"));
+    EXPECT_FALSE(filter.SetExclusionSpecs("C:\\folder", "good.txt"));
+    EXPECT_FALSE(filter.Accept("parent/cache/good.txt")); // atomic validation retained prior rules
+    REQUIRE_TRUE(filter.SetExclusionSpecs("", "draft.txt"));
+    EXPECT_TRUE(filter.Accept("cache/good.txt"));
+    EXPECT_FALSE(filter.Accept("parent/draft.txt"));
+    REQUIRE_TRUE(filter.SetExclusionSpecs("cache", ""));
+    EXPECT_FALSE(filter.Accept("cache/good.txt"));
+    EXPECT_TRUE(filter.Accept("parent/draft.txt"));
+}
+
+TEST(named_exclusion_handshake_supports_enabled_and_disabled_lists) {
+    HelloAckMsg ack{}, received{};
+    ack.ok = 1;
+    ack.excludedFiles = "draft.txt";
+    std::vector<uint8_t> wire;
+    REQUIRE_TRUE(Marshal(ack, wire));
+    REQUIRE_TRUE(Unmarshal(wire.data(), static_cast<uint32_t>(wire.size()), received));
+    EXPECT_TRUE(received.folderSpec.empty());
+    EXPECT_TRUE(received.excludedFolders.empty());
+    EXPECT_EQ(received.excludedFiles, ack.excludedFiles);
+    ack.folderSpec = "Data";
+    ack.excludedFolders = "Cache";
+    REQUIRE_TRUE(Marshal(ack, wire));
+    REQUIRE_TRUE(Unmarshal(wire.data(), static_cast<uint32_t>(wire.size()), received));
+    EXPECT_EQ(received.folderSpec, ack.folderSpec);
+    EXPECT_EQ(received.excludedFolders, ack.excludedFolders);
+    wire.pop_back();
+    EXPECT_FALSE(Unmarshal(wire.data(), static_cast<uint32_t>(wire.size()), received));
+    ack.excludedFolders = std::string(4097, 'x');
+    EXPECT_FALSE(Marshal(ack, wire));
+    ack.excludedFolders.clear();
+    ack.excludedFiles.clear();
+    REQUIRE_TRUE(Marshal(ack, wire));
+    REQUIRE_TRUE(Unmarshal(wire.data(), static_cast<uint32_t>(wire.size()), received));
+    EXPECT_TRUE(received.excludedFiles.empty());
+    EXPECT_TRUE(received.excludedFolders.empty());
+}

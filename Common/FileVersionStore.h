@@ -18,6 +18,9 @@
 #include "ServerLsmBaselineIndex.h"
 #include "MetadataPathPolicy.h"
 #include "RetentionHistory.h"
+#include "ServerLayoutBinding.h"
+#include <cstddef>
+#include <cstring>
 #include <windows.h>
 #include <vector>
 #include <utility>
@@ -27,6 +30,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <unordered_map>
+#include <unordered_set>
 #include <map>
 #include <memory>
 #include <array>
@@ -42,6 +46,17 @@ struct VersionPlan {
 };
 class FileVersionStore {
     using Entries = std::vector<std::pair<std::string, uint32_t>>;
+    static constexpr uint32_t kArchiveOffset = 1000000;
+    struct ArchiveIntent {
+        uint32_t source = 0;
+        uint32_t archiveNumber = 0;
+        std::string physicalId;
+    };
+    static bool Archived(uint32_t n) { return n > kArchiveOffset; }
+    static std::wstring Physical(const std::wstring& logical, uint32_t index) {
+        return Archived(index) ? ClientDeletedFilePath(logical, index-kArchiveOffset) :
+            NumberedFilePath(logical, index);
+    }
     static std::mutex& PathLock(const std::wstring& root, const std::wstring& client,
                                const std::wstring& logical) {
         static std::array<std::mutex,257> locks;
@@ -155,7 +170,7 @@ class FileVersionStore {
     // A SHA-256 filename collision (or a mis-copied vmap) must fail closed.
     // Legacy sidecars use V1 format and are READ-ONLY inputs for migration.
     static bool Load(const std::wstring& manifest, Entries& entries,
-                     const std::string& expectedKey, bool allowV1) {
+                     const std::string& expectedKey, bool allowV1, ArchiveIntent* intent = nullptr) {
         if (IsMissing(manifest)) return true;
         FileIo file;
         if (!file.OpenForRead(manifest) || file.Size() > 256u*1024u) return false;
@@ -166,29 +181,52 @@ class FileVersionStore {
         std::istringstream lines(content);
         std::string header;
         if (!std::getline(lines,header)) return false;
-        if (header == "FSYN-VERSION-2") {
+        const bool archiveFormat = header == "FSYN-VERSION-3";
+        if (archiveFormat || header == "FSYN-VERSION-2") {
             std::string boundKey;
             if (!std::getline(lines,boundKey) || boundKey != expectedKey) return false;
         } else if (!allowV1 || header != "FSYN-VERSION-1") return false;
         std::string line;
+        if (archiveFormat) {
+            if (!std::getline(lines, line)) return false;
+            if (line != "-") {
+                if (!intent) return false;
+                std::istringstream pending(line);
+                std::string extra;
+                if (!(pending >> intent->source >> intent->archiveNumber >> intent->physicalId) ||
+                    (pending >> extra) || intent->source >= kArchiveOffset ||
+                    !intent->archiveNumber || intent->archiveNumber >= kArchiveOffset ||
+                    !retention_history::ValidIdentity(intent->physicalId)) return false;
+            }
+        }
+        const auto maxIndex = archiveFormat ? 2*kArchiveOffset-1 : kArchiveOffset;
+        std::unordered_set<uint32_t> positions;
+        std::unordered_set<std::string> activeIds;
         while (std::getline(lines,line)) {
             std::istringstream entry(line);
             std::string id, extra;
             unsigned long long n = 0;
             if (line.empty() || !(entry >> id >> n) || (entry >> extra) ||
-                !IsValidFileInstanceId(id) || n > 1000000ull) return false;
-            for (const auto& prior : entries)
-                if (prior.first == id || prior.second == n) return false;
-            entries.emplace_back(id, static_cast<uint32_t>(n));
+                !IsValidFileInstanceId(id) || n > maxIndex || (archiveFormat && n == kArchiveOffset)) return false;
+            const auto index = static_cast<uint32_t>(n);
+            if (!positions.insert(index).second || (!Archived(index) && !activeIds.insert(id).second)) return false;
+            entries.emplace_back(std::move(id), index);
         }
         return !entries.empty();
     }
     static bool Save(const std::wstring& manifest, const Entries& entries,
-                     const std::string& canonicalKey) {
+                     const std::string& canonicalKey, const ArchiveIntent* intent = nullptr) {
+        const bool archiveFormat = intent || std::any_of(entries.begin(), entries.end(),
+            [](const auto& entry) { return Archived(entry.second); });
         std::ostringstream text;
-        text << "FSYN-VERSION-2\n" << canonicalKey << "\n";
+        text << (archiveFormat ? "FSYN-VERSION-3\n" : "FSYN-VERSION-2\n") << canonicalKey << "\n";
+        if (intent)
+            text << intent->source << ' ' << intent->archiveNumber << ' ' << intent->physicalId << '\n';
+        else if (archiveFormat)
+            text << "-\n";
         for (const auto& e : entries) text << e.first << ' ' << e.second << '\n';
         const std::string data = text.str();
+        if (data.size() > 256u*1024u) return false;
         const std::wstring tmp = manifest + L".writing";
         if (!FileIo::EnsureParentDir(tmp)) return false;
         HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
@@ -316,7 +354,90 @@ class FileVersionStore {
                                const std::string& id,const std::wstring& serverRoot) {
         return Index(path,serverRoot).Reserve(key,id);
     }
+    static bool RenameGeneration(const std::wstring& source, const std::wstring& dest,
+                                 const std::string& expectedId) {
+        UniqueHandle file(CreateFileW(source.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        if (file.get() == INVALID_HANDLE_VALUE) return false;
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(file.get(), &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            FormatFileInstanceId(info) != expectedId) return false;
+        const DWORD nameBytes = static_cast<DWORD>(dest.size() * sizeof(wchar_t));
+        const DWORD bytes = static_cast<DWORD>(offsetof(FILE_RENAME_INFO, FileName)) + nameBytes + sizeof(wchar_t);
+        std::vector<uint64_t> buffer((bytes + sizeof(uint64_t)-1) / sizeof(uint64_t), 0);
+        auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+        rename->FileNameLength = nameBytes;
+        std::memcpy(rename->FileName, dest.data(), nameBytes);
+        return SetFileInformationByHandle(file.get(), FileRenameInfo, rename, bytes) != FALSE;
+    }
+
+    static bool FinishArchive(const std::wstring& serverRoot, const std::wstring& logical,
+                             const std::wstring& manifest, const std::string& key,
+                             Entries& entries, ArchiveIntent& intent) {
+        const auto previous = std::find_if(entries.begin(), entries.end(),
+            [&](const auto& e) { return e.second == intent.source; });
+        if (previous == entries.end()) return false;
+        const auto source = Physical(logical, intent.source);
+        auto dest = ClientDeletedFilePath(logical, intent.archiveNumber);
+        if (!server_layout_binding::IsSafeExistingParent(source, serverRoot)) return false;
+        if (!IsMissing(source)) {
+            if (GetFileInstanceId(source) != intent.physicalId) return false;
+            if (!IsMissing(dest)) {
+                do {
+                    if (++intent.archiveNumber >= kArchiveOffset) return false;
+                    dest = ClientDeletedFilePath(logical, intent.archiveNumber);
+                } while (!IsMissing(dest));
+                if (!Save(manifest, entries, key, &intent)) return false;
+            }
+            if (!RenameGeneration(source, dest, intent.physicalId)) return false;
+        } else if (GetFileInstanceId(dest) != intent.physicalId) {
+            return false;
+        }
+        previous->second = kArchiveOffset + intent.archiveNumber;
+        return Save(manifest, entries, key);
+    }
 public:
+    static bool ArchiveDeletedGeneration(const std::wstring& serverRoot, const std::wstring& clientRoot,
+            const std::wstring& logical, const std::string& identity,
+            const std::wstring& metadataClientRoot, std::wstring& archived) {
+        if (!retention_history::ValidIdentity(identity)) return false;
+        std::lock_guard<std::mutex> guard(PathLock(serverRoot,clientRoot,logical));
+        std::wstring indexPath, key, manifest;
+        std::string keyHex, baseline;
+        Entries entries;
+        ArchiveIntent pending;
+        if (!Paths(serverRoot, clientRoot, logical, indexPath, key, metadataClientRoot) ||
+            !StateManifestPath(indexPath, key, manifest, keyHex) ||
+            !ReadBaseline(indexPath, key, baseline, serverRoot) ||
+            !Load(manifest, entries, keyHex, false, &pending) ||
+            !IsMissing(logical+L".fsync.versions")) return false;
+        if (pending.archiveNumber && !FinishArchive(serverRoot, logical, manifest, keyHex, entries, pending))
+            return false;
+        if (entries.empty() && !baseline.empty()) entries.emplace_back(baseline, 0);
+        // A retransmitted deletion cannot move the newer generation.
+        for (const auto& entry : entries)
+            if (entry.first == identity && Archived(entry.second)) return true;
+        const auto current = std::find_if(entries.begin(), entries.end(),
+            [&](const auto& entry) { return entry.first == identity && !Archived(entry.second); });
+        if (current == entries.end()) return true;
+        const auto source = Physical(logical, current->second);
+        if (IsMissing(source)) return true;
+        const auto physicalId = GetFileInstanceId(source);
+        if (!retention_history::ValidIdentity(physicalId) ||
+            !server_layout_binding::IsSafeExistingParent(source, serverRoot)) return false;
+        uint32_t number = 1;
+        for (const auto& entry : entries)
+            if (Archived(entry.second)) number = (std::max)(number, entry.second-kArchiveOffset+1);
+        while (number < kArchiveOffset && !IsMissing(ClientDeletedFilePath(logical, number))) ++number;
+        if (number >= kArchiveOffset) return false;
+        ArchiveIntent intent{current->second, number, physicalId};
+        if (!Save(manifest, entries, keyHex, &intent) ||
+            !FinishArchive(serverRoot, logical, manifest, keyHex, entries, intent)) return false;
+        archived = ClientDeletedFilePath(logical, intent.archiveNumber);
+        return true;
+    }
+
     // Only called by retention while the physical file is exclusively open
     // and the IP gate is held. Read existing mappings without reserving IDs.
     static bool ExistingPhysicalIdentity(const std::wstring& serverRoot,
@@ -336,7 +457,8 @@ public:
             if(!IsMissing(logical+L".fsync.versions"))return false;
             id.clear();
             for(const auto& e:entries)if(e.second==index)id=e.first;
-            if(index==0&&!baseline.empty()) {
+            if(index==0&&!baseline.empty() && !std::any_of(entries.begin(), entries.end(),
+                [](const auto& e) {return Archived(e.second);})) {
                 if(!id.empty()&&id!=baseline)return false;
                 id=baseline;
             }
@@ -414,7 +536,10 @@ public:
         if (!ReadBaseline(indexPath,key,baselineId,serverRoot)) return false;
         bool hasBaseline=!baselineId.empty();
         Entries entries;
-        if (!Load(manifest,entries,keyHex,false)) return false;
+        ArchiveIntent pending;
+        if (!Load(manifest,entries,keyHex,false,&pending)) return false;
+        if (pending.archiveNumber && !FinishArchive(serverRoot, logical, manifest, keyHex, entries, pending))
+            return false;
 
         // Migration from pre-V6.2. New metadata is written and flushed BEFORE
         // removing any old sidecar, preventing lost reservations on a crash.
@@ -488,17 +613,30 @@ public:
             }
         }
 
-        uint32_t index=0;
-        bool found=false;
-        for (const auto& e : entries) if (e.first==identity) {
-            index=e.second;found=true;break;
-        }
-        if (!found) {
-            for (const auto& e : entries) index=(std::max)(index,e.second);
-            if (index==UINT32_MAX) return false;
+        auto current = std::find_if(entries.begin(), entries.end(),
+            [&](const auto& entry) { return entry.first == identity && !Archived(entry.second); });
+        const bool mainFree = std::any_of(entries.begin(), entries.end(),
+            [](const auto& entry) { return Archived(entry.second); }) &&
+            std::none_of(entries.begin(), entries.end(), [](const auto& entry) { return entry.second == 0; }) &&
+            IsMissing(logical);
+        uint32_t index = 0;
+        std::wstring priorDestination;
+        if (mainFree) {
+            if (current != entries.end()) {
+                priorDestination = Physical(logical, current->second);
+                current->second = 0;
+            } else {
+                entries.emplace_back(identity, 0);
+            }
+            if (!Save(manifest, entries, keyHex)) return false;
+        } else if (current != entries.end()) {
+            index = current->second;
+        } else {
+            for (const auto& entry : entries)
+                if (!Archived(entry.second)) index = (std::max)(index, entry.second);
             ++index;
-            while (index<1000000u && Exists(NumberedFilePath(logical,index))) ++index;
-            if (index>=1000000u) return false;
+            while (index < kArchiveOffset && !IsMissing(Physical(logical, index))) ++index;
+            if (index >= kArchiveOffset) return false;
             entries.emplace_back(identity,index);
             if (!Save(manifest,entries,keyHex) || !HideStateRoot(serverRoot)) return false;
         }
@@ -507,22 +645,23 @@ public:
         out.index=index;
         out.destination=NumberedFilePath(logical,index);
         out.destinationExisted=Exists(out.destination);
-        out.legacyAdoption=index!=0 && !out.destinationExisted &&
+        out.legacyAdoption=index!=0 && !out.destinationExisted && !IsClientDeletedFileName(logical) &&
             entries.size()==2 && entries[0].first==LegacyId() &&
             entries[0].second==0 && entries[1].first==identity &&
             entries[1].second==index;
         if (out.destinationExisted) out.base=out.destination;
+        else if (!priorDestination.empty() && Exists(priorDestination)) out.base = priorDestination;
         else {
             uint32_t latest=0;
             bool have=false;
             for (const auto& e : entries) {
-                if (e.first==identity) continue;
-                const auto candidate=NumberedFilePath(logical,e.second);
+                if (e.second==index) continue;
+                const auto candidate=Physical(logical,e.second);
                 if (Exists(candidate) && (!have || e.second>latest)) {
                     latest=e.second;have=true;
                 }
             }
-            if (have) out.base=NumberedFilePath(logical,latest);
+            if (have) out.base=Physical(logical,latest);
             else if (index && Exists(logical)) out.base=logical;
         }
         return true;

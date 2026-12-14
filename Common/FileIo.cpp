@@ -18,11 +18,12 @@ bool IsRetryableIoError(DWORD e) {
 
 } // namespace
 
-bool FileIo::OpenForRead(const std::wstring& path) {
+bool FileIo::OpenForRead(const std::wstring& path, bool shareChanges) {
     Close();
+    const DWORD sharing = shareChanges ? FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE : FILE_SHARE_READ;
     for (int i = 0; i < kRetryCount; ++i) {
         HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               sharing,
                                nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
@@ -66,10 +67,22 @@ void FileIo::Close() {
 }
 
 uint64_t FileIo::Size() const {
-    if (!IsOpen()) return 0;
-    LARGE_INTEGER li{};
-    if (!GetFileSizeEx(h_, &li)) return 0;
-    return (uint64_t)li.QuadPart;
+    uint64_t size = 0;
+    TrySize(size);
+    return size;
+}
+
+bool FileIo::TrySize(uint64_t& out) const {
+    LARGE_INTEGER size{};
+    if (!IsOpen() || !GetFileSizeEx(h_, &size) || size.QuadPart < 0) return false;
+    out = static_cast<uint64_t>(size.QuadPart);
+    return true;
+}
+
+bool FileIo::IsDeletePending() const {
+    FILE_STANDARD_INFO info{};
+    return IsOpen() && GetFileInformationByHandleEx(h_, FileStandardInfo, &info, sizeof(info)) &&
+        info.DeletePending;
 }
 
 uint64_t FileIo::ReadAt(uint64_t offset, void* buf, uint32_t len) {

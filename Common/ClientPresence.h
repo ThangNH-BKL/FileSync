@@ -4,6 +4,8 @@
 // their offline state remains visible in the Server's Clients table.
 
 #include "ClientConnectionInfo.h"
+#include <array>
+#include <charconv>
 #include <cstddef>
 #include <algorithm>
 #include <string>
@@ -24,6 +26,44 @@ public:
         HostFileProgress files{};
         QueueInfo queue{};
         client_health::Snapshot health{}; // last observation retained only in UI memory
+        uint64_t offlineSince = 0; // UTC epoch seconds; zero when time is unknown
+        bool centralManaged = false;
+    };
+
+    struct OfflineHistory {
+        uint64_t since = 0;
+        HostFileProgress files{};
+
+        std::string Serialize() const {
+            if (!since) return {};
+            std::string text = std::to_string(since);
+            if (files.known) {
+                text += " " + std::to_string(files.total) + " " + std::to_string(files.copied) +
+                    " " + std::to_string(files.updated) + (files.partial ? " 1" : " 0");
+            }
+            return text;
+        }
+
+        static OfflineHistory Parse(const std::string& text) {
+            constexpr uint64_t maxWindowsTime = 32535215999ull; // CTime accepts year <= 3000.
+            std::array<uint64_t, 5> fields{};
+            size_t count = 0;
+            auto* cursor = text.data();
+            const auto* end = cursor + text.size();
+            while (cursor < end && count < fields.size()) {
+                const auto parsed = std::from_chars(cursor, end, fields[count]);
+                if (parsed.ec != std::errc{}) return {};
+                ++count;
+                cursor = parsed.ptr;
+                if (cursor == end) break;
+                if (*cursor++ != ' ' || cursor == end) return {};
+            }
+            if (cursor != end || (count != 1 && count != fields.size()) ||
+                fields[0] == 0 || fields[0] > maxWindowsTime) return {};
+            if (count == 1) return {fields[0], {}};
+            if (fields[1] < fields[2] || fields[2] < fields[3] || fields[4] > 1) return {};
+            return {fields[0], {fields[1], fields[2], true, fields[4] == 1, fields[3]}};
+        }
     };
 
     // The caller passes only authenticated, currently live sessions. Entries
@@ -37,8 +77,15 @@ public:
         ReconcileDetailed(details);
     }
 
-    void ReconcileDetailed(const std::vector<ClientConnectionInfo>& live) {
-        for (auto& entry : entries_) { entry.online = false; entry.syncState = HostSyncState::Syncing; entry.files = {};entry.queue={}; }
+    // Return indices of rows whose persisted history should be updated.
+    std::vector<size_t> ReconcileDetailed(const std::vector<ClientConnectionInfo>& live,
+        const std::vector<ClientDisconnectInfo>& disconnects = {}) {
+        std::vector<size_t> changed;
+        for (auto& entry : entries_) {
+            entry.online = false;
+            entry.syncState = HostSyncState::Syncing;
+            entry.queue = {};
+        }
         for (const auto& item : live) {
             if (item.hostKey.empty() || item.ip.empty()) continue;
             const auto key = Key(item.hostKey, item.ip);
@@ -52,12 +99,34 @@ public:
                 entry.queue = entry.online ? QueueInfo{} : item.queue;
                 entry.health = entry.online ? client_health::Snapshot{} : item.health;
                 entry.online = true;
+                if (entry.offlineSince || entry.centralManaged != item.centralManaged) {
+                    entry.offlineSince = 0;
+                    changed.push_back(found->second);
+                }
+                entry.centralManaged = item.centralManaged;
                 if (!item.watchRoot.empty()) entry.watchRoot = item.watchRoot;
             } else {
+                changed.push_back(entries_.size()); // clear stale history for this authenticated key
                 positions_.emplace(key, entries_.size());
-                entries_.push_back({item.hostKey, item.ip, item.watchRoot, true, item.syncState, item.files, item.queue, item.health});
+                entries_.push_back({item.hostKey, item.ip, item.watchRoot, true, item.syncState,
+                    item.files, item.queue, item.health, 0, item.centralManaged});
             }
         }
+        for (const auto& disconnect : disconnects) {
+            const auto& client = disconnect.client;
+            if (client.hostKey.empty() || client.ip.empty() || !disconnect.wallSeconds) continue;
+            RememberOffline(client.hostKey, client.ip, client.watchRoot);
+            const auto found = positions_.find(Key(client.hostKey, client.ip));
+            auto& entry = entries_[found->second];
+            if (entry.online || entry.offlineSince > disconnect.wallSeconds) continue;
+            entry.offlineSince = disconnect.wallSeconds;
+            entry.files = client.files;
+            entry.health = client.health;
+            entry.centralManaged = client.centralManaged;
+            if (!client.watchRoot.empty()) entry.watchRoot = client.watchRoot;
+            changed.push_back(found->second);
+        }
+        return changed;
     }
 
     // Stable within each group. Rebuild the lookup after moving entries;
@@ -82,12 +151,21 @@ public:
     void Clear() {entries_.clear();positions_.clear();}
 
     void RememberOffline(const std::string& hostKey,const std::string& ip,
-                         const std::string& watchRoot) {
+                         const std::string& watchRoot, const OfflineHistory& history,
+                         bool centralManaged = false) {
         if(hostKey.empty() || ip.empty()) return;
         const auto key=Key(hostKey,ip);
         if(positions_.count(key)) return;
         positions_.emplace(key,entries_.size());
         entries_.push_back({hostKey,ip,watchRoot,false});
+        auto& entry = entries_.back();
+        entry.offlineSince = history.since;
+        entry.files = history.files;
+        entry.centralManaged = centralManaged;
+    }
+    void RememberOffline(const std::string& hostKey,const std::string& ip,
+                         const std::string& watchRoot) {
+        RememberOffline(hostKey, ip, watchRoot, {});
     }
     bool Forget(const std::string& hostKey,const std::string& ip) {
         auto found=positions_.find(Key(hostKey,ip));

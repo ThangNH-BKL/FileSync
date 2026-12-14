@@ -70,7 +70,7 @@ int main(){
     TransferProgress progress;progress.completed=1;progress.updated=1;progress.skipped=2;progress.pending=1;
     assert(progress.Processed()==3&&progress.Total()==4&&progress.Percent()==75);
     TransferProgress totals;totals.Accumulate(progress);assert(totals==progress);
-    static_assert(kVersion==13&&static_cast<int>(MsgType::FILE_SKIPPED)==26,"new policy ACK requires updated peers");
+    static_assert(kVersion==14&&static_cast<int>(MsgType::FILE_SKIPPED)==26,"new policy ACK requires updated peers");
     // A torn history WAL tail must fail closed, not silently forget history.
     {std::ofstream damaged(root/".fsync_state"/"retention_history_v8620"/"baseline.wal",std::ios::binary|std::ios::app);damaged<<"torn";}
     {retention_history::History history(root);assert(!history.Ready());}

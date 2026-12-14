@@ -12,7 +12,7 @@ assert 'if(!tail.empty() && syncedIPs_.insert(visible[0]).second)' in ui
 assert 'return result; // Keep only the IP' in helper
 assert 'fallbackExe' not in helper
 assert '.5.MCN5_T_OIS_EVT1.1_Main_261109' in tests
-assert 'kVersion      = 13' in r('Common/Protocol.h')
+assert 'kVersion      = 14' in r('Common/Protocol.h')
 assert 'ClientSession::DoHandshake' in r('Common/ClientSession.cpp')
 assert 'HostKeyPolicy' in r('Common/ServerEngine.h')
 print('PASS V8.6.11 source audit: unique Client drive-tree, safe IP fallback, unchanged protocol and server data layout')

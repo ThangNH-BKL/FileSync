@@ -6,7 +6,7 @@ c=r('Common/ClientEngine.cpp');s=r('Common/ClientSession.cpp');h=r('Common/Clien
 health=c[c.index('client_health::Report ClientEngine::HealthReport'):c.index('void ClientEngine::CancelConnection')]
 observe=s[s.index('void ClientSession::ObserveHeartbeat'):s.index('void ClientSession::HandleFrame')]
 checks={
- 'v13 optional heartbeat only; strict fixed 64-byte CH33 payload, no new command': 'kVersion      = 13' in w and 'kWireBytes=64' in h and 'n!=kWireBytes' in h and 'publish?wire.data():nullptr' in c and 'MsgType::HEARTBEAT,publish?' in c,
+ 'v13 optional heartbeat only; strict fixed 64-byte CH33 payload, no new command': 'kVersion      = 14' in w and 'kWireBytes=64' in h and 'n!=kWireBytes' in h and 'publish?wire.data():nullptr' in c and 'MsgType::HEARTBEAT,publish?' in c,
  'report after authenticated handshake, independent of active transfers':c.index('if (!DoHandshake(fc, err))')<c.index('client_health::Schedule reportSchedule') and 'if (!publish && control.RecentlyActive(15000)) continue;' in c,
  '60s steady, 5s state changes; no per-file reporting':'kReportIntervalMs=60000,kChangeIntervalMs=5000,kStaleMs=180000' in h and 'reportSchedule.Due(report,tick)' in c,
  'cached WAL counters no disk operations on heartbeat':'durableQueue_->GetStats()' in health and 'std::filesystem' not in health and 'GetDiskFreeSpace' not in health,

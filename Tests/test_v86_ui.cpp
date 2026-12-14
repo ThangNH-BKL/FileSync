@@ -8,14 +8,14 @@
 TEST(v86_filter_existing_all) {
     const auto s = fsyn::ui_filter::Parse("*");
     EXPECT_TRUE(s.all);
-    EXPECT_FALSE(s.xml);
+    EXPECT_FALSE(s.txt);
     std::string out, error;
     EXPECT_TRUE(fsyn::ui_filter::Compose(s, out, error));
     EXPECT_EQ(out, std::string("*"));
 }
 TEST(v864_filter_all_disables_presets_and_preserves_choices) {
     using namespace fsyn::ui_filter;
-    auto s = Parse("*.xml,*.json,*.raw,*.ini,*.rtf,*.log");
+    auto s = Parse("*.txt,*.csv,*.raw,*.ini,*.rtf,*.log");
     EXPECT_TRUE(GetControlState(true, false, true).extensionOptionsEnabled);
     EXPECT_TRUE(GetControlState(true, false, true).customEditorEnabled);
     EXPECT_FALSE(GetControlState(true, true, true).extensionOptionsEnabled);
@@ -28,18 +28,25 @@ TEST(v864_filter_all_disables_presets_and_preserves_choices) {
     EXPECT_TRUE(Compose(s, out, err));
     EXPECT_EQ(out, std::string("*"));
     const auto restored = DisplaySelection(s, prior);
-    EXPECT_TRUE(restored.xml && restored.json && restored.raw);
+    EXPECT_TRUE(restored.txt && restored.csv && restored.raw);
     EXPECT_TRUE(restored.ini && restored.rtf && restored.other);
     EXPECT_EQ(restored.custom, std::string("*.log"));
 }
 TEST(v86_filter_presets_and_legacy_custom) {
-    const auto s = fsyn::ui_filter::Parse("*.XML,*.json,.raw,*.ini,*.RTF,*.csv");
-    EXPECT_TRUE(s.xml); EXPECT_TRUE(s.json); EXPECT_TRUE(s.raw);
+    const auto s = fsyn::ui_filter::Parse("*.TXT,*.csv,.raw,*.ini,*.RTF,*.xml");
+    EXPECT_TRUE(s.txt); EXPECT_TRUE(s.csv); EXPECT_TRUE(s.raw);
     EXPECT_TRUE(s.ini); EXPECT_TRUE(s.rtf); EXPECT_TRUE(s.other);
-    EXPECT_EQ(s.custom, std::string("*.csv"));
+    EXPECT_EQ(s.custom, std::string("*.xml"));
     std::string out, error;
     EXPECT_TRUE(fsyn::ui_filter::Compose(s, out, error));
-    EXPECT_EQ(out, std::string("*.xml,*.json,*.raw,*.ini,*.rtf,*.csv"));
+    EXPECT_EQ(out, std::string("*.txt,*.csv,*.raw,*.ini,*.rtf,*.xml"));
+}
+TEST(filter_saved_xml_json_remain_custom) {
+    const auto s = fsyn::ui_filter::Parse("*.xml,*.JSON,*.txt");
+    EXPECT_TRUE(s.txt && !s.csv && s.other);
+    std::string out, error;
+    EXPECT_TRUE(fsyn::ui_filter::Compose(s, out, error));
+    EXPECT_EQ(out, std::string("*.txt,*.xml,*.json"));
 }
 TEST(v86_filter_empty_not_accidental_all) {
     fsyn::ui_filter::Selection s;

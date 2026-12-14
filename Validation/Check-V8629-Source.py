@@ -20,7 +20,7 @@ assert 'serverFilter_.Accept(e.relPath)' in client and 'serverFilter_.SetSkipLog
 assert 'if(!params_.filter.Accept(relPathUtf8)) return;' in session
 assert 'if(!params_.filter.Accept(e.relPath)) continue;' in session
 assert 'log_->Snapshot(bytes)' in client and 'JoinPath(metadataRoot_,L"client_conn.completed.log")' in session
-assert 'kVersion      = 13' in r('Common/Protocol.h')
+assert 'kVersion      = 14' in r('Common/Protocol.h')
 assert "v8629_loopback_skip_log_toggle" in r("Tests/test_loopback.cpp")
 # Dialog units, not pixels. Check all top configuration rectangles, including labels.
 def rects(rc):

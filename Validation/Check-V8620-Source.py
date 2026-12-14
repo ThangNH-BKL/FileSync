@@ -4,7 +4,7 @@ root=Path(__file__).resolve().parent.parent
 r=lambda p:(root/p).read_text(encoding='utf-8-sig')
 s=r('Common/ClientSession.cpp'); c=r('Common/ClientEngine.cpp'); d=r('Common/ServerRetention.h'); e=r('Common/ServerEngine.cpp'); ui=r('FileServer/CFServerDlg.cpp'); h=r('Common/RetentionHistory.h')
 checks={
- 'Explicit v10 skip ACK, not FILE_COMMITTED': 'kVersion      = 13' in r('Common/Protocol.h') and 'FILE_SKIPPED        = 26' in r('Common/Protocol.h') and 'MsgType::FILE_SKIPPED' in s and 'case MsgType::FILE_SKIPPED:' in c,
+ 'Explicit v10 skip ACK, not FILE_COMMITTED': 'kVersion      = 14' in r('Common/Protocol.h') and 'FILE_SKIPPED        = 26' in r('Common/Protocol.h') and 'MsgType::FILE_SKIPPED' in s and 'case MsgType::FILE_SKIPPED:' in c,
  'No-resync defaults off and is scoped to selected root': 'noResyncDeleted = false' in r('Common/ServerEngine.h') and 'NoResyncApprovedRootV8620' in ui and 'IDC_CHECK_NO_RESYNC' in r('FileServer/FileServer.rc'),
  'Missing physical generation required, no skip for reservation alone': 'if(params_.noResyncDeleted && !plan.destinationExisted)' in s and 'error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND' in s and 'deletionHistory->Known(plan.destination,id->second,known)' in s,
  'Durable history before physical deletion while holding gate': d.index('if(record && !record())')<d.index('::SetFileInformationByHandle') and 'ExistingPhysicalIdentity' in e and 'deletionHistory_->Remember(physical,id)' in e,

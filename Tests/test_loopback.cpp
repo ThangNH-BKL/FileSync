@@ -7,6 +7,9 @@
 #include "ServerDataLayout.h"
 #include "PerfDiagnostics.h"
 #include "FastUnchangedFile.h"
+#include "ExitAuthorization.h"
+#include "Logger.h"
+#include "FileVersionStore.h"
 #include "FrameCodec.h"
 #include "ClientHealth.h"
 #include "Watcher.h"
@@ -422,9 +425,11 @@ TEST(v8624_loopback_fast_unchanged_and_repair) {
         ui.Clear();
         ServerEngine server(cfg,&ui);REQUIRE_TRUE(server.Start());
         ClientEngine client(cc,&ui);REQUIRE_TRUE(client.Start());
+        const auto total = unchanged + updated;
+        const auto label = std::to_string(total) + "/" + std::to_string(total);
         const bool ok=WaitFor([&]{const auto p=server.GetProgress();const auto hosts=server.ClientListDetails();
-            return p.completed==24&&p.unchanged==unchanged&&p.updated==updated&&hosts.size()==1&&
-                hosts.front().syncState==HostSyncState::Done&&hosts.front().files.Label()=="24/24";},60000);
+            return p.completed==total&&p.unchanged==unchanged&&p.updated==updated&&hosts.size()==1&&
+                hosts.front().syncState==HostSyncState::Done&&hosts.front().files.Label()==label;},60000);
         if(!ok)ui.DumpLogTail();
         EXPECT_TRUE(ok);client.Stop();server.Stop();
         // No duplicate report on Stop, including when the host already reached DONE.
@@ -443,10 +448,16 @@ TEST(v8624_loopback_fast_unchanged_and_repair) {
     cfg.fastUnchangedEnabled=true;cfg.comparisonLogEnabled=true;
     REQUIRE_TRUE(write(dest/name(1),"BAD!")); // same length corruption, must repair
     REQUIRE_TRUE(fs::remove(dest/name(0),ec)&&!ec); // missing empty file must not be falsely verified
-    REQUIRE_TRUE(write(watch/name(2),"next")); // same-size source change, fallback to actual sync
-    run(21,3);
+    const auto oldTime = fs::last_write_time(watch/name(2));
+    REQUIRE_TRUE(write(watch/name(2),"next"));
+    fs::last_write_time(watch/name(2), oldTime); // same-size, same-mtime edit
+    REQUIRE_TRUE(fs::remove(dest/name(3),ec)&&!ec); // missing nonempty destination
+    REQUIRE_TRUE(write(watch/name(24),"offline addition"));
+    run(20,5);
     EXPECT_TRUE(fs::exists(dest/name(0)));EXPECT_EQ(fs::file_size(dest/name(0)),0u);
     EXPECT_EQ(read(dest/name(1)),std::string("abcd"));EXPECT_EQ(read(dest/name(2)),std::string("next"));
+    EXPECT_EQ(read(dest/name(3)), std::string("abcd"));
+    EXPECT_EQ(read(dest/name(24)), std::string("offline addition"));
     fs::remove_all(base,ec);
 }
 
@@ -671,4 +682,759 @@ TEST(v8633_loopback_legacy_empty_heartbeat_and_invalid_optional_payload) {
     wire[0]='X';REQUIRE_TRUE(fc.SendFrame(MsgType::HEARTBEAT,wire.data(),static_cast<uint32_t>(wire.size()),5000,stop,err));REQUIRE_TRUE(fc.RecvFrame(type,payload,10000,stop,err)&&type==MsgType::HEARTBEAT_ACK);
     const auto hosts=server.ClientListDetails();REQUIRE_TRUE(hosts.size()==1&&hosts[0].health.report.walBytes==950);
     shutdown(sock.s,SD_BOTH);closesocket(sock.s);sock.s=INVALID_SOCKET;server.Stop();fs::remove_all(base,ec);
+}
+
+TEST(folder_filter_loopback_initial_live_rename_and_off) {
+    wchar_t temp[MAX_PATH]{}, longTemp[MAX_PATH]{};
+    REQUIRE_TRUE(GetTempPathW(MAX_PATH, temp) > 0);
+    REQUIRE_TRUE(GetLongPathNameW(temp, longTemp, MAX_PATH) > 0);
+    const auto base = fs::path(longTemp) /
+        (L"ff_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64()));
+    const auto watch = base / L"src";
+    const auto root = base / L"dst";
+    std::error_code ec;
+    REQUIRE_TRUE(fs::create_directories(root, ec) && !ec);
+    const auto write = [&](const wchar_t* rel, const char* bytes) {
+        const auto file = watch / rel;
+        fs::create_directories(file.parent_path());
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out << bytes;
+        out.close();
+        return out.good();
+    };
+    REQUIRE_TRUE(write(L"top\\Data\\existing.xml", "initial"));
+    REQUIRE_TRUE(write(L"top\\Data\\wrong.json", "no"));
+    REQUIRE_TRUE(write(L"DataBackup\\outside.xml", "outside"));
+    REQUIRE_TRUE(write(L"root.xml", "root"));
+    REQUIRE_TRUE(write(L"Other\\rename.xml", "renamed"));
+    REQUIRE_TRUE(write(L"top\\Data\\CaChe\\initial.xml", "blocked folder"));
+    REQUIRE_TRUE(write(L"top\\Data\\Ignore.XML", "blocked name"));
+    const auto port = FreeLoopbackPort();
+    REQUIRE_TRUE(port != 0);
+    ServerEngine::Config sc;
+    sc.port = port;
+    sc.token = "folder-filter-test";
+    sc.serverRootUtf16 = root.wstring();
+    sc.extFilterSpec = "*.xml";
+    sc.folderFilterSpec = "data";
+    sc.excludedFolders = "cache";
+    sc.excludedFiles = "ignore.xml";
+    sc.sched.mode = SchedMode::Window;
+    sc.sched.windowStartMin = sc.sched.windowEndMin = 0;
+    ClientEngine::Config cc;
+    cc.port = port;
+    cc.serverIp = "127.0.0.1";
+    cc.token = sc.token;
+    cc.watchRootUtf16 = watch.wstring();
+    std::wstring relative;
+    REQUIRE_TRUE(server_data_layout::DataRelative(cc.serverIp, cc.watchRootUtf16, relative));
+    const auto dest = root / relative;
+    const auto read = [&](const wchar_t* rel) {
+        std::ifstream input(dest / rel, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    };
+    RecordingUi ui;
+    {
+        ServerEngine server(sc, &ui);
+        REQUIRE_TRUE(server.Start());
+        ClientEngine client(cc, &ui);
+        REQUIRE_TRUE(client.Start());
+        const bool initial = WaitFor([&] {
+            return read(L"top\\Data\\existing.xml") == "initial" && server.GetProgress().completed == 1;
+        }, 30000);
+        if (!initial) ui.DumpLogTail();
+        REQUIRE_TRUE(initial);
+        REQUIRE_TRUE(write(L"DataBackup\\live.xml", "excluded"));
+        REQUIRE_TRUE(write(L"top\\Data\\Cache\\live.xml", "live folder exclusion"));
+        REQUIRE_TRUE(write(L"top\\Data\\nested\\ignore.xml", "live name exclusion"));
+        REQUIRE_TRUE(write(L"top\\Data\\existing.xml", "updated"));
+        fs::rename(watch / L"Other\\rename.xml", watch / L"top\\Data\\rename.xml", ec);
+        REQUIRE_TRUE(!ec);
+        const bool live = WaitFor([&] {
+            return read(L"top\\Data\\existing.xml") == "updated" && read(L"top\\Data\\rename.xml") == "renamed"
+                && client.GetQueueStatus().wal == 0;
+        }, 30000);
+        if (!live) ui.DumpLogTail();
+        REQUIRE_TRUE(live);
+        EXPECT_FALSE(fs::exists(dest / L"top\\Data\\wrong.json"));
+        EXPECT_FALSE(fs::exists(dest / L"DataBackup\\outside.xml"));
+        EXPECT_FALSE(fs::exists(dest / L"DataBackup\\live.xml"));
+        EXPECT_FALSE(fs::exists(dest / L"root.xml"));
+        EXPECT_FALSE(fs::exists(dest / L"Other\\rename.xml"));
+        EXPECT_FALSE(fs::exists(dest / L"top\\Data\\Cache\\initial.xml"));
+        EXPECT_FALSE(fs::exists(dest / L"top\\Data\\Cache\\live.xml"));
+        EXPECT_FALSE(fs::exists(dest / L"top\\Data\\Ignore.XML"));
+        EXPECT_FALSE(fs::exists(dest / L"top\\Data\\nested\\ignore.xml"));
+        client.Stop();
+        server.Stop();
+    }
+    sc.folderFilterSpec.clear();
+    sc.excludedFolders.clear();
+    sc.excludedFiles.clear();
+    {
+        ServerEngine server(sc, &ui);
+        REQUIRE_TRUE(server.Start());
+        ClientEngine client(cc, &ui);
+        REQUIRE_TRUE(client.Start());
+        const bool off = WaitFor([&] {
+            return read(L"DataBackup\\outside.xml") == "outside" &&
+                read(L"DataBackup\\live.xml") == "excluded" && read(L"root.xml") == "root" &&
+                read(L"top\\Data\\Cache\\live.xml") == "live folder exclusion" &&
+                read(L"top\\Data\\nested\\ignore.xml") == "live name exclusion";
+        }, 30000);
+        if (!off) ui.DumpLogTail();
+        EXPECT_TRUE(off);
+        EXPECT_FALSE(fs::exists(dest / L"top\\Data\\wrong.json"));
+        client.Stop();
+        server.Stop();
+    }
+    fs::remove_all(base, ec);
+}
+
+TEST(fast_source_status_waits_for_client_inventory) {
+    wchar_t temp[MAX_PATH]{};
+    REQUIRE_TRUE(GetTempPathW(MAX_PATH, temp) > 0);
+    const auto base = fs::path(temp) / (L"status_" + std::to_wstring(GetCurrentProcessId()) +
+        L"_" + std::to_wstring(GetTickCount64()));
+    const auto watch = base / L"src";
+    const auto root = base / L"dst";
+    std::error_code ec;
+    REQUIRE_TRUE(fs::create_directories(watch, ec) && !ec);
+    REQUIRE_TRUE(fs::create_directories(root, ec) && !ec);
+    ServerEngine::Config sc;
+    sc.port = FreeLoopbackPort();
+    REQUIRE_TRUE(sc.port != 0);
+    sc.token = "source-status";
+    sc.serverRootUtf16 = root.wstring();
+    sc.extFilterSpec = "*";
+    sc.verificationOptionsFromDialog = true;
+    sc.fastUnchangedEnabled = true;
+    sc.sched.mode = SchedMode::Window;
+    sc.sched.windowStartMin = sc.sched.windowEndMin = 0;
+    RecordingUi ui;
+    ServerEngine server(sc, &ui);
+    REQUIRE_TRUE(server.Start());
+    struct SocketGuard {
+        SOCKET value = INVALID_SOCKET;
+        ~SocketGuard() { if (value != INVALID_SOCKET) closesocket(value); }
+    } peer;
+    peer.value = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    REQUIRE_TRUE(peer.value != INVALID_SOCKET);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(sc.port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE_TRUE(connect(peer.value, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+    REQUIRE_TRUE(SetSocketNonBlocking(peer.value, true));
+    FrameCodec codec(peer.value);
+    std::atomic<bool> stop{false};
+    std::string error;
+    std::vector<uint8_t> payload;
+    MsgType type{};
+    HelloMsg hello;
+    hello.hostname = "source-status-test";
+    hello.ip = "127.0.0.1";
+    hello.watchRoot = WideToUtf8(watch.wstring());
+    hello.token = sc.token;
+    hello.exeFolder = "source-status-test";
+    REQUIRE_TRUE(Marshal(hello, payload));
+    REQUIRE_TRUE(codec.SendFrame(MsgType::HELLO, payload.data(), static_cast<uint32_t>(payload.size()), 5000, stop, error));
+    REQUIRE_TRUE(codec.RecvFrame(type, payload, 10000, stop, error) && type == MsgType::HELLO_ACK);
+    const uint8_t supported = 1;
+    REQUIRE_TRUE(codec.SendFrame(MsgType::TREE_END, &supported, 1, 5000, stop, error));
+    const auto sendStatus = [&](uint8_t ready, HostSyncState state, bool partial) {
+        REQUIRE_TRUE(codec.SendFrame(MsgType::SOURCE_STATUS, &ready, 1, 5000, stop, error));
+        REQUIRE_TRUE(WaitFor([&] {
+            const auto hosts = server.ClientListDetails();
+            return hosts.size() == 1 && hosts.front().syncState == state && hosts.front().files.partial == partial;
+        }, 5000));
+    };
+    sendStatus(0, HostSyncState::Syncing, true);
+    sendStatus(1, HostSyncState::Done, false);
+    sendStatus(0, HostSyncState::Syncing, true);
+    closesocket(peer.value);
+    peer.value = INVALID_SOCKET;
+    server.Stop();
+    fs::remove_all(base, ec);
+}
+
+TEST(client_dl_loopback_delete_recreate_restart_and_collision) {
+    wchar_t temp[MAX_PATH]{};
+    REQUIRE_TRUE(GetTempPathW(MAX_PATH, temp) > 0);
+    const auto base = fs::path(temp) / (L"cdl_" + std::to_wstring(GetCurrentProcessId()) +
+        L"_" + std::to_wstring(GetTickCount64()));
+    const auto watch = base / L"src";
+    const auto root = base / L"dst";
+    std::error_code ec;
+    REQUIRE_TRUE(fs::create_directories(watch, ec) && !ec);
+    REQUIRE_TRUE(fs::create_directories(root, ec) && !ec);
+    const auto write = [](const fs::path& path, const std::string& content) {
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        file << content;
+        file.close();
+        REQUIRE_TRUE(file.good());
+    };
+    const auto read = [](const fs::path& path) {
+        std::ifstream file(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    const auto name = L"report.xml";
+    const auto source = watch / name;
+    const auto createSource = [&](const std::string& content) {
+        write(source, content);
+        fs::last_write_time(source, fs::file_time_type::clock::now() - std::chrono::minutes(1));
+        const auto identity = GetFileInstanceId(source.wstring());
+        REQUIRE_TRUE(IsValidFileInstanceId(identity));
+        return identity;
+    };
+    const auto eraseSource = [&] {
+        REQUIRE_TRUE(fs::remove(source, ec) && !ec);
+    };
+    const auto firstId = createSource("generation A");
+    ServerEngine::Config sc;
+    sc.port = FreeLoopbackPort();
+    REQUIRE_TRUE(sc.port != 0);
+    sc.token = "client-dl-test";
+    sc.serverRootUtf16 = root.wstring();
+    sc.extFilterSpec = "*.xml";
+    sc.verificationOptionsFromDialog = true;
+    sc.fastUnchangedEnabled = true;
+    sc.sched.mode = SchedMode::Window;
+    sc.sched.windowStartMin = sc.sched.windowEndMin = 0;
+    ClientEngine::Config cc;
+    cc.port = sc.port;
+    cc.serverIp = "127.0.0.1";
+    cc.token = sc.token;
+    cc.watchRootUtf16 = watch.wstring();
+    std::wstring relative;
+    REQUIRE_TRUE(server_data_layout::DataRelative(cc.serverIp, cc.watchRootUtf16, relative));
+    const auto dest = root / relative;
+    const auto file = dest / name;
+    const auto currentArchive = [&](unsigned number) {
+        return fs::path(ClientDeletedFilePath(file.wstring(), number));
+    };
+    RecordingUi ui;
+    const auto settled = [&](const ServerEngine& server, const ClientEngine& client) {
+        const auto hosts = server.ClientListDetails();
+        return hosts.size() == 1 && hosts.front().syncState == HostSyncState::Done &&
+            client.GetQueueStatus().wal == 0;
+    };
+    const auto expectState = [&](const std::function<bool()>& predicate) {
+        const bool ok = WaitFor(predicate, 40000);
+        if (!ok) ui.DumpLogTail();
+        REQUIRE_TRUE(ok);
+    };
+    {
+        ServerEngine server(sc, &ui); REQUIRE_TRUE(server.Start());
+        ClientEngine client(cc, &ui); REQUIRE_TRUE(client.Start());
+        expectState([&]{return read(file) == "generation A" && settled(server, client);});
+        eraseSource();
+        expectState([&]{return read(currentArchive(1)) == "generation A" && !fs::exists(file)
+            && settled(server, client);});
+        REQUIRE_TRUE(createSource("generation A") != firstId);
+        expectState([&]{return read(file) == "generation A" && settled(server, client);});
+        eraseSource();
+        expectState([&]{return read(currentArchive(2)) == "generation A" && !fs::exists(file)
+            && settled(server, client);});
+        REQUIRE_TRUE(createSource("generation C") != firstId);
+        expectState([&]{return read(file) == "generation C" && settled(server, client);});
+        client.Stop();
+        server.Stop();
+    }
+    {
+        // Replayed delete after a restart cannot touch the current generation.
+        std::wstring archived;
+        REQUIRE_TRUE(FileVersionStore::ArchiveDeletedGeneration(root.wstring(), dest.wstring(), file.wstring(),
+            firstId, (root / L".fsync_state" / relative).wstring(), archived));
+        EXPECT_TRUE(archived.empty());
+        EXPECT_EQ(read(file), std::string("generation C"));
+        EXPECT_EQ(read(currentArchive(1)), std::string("generation A"));
+        write(currentArchive(3), "reserved by operator");
+        ServerEngine server(sc, &ui); REQUIRE_TRUE(server.Start());
+        ClientEngine client(cc, &ui); REQUIRE_TRUE(client.Start());
+        expectState([&]{return read(file) == "generation C" && settled(server, client);});
+        // Delete/recreate in the same watcher window while the old ID is known.
+        eraseSource();
+        createSource("generation D");
+        expectState([&]{return read(currentArchive(4)) == "generation C" && read(file) == "generation D"
+            && settled(server, client);});
+        EXPECT_EQ(read(currentArchive(3)), std::string("reserved by operator"));
+        server.Stop();
+        eraseSource();
+        expectState([&]{return client.GetQueueStatus().wal > 0;});
+        REQUIRE_TRUE(server.Start());
+        expectState([&]{return read(currentArchive(5)) == "generation D" && !fs::exists(file)
+            && settled(server, client);});
+        createSource("generation E");
+        expectState([&]{return read(file) == "generation E" && settled(server, client);});
+        client.Stop();
+        server.Stop();
+    }
+    sc.noResyncDeleted = true;
+    {
+        ServerEngine server(sc, &ui); REQUIRE_TRUE(server.Start());
+        ClientEngine client(cc, &ui); REQUIRE_TRUE(client.Start());
+        expectState([&]{return read(file) == "generation E" && settled(server, client);});
+        eraseSource();
+        // Wait for the watcher and the client deletion ACK to traverse the normal path.
+        Sleep(1200);
+        expectState([&]{return settled(server, client);});
+        EXPECT_EQ(read(file), std::string("generation E"));
+        EXPECT_FALSE(fs::exists(currentArchive(6)));
+        client.Stop();
+        server.Stop();
+    }
+    fs::remove_all(base, ec);
+}
+
+TEST(source_deleted_skips_pending_and_partial_transfer_on_same_session) {
+    wchar_t temp[MAX_PATH]{}, longTemp[MAX_PATH]{};
+    REQUIRE_TRUE(GetTempPathW(MAX_PATH, temp) > 0);
+    REQUIRE_TRUE(GetLongPathNameW(temp, longTemp, MAX_PATH) > 0);
+    const auto base = fs::path(longTemp) / (L"fs_gone_" + std::to_wstring(GetCurrentProcessId()) +
+        L"_" + std::to_wstring(GetTickCount64()));
+    struct Cleanup {
+        fs::path directory;
+        ~Cleanup() { std::error_code ignored; fs::remove_all(directory, ignored); }
+    } cleanup{base};
+    const auto source = base / L"src", storage = base / L"dst";
+    REQUIRE_TRUE(fs::create_directories(source / L"folder"));
+    REQUIRE_TRUE(fs::create_directories(storage));
+
+    const std::string data[] = {"first", "partial file", "next queued file"};
+    const std::string names[] = {"folder\\before.txt", "partial.txt", "next.txt"};
+    std::vector<TreeEntry> entries;
+    for (size_t index = 0; index < std::size(data); ++index) {
+        const auto path = source / Utf8ToWide(names[index]);
+        std::ofstream file(path, std::ios::binary);
+        file << data[index];
+        file.close();
+        REQUIRE_TRUE(file.good());
+        const auto id = GetFileInstanceId(path.wstring());
+        REQUIRE_TRUE(IsValidFileInstanceId(id));
+        entries.push_back({names[index], data[index].size(), 0, id});
+    }
+
+    ServerEngine::Config config;
+    config.port = FreeLoopbackPort();
+    REQUIRE_TRUE(config.port != 0);
+    config.token = "source-deleted-loopback";
+    config.serverRootUtf16 = storage.wstring();
+    config.extFilterSpec = "*.txt";
+    config.sched.mode = SchedMode::Window;
+    config.sched.windowStartMin = config.sched.windowEndMin = 0;
+    config.verificationOptionsFromDialog = true;
+    config.fastUnchangedEnabled = false;
+    RecordingUi ui;
+    ServerEngine server(config, &ui);
+    REQUIRE_TRUE(server.Start());
+
+    struct SocketGuard {
+        SOCKET value = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        ~SocketGuard() { if (value != INVALID_SOCKET) closesocket(value); }
+    } peer;
+    REQUIRE_TRUE(peer.value != INVALID_SOCKET);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(config.port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE_TRUE(connect(peer.value, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+    REQUIRE_TRUE(SetSocketNonBlocking(peer.value, true));
+    FrameCodec codec(peer.value);
+    std::atomic<bool> stop{false};
+    std::string error;
+    std::vector<uint8_t> payload;
+    const auto send = [&](MsgType type) {
+        REQUIRE_TRUE(codec.SendFrame(type, payload.data(), static_cast<uint32_t>(payload.size()), 5000, stop, error));
+    };
+    std::vector<FileEventMsg> deletes;
+    const auto receive = [&](MsgType expected) {
+        for (unsigned control = 0; control < 12; ++control) {
+            MsgType type{};
+            const bool received = codec.RecvFrame(type, payload, 10000, stop, error);
+            if (!received) ui.DumpLogTail();
+            REQUIRE_TRUE(received);
+            if (type == expected) return;
+            if (type == MsgType::HEARTBEAT) {
+                payload.clear();
+                send(MsgType::HEARTBEAT_ACK);
+            } else if (type == MsgType::CLIENT_DELETE_ACK) {
+                FileEventMsg ack{};
+                REQUIRE_TRUE(Unmarshal(payload.data(), static_cast<uint32_t>(payload.size()), ack));
+                deletes.push_back(std::move(ack));
+            } else {
+                REQUIRE_TRUE(type == MsgType::HEARTBEAT_ACK);
+            }
+        }
+        REQUIRE_TRUE(false);
+    };
+    HelloMsg hello;
+    hello.hostname = "source-deleted-test";
+    hello.ip = "127.0.0.1";
+    hello.watchRoot = WideToUtf8(source.wstring());
+    hello.token = config.token;
+    hello.exeFolder = "source-deleted-test";
+    REQUIRE_TRUE(Marshal(hello, payload));
+    send(MsgType::HELLO);
+    receive(MsgType::HELLO_ACK);
+    REQUIRE_TRUE(Marshal(entries, payload));
+    send(MsgType::TREE_SNAPSHOT);
+    payload = {1};
+    send(MsgType::TREE_END);
+
+    const auto expectRequest = [&](size_t index) {
+        receive(MsgType::V5_SIGNATURE_PAGE);
+        V5SignaturePage page;
+        REQUIRE_TRUE(Unpack(payload.data(), static_cast<uint32_t>(payload.size()), page));
+        REQUIRE_EQ(page.path, names[index]);
+        REQUIRE_EQ(page.expectedInstanceId, entries[index].instanceId);
+        REQUIRE_TRUE(page.last);
+        return page;
+    };
+    const auto deleteActive = [&](size_t index) {
+        FileEventMsg deleted{};
+        deleted.action = FileAction::Deleted;
+        deleted.relPath = names[index];
+        deleted.instanceId = entries[index].instanceId;
+        REQUIRE_TRUE(Marshal(deleted, payload));
+        send(MsgType::FILE_EVENT);
+        REQUIRE_TRUE(Marshal(ResyncMsg{names[index]}, payload));
+        send(MsgType::FILE_DEFERRED);
+    };
+
+    const auto writeLiteral = [&](size_t index, const V5SignaturePage& page, uint32_t count) {
+        V5Begin begin;
+        begin.path = names[index];
+        begin.size = data[index].size();
+        begin.baseSha = page.baseSha;
+        REQUIRE_TRUE(Sha256::HashBuffer(data[index].data(), data[index].size(), begin.targetSha.data()));
+        REQUIRE_TRUE(Pack(begin, payload));
+        send(MsgType::V5_BEGIN);
+        V5Check check;
+        check.path = names[index];
+        check.length = count;
+        REQUIRE_TRUE(Sha256::HashBuffer(data[index].data(), count, check.sha.data()));
+        REQUIRE_TRUE(Pack(check, payload));
+        send(MsgType::V5_CHECK);
+        receive(MsgType::V5_NEED);
+        V5Need answer;
+        REQUIRE_TRUE(Unpack(payload.data(), static_cast<uint32_t>(payload.size()), answer));
+        REQUIRE_TRUE(answer.need && answer.path == names[index] && answer.dest == 0);
+        V5Bytes bytes;
+        bytes.path = names[index];
+        bytes.data.assign(data[index].begin(), data[index].begin() + count);
+        REQUIRE_TRUE(Pack(bytes, payload));
+        send(MsgType::V5_BYTES);
+        return begin.targetSha;
+    };
+
+    expectRequest(0);
+    REQUIRE_TRUE(fs::remove(source / Utf8ToWide(names[0])));
+    REQUIRE_TRUE(fs::remove(source / L"folder"));
+    deleteActive(0);
+
+    const auto partial = expectRequest(1);
+    constexpr uint32_t partialBytes = 3;
+    writeLiteral(1, partial, partialBytes);
+    const auto stageRoot = storage / L".fsync_state" / L"transfer_stage";
+    fs::path partialStage;
+    REQUIRE_TRUE(WaitFor([&] {
+        if (!fs::is_directory(stageRoot)) return false;
+        for (const auto& entry : fs::recursive_directory_iterator(stageRoot)) {
+            std::error_code error;
+            if (entry.path().extension() == L".tmp" && entry.file_size(error) == partialBytes && !error) {
+                partialStage = entry.path();
+                return true;
+            }
+        }
+        return false;
+    }, 5000));
+    REQUIRE_TRUE(fs::remove(source / Utf8ToWide(names[1])));
+    deleteActive(1);
+
+    const auto next = expectRequest(2);
+    EXPECT_FALSE(fs::exists(partialStage));
+    const auto sha = writeLiteral(2, next, static_cast<uint32_t>(data[2].size()));
+    FileDoneMsg done{};
+    done.relPath = names[2];
+    done.finalSize = data[2].size();
+    std::copy(sha.begin(), sha.end(), done.sha256);
+    REQUIRE_TRUE(Marshal(done, payload));
+    send(MsgType::V5_FINISH);
+    receive(MsgType::FILE_COMMITTED);
+    REQUIRE_EQ(deletes.size(), size_t(2));
+    for (size_t index = 0; index < deletes.size(); ++index) {
+        EXPECT_TRUE(deletes[index].action == FileAction::Deleted);
+        EXPECT_EQ(deletes[index].relPath, names[index]);
+        EXPECT_EQ(deletes[index].instanceId, entries[index].instanceId);
+    }
+    std::wstring relative;
+    REQUIRE_TRUE(server_data_layout::DataRelative("127.0.0.1", source.wstring(), relative));
+    const auto destination = storage / relative;
+    EXPECT_FALSE(fs::exists(destination / Utf8ToWide(names[0])));
+    EXPECT_FALSE(fs::exists(destination / Utf8ToWide(names[1])));
+    std::ifstream committed(destination / Utf8ToWide(names[2]), std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(committed), {}), data[2]);
+    EXPECT_EQ(ui.CountMatching("SOURCE_DELETED_SKIP", "before.txt", "phase=before_transfer"), size_t(1));
+    EXPECT_EQ(ui.CountMatching("SOURCE_DELETED_SKIP", names[1], "phase=partial_transfer"), size_t(1));
+    EXPECT_EQ(ui.CountMatching("WAITING_STABLE", "", ""), size_t(0));
+    REQUIRE_TRUE(WaitFor([&] {
+        const auto progress = server.GetProgress();
+        return progress.skipped == 2 && progress.updated == 1 && progress.failed == 0 && progress.pending == 0;
+    }, 5000));
+    EXPECT_EQ(server.ClientListDetails().size(), size_t(1));
+}
+
+TEST(source_deleted_live_client_continues_after_delete_pending) {
+    wchar_t temp[MAX_PATH]{}, longTemp[MAX_PATH]{};
+    REQUIRE_TRUE(GetTempPathW(MAX_PATH, temp) > 0);
+    REQUIRE_TRUE(GetLongPathNameW(temp, longTemp, MAX_PATH) > 0);
+    const auto base = fs::path(longTemp) / (L"fs_rm_" + std::to_wstring(GetCurrentProcessId()) +
+        L"_" + std::to_wstring(GetTickCount64()));
+    struct Cleanup {
+        fs::path directory;
+        ~Cleanup() { std::error_code ignored; fs::remove_all(directory, ignored); }
+    } cleanup{base};
+    const auto source = base / L"src", storage = base / L"dst";
+    REQUIRE_TRUE(fs::create_directories(source));
+    REQUIRE_TRUE(fs::create_directories(storage));
+    REQUIRE_TRUE(fs::create_directories(base / L"logs"));
+
+    constexpr uint64_t size = 8 * 1024 * 1024;
+    const auto removed = source / L"remove-while-sending.txt";
+    {
+        std::ofstream file(removed, std::ios::binary);
+        file << "confirmed deleted during transfer";
+        file.seekp(size - 1);
+        file.put('!');
+        file.close();
+        REQUIRE_TRUE(file.good());
+        fs::last_write_time(removed, fs::file_time_type::clock::now() - std::chrono::minutes(1));
+    }
+
+    ServerEngine::Config config;
+    config.port = FreeLoopbackPort();
+    REQUIRE_TRUE(config.port != 0);
+    config.token = "source-deleted-live";
+    config.serverRootUtf16 = storage.wstring();
+    config.extFilterSpec = "*.txt";
+    config.maxActiveTransfers = 1;
+    config.inboundBytesPerSecond = 1024 * 1024;
+    config.adaptiveServerFlow = false;
+    config.sched.mode = SchedMode::Window;
+    config.sched.windowStartMin = config.sched.windowEndMin = 0;
+    config.verificationOptionsFromDialog = true;
+    config.fastUnchangedEnabled = false;
+    RecordingUi ui;
+    ServerEngine server(config, &ui);
+    REQUIRE_TRUE(server.Start());
+    ClientEngine::Config clientConfig;
+    clientConfig.port = config.port;
+    clientConfig.token = config.token;
+    clientConfig.serverIp = "127.0.0.1";
+    clientConfig.watchRootUtf16 = source.wstring();
+    clientConfig.queueDirectory = (base / L"wal").wstring();
+    clientConfig.logDirectory = (base / L"logs").wstring();
+    ClientEngine client(clientConfig, &ui);
+    REQUIRE_TRUE(client.Start());
+    const auto stageRoot = storage / L".fsync_state" / L"transfer_stage";
+    fs::path removedStage;
+    const bool partial = WaitFor([&] {
+        if (!fs::is_directory(stageRoot)) return false;
+        for (const auto& entry : fs::recursive_directory_iterator(stageRoot)) {
+            std::error_code error;
+            if (entry.path().extension() != L".tmp") continue;
+            const auto written = entry.file_size(error);
+            if (!error && written > 0 && written < size) {
+                removedStage = entry.path();
+                return true;
+            }
+        }
+        return false;
+    }, 10000);
+    if (!partial) ui.DumpLogTail();
+    REQUIRE_TRUE(partial);
+    REQUIRE_TRUE(DeleteFileW(removed.c_str()));
+    const auto following = source / L"continue.txt";
+    {
+        std::ofstream file(following, std::ios::binary);
+        file << "continue after deletion";
+        file.close();
+        REQUIRE_TRUE(file.good());
+        fs::last_write_time(following, fs::file_time_type::clock::now() - std::chrono::minutes(1));
+    }
+    std::wstring relative;
+    REQUIRE_TRUE(server_data_layout::DataRelative(clientConfig.serverIp, source.wstring(), relative));
+    const auto destination = storage / relative;
+    const bool finished = WaitFor([&] {
+        const auto progress = server.GetProgress();
+        return progress.skipped == 1 && progress.updated == 1 && progress.failed == 0 &&
+            progress.pending == 0 && client.GetQueueStatus().wal == 0;
+    }, 15000);
+    if (!finished) ui.DumpLogTail();
+    REQUIRE_TRUE(finished);
+    EXPECT_FALSE(fs::exists(removed));
+    EXPECT_FALSE(fs::exists(removedStage));
+    EXPECT_FALSE(fs::exists(destination / removed.filename()));
+    std::ifstream committed(destination / following.filename(), std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(committed), {}), std::string("continue after deletion"));
+    EXPECT_EQ(ui.CountMatching("SOURCE_DELETED_SKIP", "remove-while-sending.txt", "phase=partial_transfer"), size_t(1));
+    EXPECT_EQ(ui.CountMatching("WAITING_STABLE", "remove-while-sending.txt", ""), size_t(0));
+    EXPECT_EQ(ui.CountMatching("RECONNECT:", "", ""), size_t(0));
+    EXPECT_EQ(server.ClientListDetails().size(), size_t(1));
+}
+
+TEST(copy_exit_rejects_missing_invalid_and_mismatched_authorization) {
+    exe_copy::Record request;
+    request.kind = exe_copy::Kind::Request;
+    request.boot.front() = 1;
+    request.job.front() = 2;
+    request.root.front() = 3;
+    exit_authorization::AuthorizedRequest payload{};
+    REQUIRE_TRUE(exit_authorization::Encode(request, "sync-token", payload));
+    exe_copy::Record decoded;
+    REQUIRE_TRUE(exit_authorization::Decode(payload.data(), payload.size(), "sync-token", decoded));
+    EXPECT_TRUE(exe_copy::SameRecord(request, decoded));
+    EXPECT_FALSE(exit_authorization::Decode(payload.data(), payload.size(), "wrong-token", decoded));
+    EXPECT_FALSE(exit_authorization::Decode(payload.data(), exe_copy::Wire{}.size(), "sync-token", decoded));
+    for (const auto index : {size_t(16), size_t(48), size_t(64), payload.size()-1}) {
+        auto altered = payload;
+        altered[index] ^= 0x01;
+        EXPECT_FALSE(exit_authorization::Decode(altered.data(), altered.size(), "sync-token", decoded));
+    }
+    EXPECT_FALSE(exit_authorization::CheckPassword(L""));
+    EXPECT_FALSE(exit_authorization::CheckPassword(L"incorrect"));
+}
+
+TEST(log_file_has_one_windows_line_per_dialog_record) {
+    wchar_t temp[MAX_PATH]{};
+    REQUIRE_TRUE(GetTempPathW(MAX_PATH, temp) > 0);
+    const auto path = fs::path(temp) /
+        (L"log-display-" + std::to_wstring(GetCurrentProcessId()) +
+         L"-" + std::to_wstring(GetTickCount64()) + L".log");
+    Logger logger;
+    REQUIRE_TRUE(logger.Open(path.wstring(), true));
+    std::vector<std::string> dialog;
+    logger.SetSink([](void* captured, LogLevel, const std::string& line) {
+        static_cast<std::vector<std::string>*>(captured)->push_back(line);
+    }, &dialog);
+    logger.Log(LogLevel::Info, u8"\u0110\u1ed3ng b\u1ed9\r\nđã xong");
+    logger.Log(LogLevel::Warn, "Path\tunavailable\n");
+    std::vector<uint8_t> bytes;
+    REQUIRE_TRUE(logger.Snapshot(bytes));
+    REQUIRE_EQ(dialog.size(), size_t(2));
+    EXPECT_TRUE(dialog[0].find(u8"\u0110\u1ed3ng b\u1ed9 đã xong") != std::string::npos);
+    EXPECT_TRUE(dialog[1].find("Path unavailable") != std::string::npos);
+    EXPECT_TRUE(dialog[0].find_first_of("\r\n\t") == std::string::npos);
+    EXPECT_TRUE(dialog[1].find_first_of("\r\n\t") == std::string::npos);
+    EXPECT_EQ(std::string(bytes.begin(), bytes.end()),
+        std::string("\xef\xbb\xbf") + dialog[0] + "\r\n" + dialog[1] + "\r\n");
+    logger.Close();
+    std::error_code ignored;
+    fs::remove(path, ignored);
+}
+
+TEST(copy_exit_authorization_reaches_only_the_requested_client) {
+    wchar_t temp[MAX_PATH]{};
+    REQUIRE_TRUE(GetTempPathW(MAX_PATH, temp) > 0);
+    const auto base = fs::path(temp) /
+        (L"exit_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64()));
+    const auto watch = base / L"src";
+    const auto root = base / L"dst";
+    std::error_code ec;
+    REQUIRE_TRUE(fs::create_directories(watch, ec) && !ec);
+    REQUIRE_TRUE(fs::create_directories(root, ec) && !ec);
+    ServerEngine::Config sc;
+    sc.port = FreeLoopbackPort();
+    REQUIRE_TRUE(sc.port != 0);
+    sc.token = "copy-exit-loopback";
+    sc.serverRootUtf16 = root.wstring();
+    sc.extFilterSpec = "*";
+    sc.sched.mode = SchedMode::Window;
+    sc.sched.windowStartMin = sc.sched.windowEndMin = 0;
+    ClientEngine::Config cc;
+    cc.port = sc.port;
+    cc.serverIp = "127.0.0.1";
+    cc.token = sc.token;
+    cc.watchRootUtf16 = watch.wstring();
+    exe_copy::Record request;
+    request.kind = exe_copy::Kind::Request;
+    request.root[0] = 1;
+    request.boot[0] = 2;
+    request.job[0] = 3;
+    class ExitUi final : public RecordingUi {
+    public:
+        exe_copy::Record expected;
+        std::atomic<bool> authorized{false};
+        void OnClientExitForCopy(const exe_copy::Record& observed) override {
+            authorized.store(exe_copy::SameRecord(expected, observed));
+        }
+    } ui;
+    ui.expected = request;
+    ServerEngine server(sc, &ui);
+    REQUIRE_TRUE(server.Start());
+    ClientEngine client(cc, &ui);
+    REQUIRE_TRUE(client.Start());
+    REQUIRE_TRUE(WaitFor([&] {
+        const auto hosts = server.ClientListDetails();
+        return hosts.size() == 1 && hosts.front().syncState == HostSyncState::Done;
+    }, 20000));
+    const auto target = server.ClientListDetails().front();
+    std::string error;
+    EXPECT_FALSE(server.RequestClientExitForCopy(target.hostKey, target.ip, "different-watch-root", request, error));
+    REQUIRE_TRUE(server.RequestClientExitForCopy(target.hostKey, target.ip, target.watchRoot, request, error));
+    EXPECT_TRUE(WaitFor([&] { return ui.authorized.load(); }, 5000));
+    client.Stop();
+    server.Stop();
+    fs::remove_all(base, ec);
+}
+
+TEST(copy_exit_refuses_managed_source_without_interrupting_its_session) {
+    wchar_t temp[MAX_PATH]{};
+    REQUIRE_TRUE(GetTempPathW(MAX_PATH, temp) > 0);
+    const auto base = fs::path(temp) / (L"managed_" + std::to_wstring(GetCurrentProcessId()) +
+        L"_" + std::to_wstring(GetTickCount64()));
+    const auto watch = base / L"watch";
+    const auto root = base / L"dst";
+    std::error_code ec;
+    REQUIRE_TRUE(fs::create_directories(watch, ec) && !ec);
+    REQUIRE_TRUE(fs::create_directories(root, ec) && !ec);
+    ServerEngine::Config sc;
+    sc.port = FreeLoopbackPort();
+    REQUIRE_TRUE(sc.port != 0);
+    sc.token = "managed-source-loopback";
+    sc.serverRootUtf16 = root.wstring();
+    sc.extFilterSpec = "*";
+    sc.sched.mode = SchedMode::Window;
+    sc.sched.windowStartMin = sc.sched.windowEndMin = 0;
+    ClientEngine::Config cc;
+    cc.port = sc.port;
+    cc.serverIp = "127.0.0.1";
+    cc.token = sc.token;
+    cc.watchRootUtf16 = watch.wstring();
+    cc.centralManaged = true;
+    RecordingUi ui;
+    ServerEngine server(sc, &ui);
+    REQUIRE_TRUE(server.Start());
+    ClientEngine client(cc, &ui);
+    REQUIRE_TRUE(client.Start());
+    REQUIRE_TRUE(WaitFor([&] {
+        const auto hosts = server.ClientListDetails();
+        return hosts.size() == 1 && hosts.front().syncState == HostSyncState::Done;
+    }, 20000));
+    const auto target = server.ClientListDetails().front();
+    EXPECT_TRUE(target.centralManaged);
+    exe_copy::Record request;
+    request.kind = exe_copy::Kind::Request;
+    request.root[0] = 1;
+    request.boot[0] = 2;
+    request.job[0] = 3;
+    std::string error;
+    EXPECT_FALSE(server.RequestClientExitForCopy(target.hostKey, target.ip, target.watchRoot, request, error));
+    EXPECT_TRUE(error.find("CENTRAL_SERVICE_UPDATE_REQUIRED") != std::string::npos);
+    EXPECT_TRUE(client.IsRunning());
+    EXPECT_EQ(server.ClientListDetails().size(), size_t(1));
+    client.Stop();
+    server.Stop();
+    fs::remove_all(base, ec);
 }

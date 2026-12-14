@@ -22,8 +22,8 @@
 #define IDC_STATIC_PROGRESS_DETAIL       1025
 
 // V8.6 Server file filter preset controls (no protocol changes)
-#define IDC_CHECK_FILTER_XML            1030
-#define IDC_CHECK_FILTER_JSON           1031
+#define IDC_CHECK_FILTER_TXT            1030
+#define IDC_CHECK_FILTER_CSV           1031
 #define IDC_CHECK_FILTER_RAW            1032
 #define IDC_CHECK_FILTER_INI            1033
 #define IDC_CHECK_FILTER_RTF            1034
@@ -61,11 +61,20 @@
 #define IDC_SHOW_TOKEN                   1071
 #define IDC_COPY_TITLE                   1072
 
+#define IDC_CHECK_FOLDER_FILTER         1073
+#define IDC_EDIT_FOLDER_FILTER          1074
+#define IDC_CHECK_EXCLUDE_FOLDERS       1077
+#define IDC_EDIT_EXCLUDE_FOLDERS        1078
+#define IDC_CHECK_EXCLUDE_FILES         1079
+#define IDC_EDIT_EXCLUDE_FILES          1080
+#define IDC_CHECK_CLIENTS_ALL           1075
+#define IDC_BTN_CLIENTS_EXPORT          1076
+
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
 #define _APS_NEXT_RESOURCE_VALUE        131
 #define _APS_NEXT_COMMAND_VALUE         32771
-#define _APS_NEXT_CONTROL_VALUE         1073
+#define _APS_NEXT_CONTROL_VALUE         1081
 #define _APS_NEXT_SYMED_VALUE           101
 #endif
 #endif

@@ -44,8 +44,9 @@ struct HostFileProgress {
     uint64_t copied = 0;
     bool known = false;
     bool partial = false;
+    uint64_t updated = 0; // committed file transfers, excluding unchanged confirmations
     static HostFileProgress From(const TransferProgress& p, bool complete) {
-        return {p.Total(), p.completed, true, !complete};
+        return {p.Total(), p.completed, true, !complete, p.updated};
     }
     std::string Label() const {
         if (!known) return "--/--";
@@ -65,5 +66,10 @@ struct ClientConnectionInfo {
     HostFileProgress files{};
     QueueInfo queue{};
     client_health::Snapshot health{};
+    bool centralManaged = false;
+};
+struct ClientDisconnectInfo {
+    ClientConnectionInfo client;
+    uint64_t wallSeconds = 0;
 };
 }

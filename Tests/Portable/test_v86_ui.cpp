@@ -20,16 +20,16 @@ int main() {
     assert(!disabled.extensionOptionsEnabled && !disabled.customEditorEnabled);
     std::string out, err;
     assert(ui_filter::Compose(all,out,err) && out=="*");
-    auto specific=ui_filter::Parse("*.XML,*.JSON,*.raw,.ini,*.RTF,*.log");
-    assert(specific.xml && specific.json && specific.raw && specific.ini && specific.rtf && specific.other);
+    auto specific=ui_filter::Parse("*.TXT,*.CSV,*.raw,.ini,*.RTF,*.log");
+    assert(specific.txt && specific.csv && specific.raw && specific.ini && specific.rtf && specific.other);
     assert(ui_filter::Compose(specific,out,err) &&
-           out=="*.xml,*.json,*.raw,*.ini,*.rtf,*.log");
+           out=="*.txt,*.csv,*.raw,*.ini,*.rtf,*.log");
     // ALL wins over any checked (disabled) extension option; choices survive toggle.
     const auto original = specific;
     specific.all = true;
     assert(ui_filter::Compose(specific,out,err) && out=="*");
     const auto restored = ui_filter::DisplaySelection(specific, original);
-    assert(restored.xml && restored.json && restored.raw && restored.ini && restored.rtf);
+    assert(restored.txt && restored.csv && restored.raw && restored.ini && restored.rtf);
     assert(restored.other && restored.custom=="*.log");
     specific.all=false; specific.other=true; specific.custom="";
     assert(!ui_filter::Compose(specific,out,err));

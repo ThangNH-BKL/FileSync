@@ -16,7 +16,7 @@ checks={
  'stable spool namespace and displayed source': 'Utf8ToWide(ipFolder)/Utf8ToWide(bindingName)' in s and 'clientWatchRoot_ = WideToUtf8(boundWatchRoot)' in s,
  'admin keys use case canonicalization, history intact': 'CanonicalKey' in r('Common/HostKeyPolicy.h') and 'PausedHostKeysV1' in u and 'HiddenHostHistoryV1' in u,
  'tree and retention still consume single registry, no invented route on corruption': 'layout_v8614' in u and 'layout_v8614' in t and 'if(physicalRoot.empty() || !fsyn::ui_client_tree::HasClientDrivePath(visible)) return;' in u and 'OverlapsPath(previous,expected)' in t,
- 'protocol 13 and .log/report wiring': 'kVersion      = 13' in r('Common/Protocol.h') and 'ack.skipLogFiles = params_.filter.SkipLog() ? 1 : 0;' in s and 'JoinPath(metadataRoot_,L"client_conn.completed.log")' in s,
+ 'protocol 13 and .log/report wiring': 'kVersion      = 14' in r('Common/Protocol.h') and 'ack.skipLogFiles = params_.filter.SkipLog() ? 1 : 0;' in s and 'JoinPath(metadataRoot_,L"client_conn.completed.log")' in s,
  'actual Windows tests included in preexisting Tests project': 'v8630_four_sources_preserve_legacy_binding_and_data' in r('Tests/test_v8616_binding.cpp') and 'v8630_loopback_four_sources_same_pc_pause_and_reconnect' in r('Tests/test_loopback.cpp') and 'test_v8616_binding.cpp' in r('Tests/Tests.vcxproj') and 'test_loopback.cpp' in r('Tests/Tests.vcxproj'),
 }
 for k,v in checks.items():

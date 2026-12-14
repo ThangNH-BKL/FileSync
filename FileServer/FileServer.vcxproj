@@ -99,6 +99,7 @@
     <ClInclude Include="..\Common\ExeCopyPolicy.h" />
     <ClInclude Include="..\Common\ExeCopyWin.h" />
     <ClInclude Include="ServerDialogLayout.h" />
+    <ClInclude Include="ClientCsvExport.h" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="..\Common\DashboardAppearance.h" />
     <ClInclude Include="..\Common\DialogActivityLog.h" />

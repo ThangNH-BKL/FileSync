@@ -20,7 +20,7 @@ checks={
  'GUI only offers a separate root after explicit consent': 'RootState::Legacy' in ui and 'Safe ServerRoot recovery' in ui and 'MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2' in ui,
  'No prompt or switch during automatic startup': 'if(autoLaunch)' in ui and 'Legacy ServerRoot' in ui,
  'Sibling candidate never nested in old root': 'server_root_suggestion::FirstUnused' in ui,
- 'Protocol v10 (explicit retention ACK)': 'kVersion      = 13' in protocol,
+ 'Protocol v10 (explicit retention ACK)': 'kVersion      = 14' in protocol,
  'Original Safe Deferred Sync retained': 'ProcessSourceRetries(fc)' in old_client,
  'Original data and metadata mapping retained': 'DataRelative(ip,watchRoot,relative)' in binding and 'mirroredMetadataRoot=(base/L".fsync_state"/relative)' in binding,
  'Windows actual-root tests added': 'test_v8615_serverroot.cpp' in r('Tests/Tests.vcxproj'),

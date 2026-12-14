@@ -74,19 +74,23 @@ public:
         return Acquire(key, displayName, false);
     }
 
-    bool AcquireOrShow(const std::wstring& key, const wchar_t* displayName) {
-        return Acquire(key, displayName, true);
+    bool AcquireOrShow(const std::wstring& key, const wchar_t* displayName,
+                       bool showAcrossElevation = false) {
+        return Acquire(key, displayName, true, showAcrossElevation);
     }
 
 private:
-    bool Acquire(const std::wstring& key, const wchar_t* displayName, bool showExisting) {
+    bool Acquire(const std::wstring& key, const wchar_t* displayName, bool showExisting,
+                 bool showAcrossElevation = false) {
         key_=key;
         mutexName_=L"Global\\"+key;
         // The window property has the same key as the named mutex; its value
         // stores the owner PID. Verify it with GetWindowThreadProcessId.
         propertyName_=key;
         if (TryAcquire()) return true;
-        if (::GetLastError()!=ERROR_ALREADY_EXISTS) {
+        const DWORD acquireError = ::GetLastError();
+        if (acquireError != ERROR_ALREADY_EXISTS &&
+            !(showAcrossElevation && acquireError == ERROR_ACCESS_DENIED)) {
             ::MessageBoxW(nullptr,L"Cannot acquire FileSync's single-instance mutex. Check permissions.",
                            displayName,MB_OK|MB_ICONERROR);
             return false;

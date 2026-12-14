@@ -1,0 +1,39 @@
+#pragma once
+#include <windows.h>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace fsyn { enum class ConnStateUi; }
+
+namespace fsyn::client_service {
+inline constexpr wchar_t Name[] = L"FileSyncClient";
+inline constexpr wchar_t WorkerPrefix[] = L"FileSyncClient_";
+inline constexpr size_t MaxSources = 64;
+inline constexpr size_t MaxSourcePath = 4095;
+
+struct SourceStatus {
+    std::wstring id;
+    std::wstring watchRoot;
+    ConnStateUi state{};
+    DWORD error = ERROR_SUCCESS;
+    bool enabled = false;
+    bool running = false;
+    std::wstring serverIp;
+    uint16_t port = 0;
+};
+
+DWORD RunDispatcher(std::wstring_view sourceId = {});
+std::wstring LocalDirectory(std::wstring directory);
+bool OwnsDirectory(const std::wstring& directory);
+bool CopyBlocksController(const std::wstring& directory);
+DWORD Query(SERVICE_STATUS_PROCESS& status);
+DWORD Start();
+DWORD RequestExit(std::wstring_view password);
+DWORD ListSources(std::vector<SourceStatus>& sources);
+// Refresh reads only administrator-owned published HKLM source keys.
+DWORD RefreshSources();
+DWORD RequestStop(std::wstring_view password, const std::vector<std::wstring>& ids);
+DWORD RequestStart(std::wstring_view password, const std::vector<std::wstring>& ids);
+}

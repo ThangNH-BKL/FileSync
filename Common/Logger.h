@@ -38,6 +38,7 @@ public:
     void SetSink(Sink sink, void* ctx) { sink_ = sink; sinkCtx_ = ctx; }
 
 private:
+    bool OpenFile_();
     void RotateIfNeeded_();
     void WriteLine_(LogLevel lv, const std::string& msg);
 

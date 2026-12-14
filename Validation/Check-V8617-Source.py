@@ -21,7 +21,7 @@ checks={
 'Takeover bounded and informed': '::WaitForSingleObject(process,5000)' in instance and 'L" it will be forcibly terminated' in instance,
 'Server replacement and Client reopen show the window': 'ServerGuard().WasReplacement()) ShowMainWindow();' in server and 'ON_REGISTERED_MESSAGE(WM_INSTANCE_OPEN, &CFClientDlg::OnInstanceOpen)' in client and 'if (!exiting_) ShowMainWindow();' in client,
 'No data deletion in root preflight': 'remove_all(' not in binding and 'DeleteFileW(' not in binding,
-'TCP protocol v10 (explicit retention ACK)': 'kVersion      = 13' in r('Common/Protocol.h'),
+'TCP protocol v10 (explicit retention ACK)': 'kVersion      = 14' in r('Common/Protocol.h'),
 }
 for name,passed in checks.items():
     if not passed: raise AssertionError('FAIL '+name)

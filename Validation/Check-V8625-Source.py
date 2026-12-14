@@ -22,7 +22,7 @@ assert 'comparisonReport_.Begin(params_.comparisonLogEnabled,params_.fastUnchang
 assert 'ReportComparison(publishedSyncState_,true,publishedFileInventoryComplete_);' in s
 assert 'ReportComparison(state,false,snapshotComplete_ && !buffered && !uiDrainingEvents_);' in s
 assert 'if(!params_.comparisonLogEnabled)return;' in s
-assert 'kVersion      = 13' in r('Common/Protocol.h')
+assert 'kVersion      = 14' in r('Common/Protocol.h')
 # Resource geometry: all first-row controls stay within the unchanged dialog,
 # and do not intersect one another. Runtime font rendering still needs MFC QA.
 first=rc[rc.index('BEGIN'):rc.index('    LTEXT           "Root:"')]

@@ -2,6 +2,7 @@
 // Server-local retention. Never enumerate arbitrary ServerRoot content as data.
 // A valid durable V8614 binding is the sole authority for a managed data root.
 #include "RetentionPolicy.h"
+#include "VersionedFileNames.h"
 #include "ServerLayoutBinding.h"
 #include "FileIo.h"
 #include "Logger.h"
@@ -204,7 +205,7 @@ private:
                 if(pin) Walk(path,ip,depth+1,sourceRoot); else ++stats_.skipped;
                 continue;
             }
-            if(!CandidateAttributes(fd.dwFileAttributes) ||
+            if(IsClientDeletedFileName(name) || !CandidateAttributes(fd.dwFileAttributes) ||
                !Expired(Ticks(fd.ftCreationTime),Ticks(fd.ftLastWriteTime),now_)) continue;
             std::uint64_t bytes=0;
             switch(DeleteExpired(path,ip,now_,stop_,bytes,[&]{

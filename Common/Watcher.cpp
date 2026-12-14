@@ -101,7 +101,6 @@ DWORD Watcher::WatchDirectory(HANDLE directory, bool& recovering) {
 
     DWORD error = arm();
     if (error != ERROR_SUCCESS) return error;
-    monitoring_.store(true);
     const bool resumed = std::exchange(recovering, false);
     try {
         if (resumed && log_)
@@ -110,6 +109,7 @@ DWORD Watcher::WatchDirectory(HANDLE directory, bool& recovering) {
         // directory. Signal only after the notification request is armed.
         if ((resumed || onRecovery_) && WaitForSingleObject(stopEvent_, 0) == WAIT_TIMEOUT)
             RequestRecovery();
+        monitoring_.store(true);
 
         const HANDLE waits[] = { stopEvent_, ovEvent_ };
         while (true) {
@@ -137,6 +137,7 @@ DWORD Watcher::WatchDirectory(HANDLE directory, bool& recovering) {
                 break;
             }
             FlushMatured();
+            hasPending_.store(!pending_.empty());
         }
     } catch (...) {
         error = ERROR_UNHANDLED_EXCEPTION;
@@ -230,7 +231,17 @@ void Watcher::AddPending(const std::string& relPath, FileAction action,
            (action==FileAction::Created || action==FileAction::Renamed)) QueueDirectoryContents(full);
         return;
     }
-    if(action==FileAction::Deleted) {pending_.erase(msg.relPath);return;}
+    if (action == FileAction::Deleted) {
+        const auto pending = pending_.find(msg.relPath);
+        if (pending != pending_.end()) {
+            // A file can disappear before the debounce window completes.
+            // Let the worker report that observed file if it is now missing.
+            if (onEvent_) onEvent_(pending->second.msg);
+            pending_.erase(pending);
+        }
+        if (onEvent_) onEvent_(msg);
+        return;
+    }
     uint64_t sz = 0;
     int64_t  mt = 0;
     if (StatFile(full, sz, mt)) {
@@ -239,6 +250,7 @@ void Watcher::AddPending(const std::string& relPath, FileAction action,
     }
 
     if(pending_.size()>=10000 && pending_.find(msg.relPath)==pending_.end()){RequestRecovery();return;}
+    hasPending_.store(true);
     auto& slot = pending_[msg.relPath];
     if(slot.firstChange==std::chrono::steady_clock::time_point{})slot.firstChange=std::chrono::steady_clock::now();
     slot.msg        = msg;

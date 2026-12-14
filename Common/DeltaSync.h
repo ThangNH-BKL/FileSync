@@ -15,6 +15,7 @@ class IBlockReader {
 public:
     virtual ~IBlockReader() = default;
     virtual uint64_t Size() const = 0;
+    virtual bool TrySize(uint64_t& out) const { out = Size(); return true; }
     // Đọc tối đa `len` byte tại offset; trả số byte đọc được ((uint64_t)-1 = lỗi).
     virtual uint64_t ReadAt(uint64_t offset, void* buf, uint32_t len) = 0;
 };
@@ -22,9 +23,10 @@ public:
 // Impl dùng FileIo
 class FileBlockReader : public IBlockReader {
 public:
-    explicit FileBlockReader(const std::wstring& path);
+    explicit FileBlockReader(const std::wstring& path, bool shareChanges = true);
     ~FileBlockReader() override;
     uint64_t Size() const override;
+    bool TrySize(uint64_t& out) const override;
     uint64_t ReadAt(uint64_t offset, void* buf, uint32_t len) override;
 
 private:

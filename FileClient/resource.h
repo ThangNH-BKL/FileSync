@@ -15,12 +15,27 @@
 #define IDC_STATIC_TITLE                 1011
 #define IDC_STATIC_LOG_HEADER            1012
 #define IDC_SHOW_TOKEN                   1013
+#define IDC_EXIT_PASSWORD               1017
+#define IDD_EXIT_PASSWORD                131
+#define IDD_CLIENT_SERVICE               132
+#define IDC_SERVICE_EXIT                 1018
+#define IDD_SERVICE_INSTALL              133
+#define IDC_INSTALL_SERVER               1019
+#define IDC_INSTALL_PORT                 1020
+#define IDC_INSTALL_ROOT                 1021
+#define IDC_INSTALL_TOKEN                1022
+#define IDC_INSTALL_IMPORT               1023
+#define IDC_EXIT_PASSWORD_MESSAGE        1024
+#define IDC_SERVICE_SOURCES              1025
+#define IDC_SERVICE_SELECT_ALL           1026
+#define IDC_SERVICE_START_SELECTED       1027
+#define IDC_SERVICE_STOP_SELECTED        1028
 
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
-#define _APS_NEXT_RESOURCE_VALUE        131
+#define _APS_NEXT_RESOURCE_VALUE        134
 #define _APS_NEXT_COMMAND_VALUE         32771
-#define _APS_NEXT_CONTROL_VALUE         1017
+#define _APS_NEXT_CONTROL_VALUE         1029
 #define _APS_NEXT_SYMED_VALUE           101
 #endif
 #endif

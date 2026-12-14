@@ -7,6 +7,8 @@
 #include "DialogActivityLog.h"
 #include "ClientEngine.h"
 #include "ClientCopyGuard.h"
+#include "ClientService.h"
+#include <functional>
 #include <memory>
 #include <string>
 #include <deque>
@@ -16,6 +18,8 @@
 class CFClientDlg : public CDialogEx, public fsyn::IUiCallbacks {
 public:
     CFClientDlg(CWnd* pParent = nullptr);
+    CFClientDlg(CWnd* parent, fsyn::client_service::SourceStatus source,
+        std::function<fsyn::client_service::SourceStatus()> status, std::function<void(bool)> action);
     virtual ~CFClientDlg();
     enum { IDD = IDD_FILECLIENT_DIALOG };
 
@@ -62,6 +66,7 @@ private:
     void FinishExit();
     bool CompleteExitForCopy();
     fsyn::exe_copy::ClientCopyGuard copyGuard_;
+    bool exitPasswordOpen_ = false;
     bool copyExit_=false;
     bool lastStopHealthy_=true;
     NOTIFYICONDATAW trayIcon_{};
@@ -75,6 +80,15 @@ private:
     void SaveSettings();
     void EnableConfig(bool enabled);
     void UpdateStatus(const CString& s);
+    void RefreshManagedView();
+    void ReadManagedLog();
+
+    fsyn::client_service::SourceStatus managedSource_;
+    std::function<fsyn::client_service::SourceStatus()> managedStatus_;
+    std::function<void(bool)> managedAction_;
+    std::wstring managedLogPath_;
+    BY_HANDLE_FILE_INFORMATION managedLogFile_{};
+    uint64_t managedLogOffset_ = 0;
 
     std::unique_ptr<fsyn::ClientEngine> engine_;
     std::thread stopWorker_;

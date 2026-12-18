@@ -86,9 +86,14 @@
     <ClInclude Include="ClientCopyGuard.h" />
     <ClInclude Include="ClientService.h" />
     <ClInclude Include="ServiceInstaller.h" />
+    <ClInclude Include="ManagedUpdateAgent.h" />
+    <ClInclude Include="ManagedUpdateSetup.h" />
+    <ClInclude Include="ManagedUpdateTransaction.h" />
+    <ClInclude Include="ManagedUpdateTrust.h" />
     <ClInclude Include="..\Common\ExeCopyPolicy.h" />
     <ClInclude Include="..\Common\ExeCopyWin.h" />
     <ClInclude Include="ClientServerIpPolicy.h" />
+    <ClInclude Include="ClientLaunchProfile.h" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="..\Common\DashboardAppearance.h" />
     <ClInclude Include="..\Common\DialogActivityLog.h" />
@@ -101,6 +106,10 @@
     <ClCompile Include="CFClientDlg.cpp" />
     <ClCompile Include="ClientService.cpp" />
     <ClCompile Include="ServiceInstaller.cpp" />
+    <ClCompile Include="ManagedUpdateAgent.cpp" />
+    <ClCompile Include="ManagedUpdateSetup.cpp" />
+    <ClCompile Include="ManagedUpdateTransaction.cpp" />
+    <ClCompile Include="ManagedUpdateTrust.cpp" />
     <ClCompile Include="pch.cpp"><PrecompiledHeader>Create</PrecompiledHeader></ClCompile>
   </ItemGroup>
   <ItemGroup>
@@ -115,4 +124,10 @@
     </ProjectReference>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="BuildZlineClient" AfterTargets="Build">
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(OutDir)FileClient_Zline.exe" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="CleanZlineClient" AfterTargets="Clean">
+    <Delete Files="$(OutDir)FileClient_Zline.exe" />
+  </Target>
 </Project>

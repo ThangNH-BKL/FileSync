@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "CFServerDlg.h"
 #include "SimpleExeCopyDialog.h"
 #include "ClientCsvExport.h"
@@ -46,6 +46,8 @@ static UINT WM_INSTANCE_EXIT = fsyn::win_instance::ExitMessage();
 using namespace fsyn;
 namespace {
 constexpr int kHealthColumn=5;
+constexpr wchar_t kLatestOnlyRelayIps[] = L"LatestOnlyRelayIpsV1";
+constexpr UINT kLatestOnlyRelayMenu = 5003;
 struct PathExclusionControl {
     UINT checkbox, edit;
     LPCWSTR enabledKey, namesKey, title;
@@ -100,10 +102,6 @@ CFServerDlg::CFServerDlg(CWnd* pParent)
     : CDialogEx(IDD_FILESERVER_DIALOG, pParent) {}
 
 CFServerDlg::~CFServerDlg() {
-    {
-        std::lock_guard<std::mutex> lock(copyExitDispatch_->mutex);
-        copyExitDispatch_->engine = nullptr;
-    }
     if (engine_) { engine_->Stop(); engine_.reset(); }
 }
 
@@ -225,6 +223,8 @@ BOOL CFServerDlg::OnInitDialog() {
         AfxGetApp()->GetProfileString(L"Server",L"PausedHostKeysV1",L""))));
     hiddenHistory_->Deserialize(fsyn::WideToUtf8(static_cast<LPCWSTR>(
         AfxGetApp()->GetProfileString(L"Server",L"HiddenHostHistoryV1",L""))));
+    latestOnlyRelayPolicy_->Load(fsyn::WideToUtf8(static_cast<LPCWSTR>(
+        AfxGetApp()->GetProfileString(L"Server", kLatestOnlyRelayIps, L""))));
     LoadStoredHosts();
     RefreshClientList();
     EnableConfig(true);
@@ -931,6 +931,7 @@ void CFServerDlg::BeginSchedule(bool autoLaunch) {
     cfg.excludedFiles = std::move(excluded[1]);
     cfg.maxClients = maxClients;
     cfg.hostKeyPolicy = pausedHosts_;
+    cfg.latestOnlyRelayPolicy = latestOnlyRelayPolicy_;
     cfg.maxActiveTransfers = maxTransfers;
     cfg.limitsFromDialog = true; // GUI values win over legacy FILESYNC_MAX_CLIENTS / ACTIVE_TRANSFERS
     cfg.sched.mode = fsyn::SchedMode::Window;
@@ -983,10 +984,6 @@ bool CFServerDlg::StartEngineNow() {
         UpdateStatus(L"Status: Start failed");
         AppendLog("Server failed to start; check port and server log");
         return false;
-    }
-    {
-        std::lock_guard<std::mutex> lock(copyExitDispatch_->mutex);
-        copyExitDispatch_->engine = engine_.get();
     }
     running_ = true;
     scheduleWaiting_ = false;
@@ -1042,10 +1039,6 @@ void CFServerDlg::RequestStop(bool scheduledFinish) {
     running_ = false;
     GetDlgItem(IDC_BTN_STOP)->EnableWindow(FALSE);
     UpdateStatus(scheduledFinish ? L"Status: Scheduled end (stopping...)" : L"Status: Stopping...");
-    {
-        std::lock_guard<std::mutex> lock(copyExitDispatch_->mutex);
-        copyExitDispatch_->engine = nullptr;
-    }
     auto oldEngine = std::move(engine_);
     HWND hwnd = GetSafeHwnd();
     std::thread([engine = std::move(oldEngine), hwnd]() mutable {
@@ -1474,45 +1467,24 @@ void CFServerDlg::OnBnClickedExeCopy() {
     std::vector<fsyn::exe_copy::Target> targets;
     targets.reserve(entries.size());
     size_t initialSelection = static_cast<size_t>(-1);
-    for(size_t i = 0; i < entries.size(); ++i) {
+    std::unordered_map<std::string, size_t> pcRows;
+    for (size_t i = 0; i < entries.size(); ++i) {
         const auto& entry = entries[i];
-        auto root = entry.watchRoot;
-        if(root.empty()) {
-            const auto stored = storedHostRoots_.find(fsyn::Utf8ToWide(entry.hostKey));
-            if(stored != storedHostRoots_.end()) root = fsyn::WideToUtf8(stored->second);
-        }
-        targets.push_back(fsyn::exe_copy::MakeTarget(entry.hostKey, entry.ip, root, entry.online, entry.centralManaged));
-        if(selectedRow >= 0 && i == static_cast<size_t>(selectedRow))
-            initialSelection = targets.size() - 1;
+        if (!fsyn::ui_path::IsIpv4(entry.ip)) continue;
+        const auto [row, inserted] = pcRows.emplace(entry.ip, targets.size());
+        if (inserted) targets.push_back(fsyn::exe_copy::MakeTarget(entry.ip, entry.online));
+        else targets[row->second].online = targets[row->second].online || entry.online;
+        if (selectedRow >= 0 && i == static_cast<size_t>(selectedRow)) initialSelection = row->second;
     }
-    if(targets.empty()) {
-        MessageBox(L"No known HostKeys. Connect a Client first so its full Client folder is available.",
-                   L"Client EXE Copy", MB_OK | MB_ICONINFORMATION);
+    if (targets.empty()) {
+        MessageBox(L"No Client PC addresses are available.", L"Copy Client EXE", MB_OK | MB_ICONINFORMATION);
         return;
     }
-    const auto dispatch = copyExitDispatch_;
-    fsyn::exe_copy::ExitRequester requestExit =
-        [dispatch](const fsyn::exe_copy::Target& target,
-                   const fsyn::exe_copy::Record& request, std::wstring& error) {
-            std::lock_guard<std::mutex> lock(dispatch->mutex);
-            if(!dispatch->engine) {
-                error = L"The Server connection is stopped. Start Server and connect this Client to request safe Exit.";
-                return false;
-            }
-            std::string reason;
-            const bool queued = dispatch->engine->RequestClientExitForCopy(
-                target.hostKey, target.ip, target.watchRoot, request, reason);
-            error = fsyn::Utf8ToWide(reason);
-            return queued;
-        };
-    SimpleExeCopyDialog::LiveSnapshot liveSnapshot = [dispatch] {
-        std::lock_guard<std::mutex> lock(dispatch->mutex);
-        return dispatch->engine ? dispatch->engine->ClientListDetails()
-                                : std::vector<fsyn::ClientConnectionInfo>{};
+    SimpleExeCopyDialog::LiveSnapshot liveSnapshot = [this] {
+        return engine_ ? engine_->ClientListDetails() : std::vector<fsyn::ClientConnectionInfo>{};
     };
     {
-        SimpleExeCopyDialog dialog(std::move(targets), std::move(requestExit),
-                                   std::move(liveSnapshot), initialSelection, this);
+        SimpleExeCopyDialog dialog(std::move(targets), std::move(liveSnapshot), initialSelection, this);
         struct ModalLifetime {
             SimpleExeCopyDialog** slot;
             ~ModalLifetime() { *slot = nullptr; }
@@ -1660,6 +1632,7 @@ void CFServerDlg::RefreshClientList() {
         CStringW hostLabel;
         if(!watchRoot.IsEmpty()) hostLabel.Format(L"%s | %s",static_cast<LPCWSTR>(ip),static_cast<LPCWSTR>(watchRoot));
         else hostLabel.Format(L"%s | (WatchRoot unavailable)",static_cast<LPCWSTR>(ip));
+        if (latestOnlyRelayPolicy_->IsEnabled(entry.ip)) hostLabel.Insert(0, L"[Latest only] ");
         const auto status = ClientStatusLabel(entry);
         const CStringW fileProgress=fsyn::Utf8ToWide(entry.files.Label()).c_str();
         const CStringW queueInfo=fsyn::Utf8ToWide(entry.queue.Label()).c_str();
@@ -2142,6 +2115,37 @@ void CFServerDlg::OnBnClickedHostDelete() {
     RefreshClientList();
 }
 
+void CFServerDlg::ToggleLatestOnlyRelayIp(const std::string& ip) {
+    if (exiting_ || !fsyn::ui_path::IsIpv4(ip)) return;
+    const bool enable = !latestOnlyRelayPolicy_->IsEnabled(ip);
+    const auto address = fsyn::Utf8ToWide(ip);
+    CStringW question;
+    question.Format(enable
+        ? L"Enable Keep latest only for relay IP %s?\n\n"
+          L"This applies to every Watch folder from this IP. Future verified changes replace the file at its original path."
+        : L"Disable Keep latest only for relay IP %s?\n\n"
+          L"Every Watch folder from this IP will return to standard versioning.",
+        address.c_str());
+    if (engine_) question += L"\n\nActive connections from this IP will reconnect.";
+    if (MessageBox(question, L"Keep latest only for relay IP", MB_YESNO | MB_ICONQUESTION) != IDYES || exiting_)
+        return;
+
+    // Persist first so an active session cannot apply an unsaved change.
+    fsyn::LatestOnlyRelayPolicy saved;
+    saved.Load(latestOnlyRelayPolicy_->Serialize());
+    if (!saved.SetEnabled(ip, enable)) return;
+    if (!AfxGetApp()->WriteProfileString(L"Server", kLatestOnlyRelayIps,
+            fsyn::Utf8ToWide(saved.Serialize()).c_str())) {
+        MessageBox(L"Could not save Keep latest only for this IP.", L"Relay IP settings", MB_ICONERROR);
+        return;
+    }
+    latestOnlyRelayPolicy_->SetEnabled(ip, enable);
+    if (engine_) engine_->ReconnectLatestOnlyRelayIp(ip);
+    AppendLog(std::string(enable ? "Keep latest only enabled for relay IP " :
+                                  "Keep latest only disabled for relay IP ") + ip);
+    RefreshClientList();
+}
+
 void CFServerDlg::OnRClickClients(NMHDR*,LRESULT* result) {
     *result=0;
     POINT pt{};GetCursorPos(&pt);
@@ -2152,12 +2156,18 @@ void CFServerDlg::OnRClickClients(NMHDR*,LRESULT* result) {
     listClients_.SetItemState(row,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
     const auto& entry=clientPresence_.Entries()[static_cast<size_t>(row)];
     const bool paused=pausedHosts_->IsPaused(entry.hostKey);
+    const auto ip=entry.ip;
     const auto target=fsyn::ClientPresence::Identity(entry);
     const auto menuRoot=loadedTreeRoot_;
     CMenu menu;menu.CreatePopupMenu();
     menu.AppendMenu(MF_STRING,5001,paused?L"Resume synchronization":L"Pause synchronization");
     menu.AppendMenu(MF_STRING | ((entry.online||paused)?MF_GRAYED:0),5002,
                      L"Delete OFFLINE history (keep data)");
+    menu.AppendMenu(MF_SEPARATOR);
+    const UINT relayFlags = MF_STRING |
+        (fsyn::ui_path::IsIpv4(ip) ? MF_ENABLED : MF_GRAYED) |
+        (latestOnlyRelayPolicy_->IsEnabled(ip) ? MF_CHECKED : MF_UNCHECKED);
+    menu.AppendMenu(relayFlags, kLatestOnlyRelayMenu, L"Keep latest only for this relay IP");
     clientMenuOpen_=true;
     const UINT command=menu.TrackPopupMenu(TPM_LEFTALIGN|TPM_RETURNCMD|TPM_RIGHTBUTTON,
         pt.x,pt.y,this);
@@ -2169,6 +2179,7 @@ void CFServerDlg::OnRClickClients(NMHDR*,LRESULT* result) {
     listClients_.SetItemState(current,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
     if(command==5001) OnBnClickedHostPause();
     else if(command==5002) OnBnClickedHostDelete();
+    else if(command==kLatestOnlyRelayMenu) ToggleLatestOnlyRelayIp(ip);
 }
 
 namespace {

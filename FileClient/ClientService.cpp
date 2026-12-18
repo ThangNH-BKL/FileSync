@@ -1011,4 +1011,59 @@ DWORD RequestStop(std::wstring_view password, const std::vector<std::wstring>& i
 DWORD RequestStart(std::wstring_view password, const std::vector<std::wstring>& ids) {
     return ChangeSelected(password, ids, true);
 }
+
+DWORD CheckWorkersStopped() {
+    std::vector<WorkerStatus> workers;
+    if (const auto error = ListWorkers(workers)) return error;
+    if (workers.empty()) return ERROR_SERVICE_DOES_NOT_EXIST;
+    for (const auto& worker : workers)
+        if (worker.status.dwCurrentState != SERVICE_STOPPED) return ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+    return ERROR_SUCCESS;
+}
+
+DWORD ListStoppedClientFolders(std::vector<SourceStatus>& sources) {
+    sources.clear();
+    std::vector<WorkerStatus> workers;
+    if (const auto error = ListWorkers(workers)) return error;
+    for (const auto& worker : workers) {
+        if (worker.status.dwCurrentState != SERVICE_STOPPED) continue;
+        SourceStatus source;
+        source.id = worker.id;
+        const auto key = ServicesKey + WorkerName(worker.id) + L"\\SourceDisplay";
+        source.error = RegistryString(HKEY_LOCAL_MACHINE, key.c_str(), L"WatchRoot", source.watchRoot);
+        sources.push_back(std::move(source));
+    }
+    return ERROR_SUCCESS;
+}
+
+DWORD CheckWorkerStopped(const std::wstring& id) {
+    ServiceHandle manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+    if (!manager.value) return GetLastError();
+    ServiceHandle service{OpenServiceW(manager.value, WorkerName(id).c_str(), SERVICE_QUERY_STATUS)};
+    if (!service.value) return GetLastError();
+    SERVICE_STATUS_PROCESS status{};
+    DWORD bytes = 0;
+    if (!QueryServiceStatusEx(service.value, SC_STATUS_PROCESS_INFO,
+        reinterpret_cast<BYTE*>(&status), sizeof(status), &bytes)) return GetLastError();
+    return status.dwCurrentState == SERVICE_STOPPED ? ERROR_SUCCESS : ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+}
+
+DWORD VerifyWorkerReady(std::wstring_view sourceId) {
+    if (!ValidSourceId(sourceId)) return ERROR_INVALID_PARAMETER;
+    ServiceHandle manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+    if (!manager.value) return GetLastError();
+    ServiceHandle service{OpenServiceW(manager.value, WorkerName(sourceId).c_str(), SERVICE_QUERY_STATUS)};
+    if (!service.value) return GetLastError();
+    SERVICE_STATUS_PROCESS state{};
+    DWORD bytes = 0;
+    if (!QueryServiceStatusEx(service.value, SC_STATUS_PROCESS_INFO,
+        reinterpret_cast<BYTE*>(&state), sizeof(state), &bytes)) return GetLastError();
+    if (state.dwCurrentState != SERVICE_RUNNING || !state.dwProcessId) return ERROR_SERVICE_NOT_ACTIVE;
+    std::vector<SourceStatus> rows;
+    const auto error = SendSourceCommand(state.dwProcessId, SourceCommand::List, {}, {}, &rows);
+    if (error != ERROR_SUCCESS) return error;
+    if (rows.size() != 1 || rows.front().id != sourceId) return ERROR_INVALID_DATA;
+    if (rows.front().error != ERROR_SUCCESS) return rows.front().error;
+    return !rows.front().enabled || rows.front().running ? ERROR_SUCCESS : ERROR_NOT_READY;
+}
 }

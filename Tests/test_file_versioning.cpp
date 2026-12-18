@@ -97,6 +97,45 @@ TEST(v62_all_version_metadata_is_private_and_sparse) {
     Clean(root);
 }
 
+TEST(relay_primary_replacement_disowns_old_generation) {
+    const auto root = TempRoot(L"relay_primary");
+    Clean(root);
+    const auto client = root + L"\\192.168.1.101\\ABC";
+    const auto logical = client + L"\\Data\\A.bin";
+    const auto history = NumberedFilePath(logical, 1);
+    REQUIRE_TRUE(FileIo::EnsureParentDir(logical));
+    VersionPlan plan;
+    REQUIRE_TRUE(FileVersionStore::Resolve(root, client, logical, kId0, plan));
+    REQUIRE_EQ(plan.destination, logical);
+    REQUIRE_TRUE(FileIo::WriteAll(logical, "old", 3));
+    REQUIRE_TRUE(FileVersionStore::Resolve(root, client, logical, kId1, plan));
+    REQUIRE_EQ(plan.destination, history);
+    REQUIRE_TRUE(FileIo::WriteAll(history, "history", 7));
+
+    REQUIRE_TRUE(FileVersionStore::ForgetVersionedPrimaryForRelay(root, client, logical));
+    REQUIRE_TRUE(FileVersionStore::ForgetVersionedPrimaryForRelay(root, client, logical));
+    const auto stage = client + L"\\Data\\stage.bin";
+    REQUIRE_TRUE(FileIo::WriteAll(stage, "latest", 6));
+    REQUIRE_TRUE(FileIo::AtomicReplace(stage, logical));
+
+    std::wstring archived;
+    REQUIRE_TRUE(FileVersionStore::ArchiveDeletedGeneration(root, client, logical, kId0, L"", archived));
+    EXPECT_TRUE(archived.empty());
+    std::vector<uint8_t> bytes;
+    REQUIRE_TRUE(FileIo::ReadAll(logical, bytes));
+    EXPECT_EQ(std::string(bytes.begin(), bytes.end()), std::string("latest"));
+    REQUIRE_TRUE(FileIo::ReadAll(history, bytes));
+    EXPECT_EQ(std::string(bytes.begin(), bytes.end()), std::string("history"));
+
+    std::string identity;
+    EXPECT_FALSE(FileVersionStore::ExistingPhysicalIdentity(root, client, logical, identity));
+    REQUIRE_TRUE(FileVersionStore::ExistingPhysicalIdentity(root, client, history, identity));
+    EXPECT_EQ(identity, kId1);
+    REQUIRE_TRUE(FileVersionStore::Resolve(root, client, logical, kId0, plan));
+    EXPECT_EQ(plan.destination, NumberedFilePath(logical, 2));
+    Clean(root);
+}
+
 TEST(fileio_writeall_requires_explicit_parent_creation) {
     const auto root=TempRoot(L"fileio_parent");
     Clean(root);

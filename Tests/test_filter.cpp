@@ -62,6 +62,33 @@ TEST(v8618_excludes_log_even_with_all_extensions) {
     EXPECT_FALSE(log_folder::NormalizeEvent(ev));
 }
 
+TEST(sync_excludes_folder_markers_recursively) {
+    ExtensionFilter filter;
+    filter.Parse("*");
+    REQUIRE_TRUE(filter.SetFolderSpec("Data, NG_Log"));
+    EXPECT_FALSE(filter.Accept("_MEI107922/Data/result.xml"));
+    EXPECT_FALSE(filter.Accept("Data/nested/run_mEi123/result.xml"));
+    EXPECT_FALSE(filter.Accept("NG_Log\\.Collector\\result.xml"));
+    EXPECT_FALSE(filter.Accept("Data/cache.collector.old/result.xml"));
+    EXPECT_TRUE(filter.Accept("Data/result_ME.xml"));
+    EXPECT_TRUE(filter.Accept("NG_Log/result.collector.xml"));
+    EXPECT_TRUE(filter.Accept("Data/collector/result.xml"));
+    EXPECT_TRUE(log_folder::ExcludedSyncDirectory(L"Data\\run_MeI123"));
+    EXPECT_TRUE(log_folder::ExcludedSyncDirectory(L"test.COLLECTor.old"));
+    EXPECT_FALSE(log_folder::ExcludedSyncDirectory(L"Data\\collector"));
+
+    FileEventMsg move{};
+    move.action = FileAction::Renamed;
+    move.relPath = "Data/session.collector/result.xml";
+    move.newRelPath = "Data/result.xml";
+    REQUIRE_TRUE(log_folder::NormalizeEvent(move));
+    EXPECT_EQ(move.action, FileAction::Created);
+    EXPECT_EQ(move.relPath, std::string("Data/result.xml"));
+    move.action = FileAction::Renamed;
+    move.newRelPath = "Data/_MEI123/result.xml";
+    EXPECT_FALSE(log_folder::NormalizeEvent(move));
+}
+
 TEST(v8629_skip_log_checkbox_policy_and_ack) {
     ExtensionFilter f; f.Parse("*");
     EXPECT_TRUE(f.Accept("outside.LOG"));
@@ -130,6 +157,8 @@ TEST(named_exclusions_use_exact_folder_components_and_file_names) {
     ExtensionFilter filter;
     filter.Parse("*.txt");
     REQUIRE_TRUE(filter.SetExclusionSpecs(u8"cache, \u1ea2nh", "draft.txt; export.txt"));
+    EXPECT_TRUE(filter.IsExcludedFolderName(L"CaChE"));
+    EXPECT_FALSE(filter.IsExcludedFolderName(L"CacheBackup"));
     EXPECT_FALSE(filter.Accept("parent\\CaChE\\nested\\good.txt"));
     EXPECT_FALSE(filter.Accept(u8"parent/\u1ea3NH/good.txt"));
     EXPECT_FALSE(filter.Accept("Draft.TXT"));

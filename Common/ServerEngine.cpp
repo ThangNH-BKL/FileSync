@@ -386,11 +386,11 @@ void ServerEngine::AdmitSocket(SOCKET client,const sockaddr_in& peer) {
         p.fastUnchangedEnabled = verificationOptions_.fast;
         p.comparisonLogEnabled = verificationOptions_.stats;
 
-        auto session = std::make_unique<ClientSession>(std::move(p), ui_, log_.get());
-        session->Start();
-
         {
             std::lock_guard<std::mutex> g(sessionsMu_);
+            p.latestOnlyRelay = cfg_.latestOnlyRelayPolicy && cfg_.latestOnlyRelayPolicy->IsEnabled(p.peerIp);
+            auto session = std::make_unique<ClientSession>(std::move(p), ui_, log_.get());
+            session->Start();
             sessions_.push_back(std::move(session));
         }
 }
@@ -442,6 +442,15 @@ std::vector<ClientConnectionInfo> ServerEngine::ClientListDetails() const {
         }
     }
     return out;
+}
+
+void ServerEngine::ReconnectLatestOnlyRelayIp(const std::string& ip) {
+    std::lock_guard<std::mutex> lock(sessionsMu_);
+    const bool latestOnly = cfg_.latestOnlyRelayPolicy && cfg_.latestOnlyRelayPolicy->IsEnabled(ip);
+    for (const auto& session : sessions_) {
+        if (session->IsAlive() && session->PeerIp() == ip && session->UsesLatestOnlyRelay() != latestOnly)
+            session->RequestReconnect();
+    }
 }
 
 bool ServerEngine::RequestClientExitForCopy(const std::string& hostKey,const std::string& peerIp,

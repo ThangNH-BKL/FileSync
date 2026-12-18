@@ -63,7 +63,8 @@ bool ClientEngine::Start() {
         log_->Close();
         return false;
     }
-    log_->Log(LogLevel::Info,"FILTER: folders Log/Logs and live client diagnostic logs excluded recursively (case-insensitive)");
+    log_->Log(LogLevel::Info,
+        "FILTER: Log/Logs, subfolders containing _ME or .collector, and client diagnostic logs are excluded");
 
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -788,7 +789,8 @@ bool ClientEngine::SendSnapshot(FrameCodec& fc) {
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 // Do not recursively enter links/junctions pointing outside Watch.
                 if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
-                    !log_folder::DirectoryName(fd.cFileName)) stack.push_back(full);
+                    !log_folder::ExcludedSyncDirectory(fd.cFileName) &&
+                    !serverFilter_.IsExcludedFolderName(fd.cFileName)) stack.push_back(full);
                 else ++skipped;
                 continue;
             }

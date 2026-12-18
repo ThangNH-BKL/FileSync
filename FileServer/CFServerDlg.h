@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include "resource.h"
 #include <afxdialogex.h>
 #include <shellapi.h>
@@ -9,6 +9,7 @@
 #include "AbsoluteSchedule.h"
 #include "ClientPresence.h"
 #include "HostKeyPolicy.h"
+#include "LatestOnlyRelayPolicy.h"
 #include <unordered_set>
 #include <afxdtctl.h>
 #include <afxcmn.h>
@@ -110,6 +111,7 @@ private:
     void UpdateHostActionButtons();
     void UpdateClientExportControls();
     bool PersistHostAdminLists();
+    void ToggleLatestOnlyRelayIp(const std::string& ip);
     void RefreshTransferProgress();
     void LoadSettings();
     void CheckRetentionRoot();
@@ -150,11 +152,6 @@ private:
     std::unique_ptr<fsyn::ServerEngine> engine_;
     // A worker may request Exit while the scheduled Server stop is running.
     // Clear this pointer under the same mutex before moving/destroying engine_.
-    struct CopyExitDispatch {
-        std::mutex mutex;
-        fsyn::ServerEngine* engine = nullptr;
-    };
-    std::shared_ptr<CopyExitDispatch> copyExitDispatch_ = std::make_shared<CopyExitDispatch>();
     SimpleExeCopyDialog* copyDialog_ = nullptr; // UI-thread-only, modal stack lifetime
     bool exitAfterCopyDialog_ = false;
     std::wstring rootUtf16_;
@@ -177,6 +174,8 @@ private:
     bool clientMenuOpen_ = false;
     std::shared_ptr<fsyn::HostKeyPolicy> pausedHosts_ = std::make_shared<fsyn::HostKeyPolicy>();
     std::shared_ptr<fsyn::HostKeyPolicy> hiddenHistory_ = std::make_shared<fsyn::HostKeyPolicy>();
+    std::shared_ptr<fsyn::LatestOnlyRelayPolicy> latestOnlyRelayPolicy_ =
+        std::make_shared<fsyn::LatestOnlyRelayPolicy>();
     std::unordered_map<std::wstring,std::wstring> storedHostRoots_;
     std::unordered_set<std::wstring> syncedIPs_;
     std::wstring loadedTreeRoot_;

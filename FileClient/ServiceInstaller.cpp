@@ -1,7 +1,13 @@
 #include "pch.h"
 #include "ServiceInstaller.h"
+#include "ClientLaunchProfile.h"
 #include "ClientService.h"
+#include "ManagedUpdateAgent.h"
+#include "ManagedUpdateSetup.h"
+#include "ManagedUpdateTransaction.h"
+#include "ManagedUpdateTrust.h"
 #include "ExeCopyWin.h"
+#include "DirectExeReplace.h"
 #include "LogFolderPolicy.h"
 #include "UiNetworkPath.h"
 #include "WinSingleInstance.h"
@@ -204,6 +210,119 @@ void ValidateControlImage(const fs::path& image) {
         Check(ERROR_BAD_PATHNAME, L"The FileSync controller must be a regular executable in its Program Files folder.");
     const DWORD replace = DELETE | WRITE_DAC | WRITE_OWNER;
     CheckProtectedPath(image, replace | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA);
+}
+
+void RequireSystemAccount() {
+    HANDLE rawToken = nullptr;
+    Require(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken), L"Cannot identify the update process.");
+    const exe_copy::Handle token(rawToken);
+    DWORD size = 0;
+    GetTokenInformation(token.h, TokenUser, nullptr, 0, &size);
+    if (!size) Check(ERROR_ACCESS_DENIED, L"Cannot read the update account.");
+    std::vector<BYTE> data(size);
+    Require(GetTokenInformation(token.h, TokenUser, data.data(), size, &size), L"Cannot read the update account.");
+    const auto* user = reinterpret_cast<const TOKEN_USER*>(data.data());
+    if (!IsWellKnownSid(user->User.Sid, WinLocalSystemSid))
+        Check(ERROR_ACCESS_DENIED, L"The update controller requires LocalSystem.");
+}
+
+void ValidateUpdateWorker(SC_HANDLE service, const fs::path& worker, const std::wstring& id, bool starting) {
+    DWORD size = 0;
+    QueryServiceConfigW(service, nullptr, 0, &size);
+    if (!size) Check(GetLastError(), L"Cannot inspect the FileSync worker.");
+    std::vector<BYTE> data(size);
+    const auto config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(data.data());
+    Require(QueryServiceConfigW(service, config, size, &size), L"Cannot inspect the FileSync worker.");
+    const auto expected = L"\"" + worker.wstring() + L"\" --source-service " + id;
+    if (config->dwServiceType != SERVICE_WIN32_OWN_PROCESS || !config->lpBinaryPathName ||
+        !PathEquals(config->lpBinaryPathName, expected))
+        Check(ERROR_INVALID_DATA, L"The worker image does not match the enrolled FileSync service.");
+    if (config->lpDependencies && *config->lpDependencies)
+        Check(ERROR_DEPENDENT_SERVICES_RUNNING, L"The FileSync worker has dependencies.");
+    DWORD dependentBytes = 0, dependentCount = 0;
+    if (!EnumDependentServicesW(service, SERVICE_STATE_ALL, nullptr, 0, &dependentBytes, &dependentCount)) {
+        Check(GetLastError() == ERROR_MORE_DATA ? ERROR_DEPENDENT_SERVICES_RUNNING : GetLastError(),
+            L"Cannot verify that the FileSync worker has no dependents.");
+    }
+    if (dependentCount)
+        Check(ERROR_DEPENDENT_SERVICES_RUNNING, L"Another service depends on the FileSync worker.");
+    // A rollback may have to stop a worker while repairing a missing image.
+    if (starting || Attributes(worker) != INVALID_FILE_ATTRIBUTES) {
+        if (!exe_copy::OpenRead(worker.wstring()))
+            Check(ERROR_INVALID_DATA, L"The worker image must be a regular executable with one link.");
+        CheckProtectedPath(worker, DELETE | WRITE_DAC | WRITE_OWNER | FILE_WRITE_DATA |
+            FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA);
+    }
+}
+
+SERVICE_STATUS_PROCESS UpdateWorkerStatus(SC_HANDLE service) {
+    SERVICE_STATUS_PROCESS status{};
+    DWORD size = 0;
+    Require(QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE*>(&status),
+        sizeof(status), &size), L"Cannot query the FileSync worker state.");
+    return status;
+}
+
+SERVICE_STATUS_PROCESS WaitForWorker(SC_HANDLE service, DWORD wanted, ULONGLONG deadline) {
+    for (;;) {
+        const auto status = UpdateWorkerStatus(service);
+        if (status.dwCurrentState == wanted) return status;
+        if (wanted == SERVICE_RUNNING && status.dwCurrentState == SERVICE_STOPPED)
+            Check(status.dwWin32ExitCode ? status.dwWin32ExitCode : ERROR_SERVICE_NOT_ACTIVE,
+                L"The FileSync worker stopped during startup.");
+        if (GetTickCount64() >= deadline) Check(ERROR_TIMEOUT, L"The FileSync worker did not reach the required state.");
+        Sleep(100);
+    }
+}
+
+void StopUpdateWorker(SC_HANDLE service, bool checkExit) {
+    const auto deadline = GetTickCount64() + 120000;
+    auto status = UpdateWorkerStatus(service);
+    if (status.dwCurrentState == SERVICE_START_PENDING) {
+        do {
+            if (GetTickCount64() >= deadline) Check(ERROR_TIMEOUT, L"The FileSync worker is still starting.");
+            Sleep(100);
+            status = UpdateWorkerStatus(service);
+        } while (status.dwCurrentState == SERVICE_START_PENDING);
+    }
+    exe_copy::Handle process;
+    if (status.dwCurrentState != SERVICE_STOPPED && status.dwProcessId) {
+        process.reset(OpenProcess(SYNCHRONIZE, FALSE, status.dwProcessId));
+        if (!process) {
+            const DWORD error = GetLastError();
+            status = UpdateWorkerStatus(service);
+            if (status.dwCurrentState != SERVICE_STOPPED)
+                Check(error, L"Cannot wait for the FileSync worker process to exit.");
+        }
+    }
+    if (status.dwCurrentState != SERVICE_STOPPED && status.dwCurrentState != SERVICE_STOP_PENDING) {
+        SERVICE_STATUS result{};
+        if (!ControlService(service, SERVICE_CONTROL_STOP, &result)) {
+            const DWORD error = GetLastError();
+            status = UpdateWorkerStatus(service);
+            if (status.dwCurrentState != SERVICE_STOPPED && status.dwCurrentState != SERVICE_STOP_PENDING)
+                Check(error, L"Cannot stop the FileSync worker.");
+        }
+    }
+    status = WaitForWorker(service, SERVICE_STOPPED, deadline);
+    if (process) {
+        const auto now = GetTickCount64();
+        const DWORD result = WaitForSingleObject(process.h, now < deadline ? static_cast<DWORD>(deadline - now) : 0);
+        if (result != WAIT_OBJECT_0)
+            Check(result == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT, L"The FileSync worker process did not exit.");
+    }
+    if (checkExit) Check(status.dwWin32ExitCode, L"The FileSync worker reported a shutdown error.");
+}
+
+void StartUpdateWorker(SC_HANDLE service) {
+    const auto status = UpdateWorkerStatus(service);
+    if (status.dwCurrentState == SERVICE_RUNNING) return;
+    if (status.dwCurrentState == SERVICE_STOP_PENDING)
+        WaitForWorker(service, SERVICE_STOPPED, GetTickCount64() + 120000);
+    if (status.dwCurrentState != SERVICE_START_PENDING &&
+        !StartServiceW(service, 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
+        Check(GetLastError(), L"Cannot start the FileSync worker.");
+    WaitForWorker(service, SERVICE_RUNNING, GetTickCount64() + 60000);
 }
 
 void ConfigureRecovery(SC_HANDLE service) {
@@ -724,7 +843,7 @@ void InstallControl(const fs::path& target, bool enrolledService) {
         return; // Never replace an installed controller from a data directory.
     }
     const auto source = CurrentImage();
-    if (!PathEquals(source.filename().wstring(), L"FileClient.exe") ||
+    if ((!PathEquals(source.filename().wstring(), WorkerImageName) && !PathEquals(source.filename().wstring(), client_launch::ZlineImage)) ||
         !exe_copy::PlainRoot(source.parent_path().wstring()))
         Check(ERROR_BAD_PATHNAME, L"Run the FileClient.exe release directly from a regular local folder.");
     auto pinned = exe_copy::OpenRead(source.wstring());
@@ -901,6 +1020,564 @@ void OpenController(const fs::path& image) {
         folder.c_str(), SW_SHOWNORMAL));
     if (result <= 32) Check(static_cast<DWORD>(result), L"Cannot open the FileSync controller.");
 }
+
+struct UpdateFolders {
+    fs::path controller = ControlImage();
+    fs::path client = controller.parent_path();
+    fs::path privateRoot = KnownFolder(FOLDERID_ProgramFiles) / L"FileSyncManagedUpdate";
+    fs::path host = privateRoot / L"FileSyncUpdateHost.exe";
+    fs::path staging = client / L"FileSyncUpdates";
+    fs::path legacyStaging = client.parent_path() / L"FileSyncUpdates";
+};
+
+struct UpdateLock {
+    exe_copy::Handle handle;
+    explicit UpdateLock(DWORD timeout) {
+        const auto descriptor = Descriptor(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+        SECURITY_ATTRIBUTES security{sizeof(security), descriptor.get(), FALSE};
+        handle.reset(CreateMutexW(&security, FALSE, L"Global\\FileSyncClient_Enrollment"));
+        Require(static_cast<bool>(handle), L"Cannot open the FileSync maintenance lock.");
+        const auto wait = WaitForSingleObject(handle.h, timeout);
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
+            Check(wait == WAIT_TIMEOUT ? ERROR_BUSY : GetLastError(), L"Wait for the current update or enrollment and retry.");
+    }
+    ~UpdateLock() { ReleaseMutex(handle.h); }
+};
+
+constexpr DWORD FileChangeRights = DELETE | WRITE_DAC | WRITE_OWNER | FILE_WRITE_DATA |
+    FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
+
+void ValidateOptionalUpdateFile(const fs::path& path) {
+    if (Attributes(path) == INVALID_FILE_ATTRIBUTES) return;
+    if (!Plain(path, false)) Check(ERROR_INVALID_DATA, L"An update state file is not a regular file.");
+    CheckProtectedPath(path, FileChangeRights);
+}
+
+void ValidateUpdateState(const UpdateFolders& folders) {
+    ValidateControlFolder(folders.privateRoot);
+    ValidateControlFolder(folders.client);
+    ValidateOptionalUpdateFile(folders.privateRoot / L"approved-sha256.txt");
+    ValidateOptionalUpdateFile(folders.privateRoot / L"publisher-sha256.txt");
+    ValidateOptionalUpdateFile(folders.privateRoot / L"transaction-v4.bin");
+    ValidateOptionalUpdateFile(folders.privateRoot / L"local-transaction-v4.bin");
+    ValidateOptionalUpdateFile(folders.privateRoot / L"FileClient.previous-v4.exe");
+    ValidateOptionalUpdateFile(folders.privateRoot / L"FileClientControl.previous-v4.exe");
+    ValidateOptionalUpdateFile(folders.privateRoot / L"FileClient.local-previous-v4.exe");
+    ValidateOptionalUpdateFile(folders.privateRoot / L"FileClientControl.local-previous-v4.exe");
+    ValidateOptionalUpdateFile(folders.client / WorkerImageName);
+    ValidateOptionalUpdateFile(folders.client / L"FileClient.update.pending");
+    ValidateOptionalUpdateFile(folders.client / L"FileClientControl.update.pending");
+    ValidateOptionalUpdateFile(folders.controller);
+}
+
+void ValidateUpdateHostImage(const UpdateFolders& folders, const fs::path& image) {
+    if (!PathEquals(image.wstring(), folders.host.wstring()) || !Plain(image, false))
+        Check(ERROR_BAD_PATHNAME, L"The update host must run from its protected FileSync folder.");
+    ValidateControlFolder(folders.privateRoot);
+    CheckProtectedPath(image, FileChangeRights);
+}
+
+void ValidateUpdateInbox(const UpdateFolders& folders) {
+    ValidateControlFolder(folders.privateRoot / L"Status");
+    if (Attributes(folders.staging) != INVALID_FILE_ATTRIBUTES)
+        ValidateControlFolder(folders.staging);
+}
+
+void RequireElevatedAdmin() {
+    BYTE group[SECURITY_MAX_SID_SIZE]{};
+    DWORD length = sizeof(group);
+    Require(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, group, &length), L"Cannot identify Windows Administrators.");
+    BOOL admin = FALSE;
+    Require(CheckTokenMembership(nullptr, group, &admin), L"Cannot check administrator permissions.");
+    if (!admin) Check(ERROR_ELEVATION_REQUIRED, L"Run this command from an elevated Command Prompt.");
+}
+
+void InstallUpdateImage(const fs::path& target) {
+    ValidateControlFolder(target.parent_path());
+    const auto source = CurrentImage();
+    if ((!PathEquals(source.filename().wstring(), ControlName) && !PathEquals(source.filename().wstring(), WorkerImageName) && !PathEquals(source.filename().wstring(), client_launch::ZlineImage)) ||
+        !exe_copy::PlainRoot(source.parent_path().wstring()))
+        Check(ERROR_BAD_PATHNAME, L"Run FileClient.exe directly from the trusted release folder.");
+    auto input = exe_copy::OpenRead(source.wstring());
+    exe_copy::Digest releaseHash{}, installedHash{};
+    if (!input || !exe_copy::Hash(input.h, releaseHash))
+        Check(ERROR_ACCESS_DENIED, L"Cannot verify the packaged FileClientControl.exe.");
+    const bool installed = Attributes(target) != INVALID_FILE_ATTRIBUTES;
+    if (installed) {
+        ValidateOptionalUpdateFile(target);
+        auto previous = exe_copy::OpenRead(target.wstring());
+        if (!previous || !exe_copy::Hash(previous.h, installedHash))
+            Check(ERROR_ACCESS_DENIED, L"Cannot read the installed controller. Use Exit Control if it is running.");
+        if (releaseHash == installedHash) return;
+    }
+    exe_copy::Id nonce{};
+    if (!exe_copy::Random(nonce)) Check(ERROR_GEN_FAILURE, L"Cannot prepare a controller update file.");
+    const auto base = target.wstring() + L"." + exe_copy::Hex(nonce.data(), nonce.size());
+    const auto stage = base + L".tmp";
+    const auto backup = base + L".bak";
+    auto output = exe_copy::CreateNew(stage);
+    if (!output) Check(GetLastError(), L"Cannot prepare the controller update file.");
+    struct RemoveStage { const std::wstring& path; ~RemoveStage() { DeleteFileW(path.c_str()); } } cleanup{stage};
+    exe_copy::Digest copied{};
+    if (!exe_copy::CopyHandle(input.h, output.h) || !exe_copy::Hash(output.h, copied) || copied != releaseHash)
+        Check(ERROR_WRITE_FAULT, L"Cannot copy the verified controller.");
+    output.reset();
+    Check(managed_update::SetUpdateFileOwner(stage), L"Cannot assign ownership of the staged controller to Administrators.");
+    CheckProtectedPath(stage, FileChangeRights);
+    const bool replaced = installed ? !!ReplaceFileW(target.c_str(), stage.c_str(), backup.c_str(), 0, nullptr, nullptr) :
+        !!MoveFileExW(stage.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH);
+    if (!replaced) {
+        const DWORD error = GetLastError();
+        if (installed && Attributes(target) == INVALID_FILE_ATTRIBUTES && Plain(backup, false))
+            MoveFileExW(backup.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH);
+        Check(error, L"Cannot replace the FileSync update executable. Close Control and wait for the update task to finish.");
+    }
+    ValidateOptionalUpdateFile(target);
+    if (installed) DeleteFileW(backup.c_str());
+}
+
+void AddUpdateTrust(const fs::path& path, std::wstring_view hex) {
+    if (hex.size() != 64 || hex.find_first_not_of(L"0123456789ABCDEFabcdef") != std::wstring_view::npos)
+        Check(ERROR_INVALID_PARAMETER, L"An approved hash or publisher fingerprint must be a 64-digit SHA-256 value.");
+    ValidateOptionalUpdateFile(path);
+    std::string contents;
+    if (Attributes(path) != INVALID_FILE_ATTRIBUTES) {
+        auto file = exe_copy::OpenRead(path.wstring());
+        LARGE_INTEGER length{};
+        if (!file || !GetFileSizeEx(file.h, &length) || length.QuadPart < 0 || length.QuadPart > 32768)
+            Check(ERROR_INVALID_DATA, L"Cannot read the protected update trust configuration.");
+        contents.resize(static_cast<size_t>(length.QuadPart));
+        DWORD read = 0;
+        if (length.QuadPart && (!ReadFile(file.h, contents.data(), static_cast<DWORD>(contents.size()), &read, nullptr) ||
+            read != contents.size())) Check(ERROR_READ_FAULT, L"Cannot read the protected update trust configuration.");
+    }
+    std::string digest;
+    digest.reserve(hex.size());
+    for (const auto c : exe_copy::Fold(std::wstring(hex))) digest.push_back(static_cast<char>(c));
+    if (contents.find(digest) != std::string::npos) return;
+    if (!contents.empty() && contents.back() != '\n') contents += '\n';
+    contents += digest + "\n";
+    if (contents.size() > 32768) Check(ERROR_BUFFER_OVERFLOW, L"The update trust configuration is full.");
+    Check(managed_update::WriteUpdateFile(path, contents, true), L"Cannot store the protected update trust configuration.");
+}
+
+DWORD ChangeUpdateWorker(const fs::path& worker, std::wstring_view arguments) {
+    Service manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+    Require(manager != nullptr, L"Cannot connect to the Windows Service Control Manager.");
+    // "FSC2" distinguishes an update-capable controller from an old GUI that exits with zero.
+    if (arguments == L"probe") return 0x46534332u;
+
+    const auto delimiter = arguments.find(L' ');
+    if (delimiter == std::wstring_view::npos) return ERROR_INVALID_PARAMETER;
+    const auto action = arguments.substr(0, delimiter);
+    const auto start = action == L"start";
+    if (!start && action != L"stop" && action != L"stop-checked") return ERROR_INVALID_PARAMETER;
+    const auto id = std::wstring(arguments.substr(delimiter + 1));
+    if (id.size() != 64 || id.find_first_not_of(L"0123456789ABCDEFabcdef") != std::wstring::npos)
+        return ERROR_INVALID_PARAMETER;
+    const auto name = client_service::WorkerPrefix + id;
+    const DWORD access = SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS |
+        (start ? SERVICE_START : SERVICE_STOP);
+    Service service(OpenServiceW(manager.get(), name.c_str(), access));
+    Require(service != nullptr, L"Cannot open the enrolled FileSync worker.");
+    ValidateUpdateWorker(service.get(), worker, id, start);
+    if (start) StartUpdateWorker(service.get());
+    else StopUpdateWorker(service.get(), action == L"stop-checked");
+    return ERROR_SUCCESS;
+}
+
+DWORD ControlLocalUpdateWorker(std::wstring_view arguments) {
+    try {
+        return ChangeUpdateWorker(ControlImage().parent_path() / WorkerImageName, arguments);
+    } catch (const SetupError& error) {
+        return error.code;
+    } catch (const std::bad_alloc&) {
+        return ERROR_OUTOFMEMORY;
+    } catch (...) {
+        return ERROR_GEN_FAILURE;
+    }
+}
+
+managed_update::TransactionPaths LocalTransactionPaths(const UpdateFolders& folders) {
+    return {(folders.client / WorkerImageName).wstring(),
+        (folders.client / L"FileClient.update.pending").wstring(),
+        (folders.privateRoot / L"FileClient.local-previous-v4.exe").wstring(),
+        (folders.privateRoot / L"local-transaction-v4.bin").wstring(),
+        folders.controller.wstring(),
+        (folders.client / L"FileClientControl.update.pending").wstring(),
+        (folders.privateRoot / L"FileClientControl.local-previous-v4.exe").wstring()};
+}
+
+void RequireNoAgentTransaction(const UpdateFolders& folders) {
+    for (const auto* name : {L"transaction.json", L"transaction-v3.bin", L"transaction-v4.bin"}) {
+        if (Attributes(folders.privateRoot / name) != INVALID_FILE_ATTRIBUTES)
+            Check(ERROR_BUSY, L"An earlier FileSync agent update is pending recovery. Let that update finish first.");
+    }
+}
+
+void StageLocalWorker(const managed_update::TransactionPaths& paths, HANDLE source, const exe_copy::Digest& expected) {
+    if (!DeleteFileW(paths.staged.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+        Check(GetLastError(), L"Cannot clear the previous FileSync staging file.");
+    const auto descriptor = Descriptor(L"O:BA");
+    SECURITY_ATTRIBUTES security{sizeof(security), descriptor.get(), FALSE};
+    auto target = exe_copy::Handle(CreateFileW(paths.staged.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+        &security, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!target || !exe_copy::PlainHandle(target.h))
+        Check(ERROR_WRITE_FAULT, L"Cannot prepare the new FileClient.exe.");
+    exe_copy::Digest actual{};
+    if (!exe_copy::CopyHandle(source, target.h) || !exe_copy::Hash(target.h, actual) || actual != expected)
+        Check(ERROR_CRC, L"The prepared FileClient.exe does not match the verified release.");
+}
+
+void CheckReplaceableController(const fs::path& controller) {
+    auto image = exe_copy::Handle(CreateFileW(controller.c_str(), DELETE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    Require(static_cast<bool>(image), L"Use Exit Control to close FileClientControl.exe before applying the update.");
+}
+
+void FinishLocalUpdate(const managed_update::TransactionPaths& paths, const managed_update::Outcome& result) {
+    using managed_update::State;
+    if (result.state == State::Updated || result.state == State::RolledBack) {
+        Check(managed_update::AcknowledgeTransaction(paths), L"Could not finalize the FileSync update record. Reopen the staged FileClient.exe to finish.");
+        if (result.state == State::RolledBack)
+            Check(result.error ? result.error : ERROR_OPERATION_ABORTED, L"Update failed. The previous EXEs and service states were restored.");
+        return;
+    }
+    if (result.state == State::Rejected) {
+        if (Attributes(paths.journal) == INVALID_FILE_ATTRIBUTES) DeleteFileW(paths.staged.c_str());
+        Check(result.error ? result.error : ERROR_GEN_FAILURE, L"FileSync rejected the update before stopping services.");
+    }
+    Check(result.error ? result.error : ERROR_RETRY,
+        L"FileSync still needs to recover. Keep the staged FileClient.exe and run it again as administrator.");
+}
+}
+
+bool IsStagedUpdateImage() {
+    try {
+        const UpdateFolders folders;
+        return PathEquals(CurrentImage().wstring(), (folders.legacyStaging / WorkerImageName).wstring());
+    } catch (...) { return false; }
+}
+
+void ChooseInstalledClientCopy(HWND owner, const std::wstring& path) {
+    try {
+        const auto image = CurrentImage();
+        ValidateControlImage(image);
+        const auto destination = image.parent_path() / WorkerImageName;
+        if (PathEquals(path, destination.wstring())) {
+            MessageBoxW(owner, L"The selected EXE is already the installed FileClient.exe.", Title, MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        if (const auto error = client_service::CheckWorkersStopped())
+            Check(error, L"Use Stop all and wait for every FileSync service to stop. All sources use the same installed EXE.");
+        auto input = exe_copy::OpenRead(path);
+        if (!input) Check(ERROR_ACCESS_DENIED, L"Cannot read the selected FileClient.exe.");
+        Check(exe_copy::ValidateFileClientImage(input.h), L"Select a valid FileClient.exe for Release x64.");
+        exe_copy::Digest digest{};
+        if (!exe_copy::Hash(input.h, digest))
+            Check(ERROR_READ_FAULT, L"Cannot verify the selected FileClient.exe.");
+        const auto parameters = std::wstring(CopyInstalledArgument) + L" \"" + path + L"\" " +
+            exe_copy::Hex(digest.data(), digest.size());
+        SHELLEXECUTEINFOW launch{};
+        launch.cbSize = sizeof(launch);
+        launch.fMask = SEE_MASK_NOASYNC;
+        launch.hwnd = owner;
+        launch.lpVerb = L"runas";
+        launch.lpFile = image.c_str();
+        launch.lpParameters = parameters.c_str();
+        launch.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&launch)) {
+            const auto error = GetLastError();
+            if (error != ERROR_CANCELLED) Check(error, L"Cannot start the elevated FileClient copy.");
+        }
+    } catch (const SetupError& error) {
+        ShowError(error, owner);
+    } catch (...) {
+        ShowError({L"Cannot prepare the FileClient copy.", ERROR_GEN_FAILURE}, owner);
+    }
+}
+
+DWORD RunInstalledClientCopy() {
+    try {
+        RequireElevatedAdmin();
+        const auto controller = CurrentImage();
+        ValidateControlImage(controller);
+        int count = 0;
+        auto args = CommandLineToArgvW(GetCommandLineW(), &count);
+        const LocalMemory release(args);
+        if (!args || count != 4) Check(ERROR_INVALID_PARAMETER, L"Select FileClient.exe from the Control window.");
+        const fs::path source(args[2]);
+        const auto destination = controller.parent_path() / WorkerImageName;
+        if (!source.is_absolute())
+            Check(ERROR_BAD_PATHNAME, L"Select the release EXE by its full path.");
+        if (PathEquals(source.wstring(), destination.wstring())) return ERROR_SUCCESS;
+        auto file = exe_copy::OpenRead(source.wstring());
+        if (!file) Check(ERROR_ACCESS_DENIED, L"Cannot read the selected FileClient.exe under administrator rights.");
+        Check(exe_copy::ValidateFileClientImage(file.h), L"Select a valid FileClient.exe for Release x64.");
+        exe_copy::Digest digest{};
+        if (!exe_copy::Hash(file.h, digest) || !PathEquals(exe_copy::Hex(digest.data(), digest.size()), args[3]))
+            Check(ERROR_CRC, L"The release changed after selection. Select the file again.");
+        std::wstring backup;
+        {
+            const UpdateLock lock(30000);
+            RequireNoAgentTransaction(UpdateFolders{});
+            ValidateOptionalUpdateFile(destination);
+            if (const auto error = client_service::CheckWorkersStopped())
+                Check(error, L"Use Stop all and wait for every FileSync service to stop.");
+            const auto error = exe_copy::ReplaceInstalledFile(file.h, digest, destination.wstring(),
+                client_service::CheckWorkersStopped, backup);
+            if (error) {
+                auto detail = std::wstring(L"Cannot replace ") + destination.wstring();
+                if (!backup.empty()) detail += L"\r\nBackup: " + backup;
+                Check(error, detail);
+            }
+        }
+        auto message = L"Updated " + destination.wstring() + L". Use Start selected when ready.";
+        if (!backup.empty()) message += L"\r\nBackup: " + backup;
+        MessageBoxW(nullptr, message.c_str(), Title, MB_OK | MB_ICONINFORMATION);
+        return ERROR_SUCCESS;
+    } catch (const SetupError& error) {
+        ShowError(error);
+        return error.code;
+    } catch (...) {
+        ShowError({L"Cannot replace the installed FileClient.exe.", ERROR_GEN_FAILURE});
+        return ERROR_GEN_FAILURE;
+    }
+}
+
+void CopyStoppedClientFolders(HWND owner, const std::wstring& path) {
+    try {
+        ValidateControlImage(CurrentImage());
+        auto input = exe_copy::OpenRead(path);
+        if (!input) Check(ERROR_ACCESS_DENIED, L"Cannot read the selected EXE.");
+        Check(exe_copy::ValidateFileClientImage(input.h), L"Select a valid FileClient release EXE for x64.");
+        exe_copy::Digest digest{};
+        if (!exe_copy::Hash(input.h, digest)) Check(ERROR_READ_FAULT, L"Cannot verify the selected EXE.");
+        std::vector<client_service::SourceStatus> sources;
+        Check(client_service::ListStoppedClientFolders(sources), L"Cannot read the stopped FileSync services.");
+        if (sources.empty()) {
+            MessageBoxW(owner, L"Stop the FileSync sources you want to update and wait for them to stop.",
+                Title, MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+
+        size_t copied = 0, alreadyCurrent = 0, failed = 0, retainedBackups = 0;
+        std::wstring details;
+        for (const auto& source : sources) {
+            std::wstring backup;
+            try {
+                Check(source.error, L"Cannot read the registered Watch folder.");
+                const auto folder = SourceDirectory(source.watchRoot);
+                exe_copy::Digest directoryId{};
+                if (!exe_copy::RootDigest(folder, directoryId) ||
+                    !PathEquals(exe_copy::Hex(directoryId.data(), directoryId.size()), source.id))
+                    Check(ERROR_BAD_PATHNAME, L"The Watch folder no longer matches its registration.");
+                auto destination = fs::path(folder) / WorkerImageName;
+                if (Attributes(destination) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND)
+                    destination = fs::path(folder) / client_launch::ZlineImage;
+                const auto checkStopped = [&] { return client_service::CheckWorkerStopped(source.id); };
+                Check(checkStopped(), L"The service is no longer stopped.");
+                if (PathEquals(destination.wstring(), path)) {
+                    ++alreadyCurrent;
+                    continue;
+                }
+                Check(exe_copy::ReplaceInstalledFile(input.h, digest, destination.wstring(), checkStopped,
+                    backup, exe_copy::ExeDestination::ClientFolder), L"Cannot replace FileClient.exe.");
+                ++copied;
+                if (!backup.empty()) ++retainedBackups;
+            } catch (const SetupError& error) {
+                ++failed;
+                if (failed <= 8) {
+                    details += L"\r\n" + (source.watchRoot.empty() ? source.id : source.watchRoot) +
+                        L"\r\n" + error.message + L" (Windows error " + std::to_wstring(error.code) + L")\r\n";
+                    if (!backup.empty()) details += L"Backup: " + backup + L"\r\n";
+                }
+            }
+        }
+        auto message = L"Updated " + std::to_wstring(copied) + L" folder(s).";
+        if (alreadyCurrent) message += L" Selected file already in " + std::to_wstring(alreadyCurrent) + L" folder(s).";
+        if (failed) message += L" Failed in " + std::to_wstring(failed) + L" folder(s).\r\n" + details;
+        if (retainedBackups) message += L" Backups were retained next to " + std::to_wstring(retainedBackups) + L" replaced file(s).";
+        MessageBoxW(owner, message.c_str(), Title, MB_OK | (failed ? MB_ICONWARNING : MB_ICONINFORMATION));
+    } catch (const SetupError& error) {
+        ShowError(error, owner);
+    } catch (...) {
+        ShowError({L"Cannot finish copying EXEs to the stopped Client folders.", ERROR_GEN_FAILURE}, owner);
+    }
+}
+
+DWORD RunStagedUpdate() {
+    try {
+        RequireElevatedAdmin();
+        const UpdateFolders folders;
+        if (!IsStagedUpdateImage()) Check(ERROR_BAD_PATHNAME, L"Open FileClient.exe from Program Files\\FileSyncUpdates.");
+        ValidateControlFolder(folders.legacyStaging);
+        const auto source = CurrentImage();
+        ValidateOptionalUpdateFile(source);
+        auto input = exe_copy::OpenRead(source.wstring());
+        exe_copy::Digest releaseHash{};
+        if (!input || !exe_copy::Hash(input.h, releaseHash))
+            Check(ERROR_READ_FAULT, L"Cannot read the staged FileClient.exe.");
+        {
+            const UpdateLock lock(30000);
+            std::wstring detail;
+            const auto prepared = managed_update::PrepareNativeAgentStateDirectory(folders.privateRoot, detail);
+            Check(prepared, detail.empty() ? L"Cannot prepare FileSync rollback storage." : detail);
+            ValidateUpdateState(folders);
+            RequireNoAgentTransaction(folders);
+            const auto paths = LocalTransactionPaths(folders);
+            const auto recovered = managed_update::RecoverTransaction(paths, ControlLocalUpdateWorker);
+            if (recovered.state != managed_update::State::NoTransaction) {
+                FinishLocalUpdate(paths, recovered);
+            } else {
+                ValidateControlImage(folders.controller);
+                if (!Plain(folders.client / WorkerImageName, false))
+                    Check(ERROR_FILE_NOT_FOUND, L"Enroll at least one FileSync source as a Windows Service before updating.");
+                const auto hash = exe_copy::Hex(releaseHash.data(), releaseHash.size());
+                const auto message = L"Update FileClient.exe and FileClientControl.exe on this PC? Use the SHA-256 "
+                    L"from your verified release to confirm the file.\r\n\r\nSHA-256: " + hash;
+                if (MessageBoxW(nullptr, message.c_str(), Title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
+                    return ERROR_CANCELLED;
+                CheckReplaceableController(folders.controller);
+                exe_copy::Id job{};
+                if (!exe_copy::Random(job)) Check(ERROR_GEN_FAILURE, L"Cannot create the FileSync update request.");
+                StageLocalWorker(paths, input.h, releaseHash);
+                FinishLocalUpdate(paths, managed_update::ApplyLocalTransaction(
+                    paths, exe_copy::Hex(job.data(), job.size()), releaseHash, ControlLocalUpdateWorker));
+            }
+        }
+        MessageBoxW(nullptr, L"FileClient.exe and FileClientControl.exe are up to date. All enrolled FileSync services were started.",
+            Title, MB_OK | MB_ICONINFORMATION);
+        return ERROR_SUCCESS;
+    } catch (const SetupError& error) {
+        ShowError(error);
+        return error.code;
+    } catch (const std::bad_alloc&) {
+        return ERROR_OUTOFMEMORY;
+    } catch (...) {
+        ShowError({L"Cannot apply the FileSync update.", ERROR_GEN_FAILURE});
+        return ERROR_GEN_FAILURE;
+    }
+}
+
+DWORD RunManagedUpdateControl(std::wstring_view arguments) {
+    try {
+        RequireSystemAccount();
+        const UpdateFolders folders;
+        const auto image = CurrentImage();
+        if (PathEquals(image.wstring(), folders.host.wstring())) ValidateUpdateHostImage(folders, image);
+        else ValidateControlImage(image);
+        if (!exe_copy::OpenRead(image.wstring()))
+            Check(ERROR_INVALID_DATA, L"The installed update controller must have exactly one link.");
+        return ChangeUpdateWorker(folders.client / WorkerImageName, arguments);
+    } catch (const SetupError& error) {
+        return error.code;
+    } catch (const std::bad_alloc&) {
+        return ERROR_OUTOFMEMORY;
+    } catch (...) {
+        return ERROR_GEN_FAILURE;
+    }
+}
+
+DWORD RunNativeUpdateAgent() {
+    try {
+        RequireSystemAccount();
+        const UpdateFolders folders;
+        ValidateUpdateHostImage(folders, CurrentImage());
+        const UpdateLock lock(15000);
+        ValidateUpdateState(folders);
+        if (Attributes(folders.privateRoot / L"local-transaction-v4.bin") != INVALID_FILE_ATTRIBUTES)
+            return ERROR_BUSY;
+        ValidateUpdateInbox(folders);
+        return managed_update::ProcessInbox(folders.client, folders.privateRoot);
+    } catch (const SetupError& error) {
+        return error.code;
+    } catch (const std::bad_alloc&) {
+        return ERROR_OUTOFMEMORY;
+    } catch (...) {
+        return ERROR_GEN_FAILURE;
+    }
+}
+
+DWORD RunNativeUpdateSetup(bool approveOnly) {
+    bool quiet = false;
+    try {
+        int count = 0;
+        auto args = CommandLineToArgvW(GetCommandLineW(), &count);
+        const LocalMemory release(args);
+        Require(args != nullptr, L"Cannot read update setup arguments.");
+        for (int i = 2; i < count; ++i) if (std::wstring_view(args[i]) == L"--quiet") quiet = true;
+        RequireElevatedAdmin();
+        std::wstring publisher, approval;
+        for (int i = 2; i < count; ++i) {
+            const std::wstring_view flag(args[i]);
+            if (flag == L"--quiet") continue;
+            if (approveOnly && approval.empty()) {
+                approval = flag;
+            } else if (!approveOnly && flag == L"--publisher-sha256" && publisher.empty() && i + 1 < count) {
+                publisher = args[++i];
+            } else {
+                Check(ERROR_INVALID_PARAMETER, L"Invalid FileSync update setup argument. See the release guide.");
+            }
+        }
+        const auto validHash = [](std::wstring_view hash) {
+            return hash.size() == 64 && hash.find_first_not_of(L"0123456789ABCDEFabcdef") == std::wstring_view::npos;
+        };
+        if ((approveOnly && !validHash(approval)) || (!publisher.empty() && !validHash(publisher)))
+            Check(ERROR_INVALID_PARAMETER, L"Supply a 64-digit SHA-256 value.");
+        const UpdateFolders folders;
+        ValidateControlFolder(folders.client);
+        if (!Plain(folders.client / WorkerImageName, false))
+            Check(ERROR_FILE_NOT_FOUND, L"Enroll a FileSync source in Windows Service before configuring updates.");
+        const UpdateLock lock(30000);
+        std::wstring detail;
+        if (!approveOnly) {
+            const auto prepared = managed_update::PrepareNativeAgentStateDirectory(folders.privateRoot, detail);
+            Check(prepared, detail.empty() ? L"Cannot prepare the protected update folder." : detail);
+        }
+        ValidateUpdateState(folders);
+        const auto approvedPath = folders.privateRoot / L"approved-sha256.txt";
+        if (approveOnly) {
+            const auto image = CurrentImage();
+            if (PathEquals(image.wstring(), (folders.client / WorkerImageName).wstring())) {
+                if (!exe_copy::OpenRead(image.wstring()))
+                    Check(ERROR_ACCESS_DENIED, L"The installed FileClient.exe must be a regular file with one link.");
+            } else {
+                ValidateControlImage(image);
+            }
+            AddUpdateTrust(approvedPath, approval);
+        } else {
+            if (Attributes(folders.privateRoot / L"transaction.json") != INVALID_FILE_ATTRIBUTES ||
+                Attributes(folders.privateRoot / L"transaction-v3.bin") != INVALID_FILE_ATTRIBUTES ||
+                Attributes(folders.privateRoot / L"transaction-v4.bin") != INVALID_FILE_ATTRIBUTES ||
+                Attributes(folders.privateRoot / L"local-transaction-v4.bin") != INVALID_FILE_ATTRIBUTES)
+                Check(ERROR_BUSY, L"An earlier update is pending recovery. Allow it to finish before upgrading the controller.");
+            InstallUpdateImage(folders.controller);
+            InstallUpdateImage(folders.host);
+            auto controller = exe_copy::OpenRead(folders.controller.wstring());
+            exe_copy::Digest digest{};
+            if (!controller || !exe_copy::Hash(controller.h, digest))
+                Check(ERROR_READ_FAULT, L"Cannot approve the installed release.");
+            AddUpdateTrust(approvedPath, exe_copy::Hex(digest.data(), digest.size()));
+            if (!publisher.empty()) AddUpdateTrust(folders.privateRoot / L"publisher-sha256.txt", publisher);
+            const auto configured = managed_update::ConfigureNativeAgent(
+                folders.controller, folders.host, folders.privateRoot, detail);
+            Check(configured, detail.empty() ? L"Cannot configure the native FileSync update task." : detail);
+        }
+        if (!quiet) MessageBoxW(nullptr, approveOnly ? L"The release hash was approved." :
+            L"Native updates are configured. FileServer will see this PC when the scheduled task checks its inbox.",
+            Title, MB_OK | MB_ICONINFORMATION);
+        return ERROR_SUCCESS;
+    } catch (const SetupError& error) {
+        if (!quiet) ShowError(error);
+        return error.code;
+    } catch (const std::bad_alloc&) {
+        return ERROR_OUTOFMEMORY;
+    } catch (...) {
+        if (!quiet) ShowError({L"Cannot configure the native update controller.", ERROR_GEN_FAILURE});
+        return ERROR_GEN_FAILURE;
+    }
 }
 
 bool HandleSetupCommandLine(std::wstring_view arguments) {
@@ -947,17 +1624,18 @@ bool EnrollCurrentFolder() {
             }
         }
         auto* app = AfxGetApp();
-        auto ip = app->GetProfileString(L"Client", L"ServerIp", L"");
+        const auto profile = client_launch::Current();
+        auto ip = app->GetProfileString(profile.section, L"ServerIp", profile.ip);
         ip.Trim();
         settings.ip = ip.GetString();
-        auto port = app->GetProfileString(L"Client", L"Port", L"");
+        auto port = app->GetProfileString(profile.section, L"Port", L"9797");
         port.Trim();
         const std::wstring rawPort = port.GetString();
         if (!rawPort.empty()) {
             settings.port = rawPort.find_first_not_of(L"0123456789") == std::wstring::npos
                 ? wcstoul(rawPort.c_str(), nullptr, 10) : 0;
         }
-        auto savedToken = app->GetProfileString(L"Client", L"Token", L"");
+        auto savedToken = app->GetProfileString(profile.section, L"Token", profile.token);
         settings.token = savedToken.GetString();
         const int savedLength = savedToken.GetLength();
         SecureZeroMemory(savedToken.GetBuffer(), savedLength * sizeof(wchar_t));
@@ -969,14 +1647,14 @@ bool EnrollCurrentFolder() {
                 Attributes(legacy / (name + L".seg32")) != INVALID_FILE_ATTRIBUTES;
         };
         settings.importQueue = hasQueue(settings.watch);
-        const std::wstring savedWatch = app->GetProfileString(L"Client", L"WatchRoot", L"").GetString();
+        const std::wstring savedWatch = app->GetProfileString(profile.section, L"WatchRoot", L"").GetString();
         if (!settings.importQueue && PathEquals(exe_copy::NormalizeRoot(savedWatch), canonical) && hasQueue(savedWatch)) {
             settings.watch = savedWatch; // Preserve the exact watch spelling in the old WAL key.
             settings.importQueue = true;
         }
         const int tokenBytes = WideCharToMultiByte(CP_ACP, 0, settings.token.data(),
             static_cast<int>(settings.token.size()), nullptr, 0, nullptr, nullptr);
-        const bool needsSettings = !ui_path::IsIpv4(settings.ip) || rawPort.empty() || !settings.port ||
+        const bool needsSettings = !profile.zline || !ui_path::IsIpv4(settings.ip) || rawPort.empty() || !settings.port ||
             settings.port > 65535 || tokenBytes <= 0 || tokenBytes > 4096;
         if (needsSettings) {
             SetupDialog dialog(settings);
@@ -989,9 +1667,9 @@ bool EnrollCurrentFolder() {
         InstallControl(control, !existing.empty());
         LaunchEnrollment(control, settings);
         if (needsSettings) {
-            app->WriteProfileString(L"Client", L"ServerIp", settings.ip.c_str());
-            app->WriteProfileString(L"Client", L"Port", std::to_wstring(settings.port).c_str());
-            app->WriteProfileString(L"Client", L"Token", settings.token.c_str());
+            app->WriteProfileString(profile.section, L"ServerIp", settings.ip.c_str());
+            app->WriteProfileString(profile.section, L"Port", std::to_wstring(settings.port).c_str());
+            app->WriteProfileString(profile.section, L"Token", settings.token.c_str());
         }
         OpenController(control);
     } catch (const SetupError& error) {

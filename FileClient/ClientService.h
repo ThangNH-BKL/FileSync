@@ -25,6 +25,7 @@ struct SourceStatus {
 };
 
 DWORD RunDispatcher(std::wstring_view sourceId = {});
+DWORD VerifyWorkerReady(std::wstring_view sourceId);
 std::wstring LocalDirectory(std::wstring directory);
 bool OwnsDirectory(const std::wstring& directory);
 bool CopyBlocksController(const std::wstring& directory);
@@ -36,4 +37,7 @@ DWORD ListSources(std::vector<SourceStatus>& sources);
 DWORD RefreshSources();
 DWORD RequestStop(std::wstring_view password, const std::vector<std::wstring>& ids);
 DWORD RequestStart(std::wstring_view password, const std::vector<std::wstring>& ids);
+DWORD CheckWorkersStopped();
+DWORD ListStoppedClientFolders(std::vector<SourceStatus>& sources);
+DWORD CheckWorkerStopped(const std::wstring& id);
 }

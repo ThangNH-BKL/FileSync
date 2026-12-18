@@ -157,6 +157,7 @@ class FileVersionStore {
         return *store;
     }
     static std::string LegacyId() { return std::string(40, '0'); }
+    static constexpr char kRelayPrimaryId[] = "relay-primary";
     static bool Exists(const std::wstring& p) {
         DWORD a = GetFileAttributesW(p.c_str());
         return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
@@ -207,7 +208,8 @@ class FileVersionStore {
             std::string id, extra;
             unsigned long long n = 0;
             if (line.empty() || !(entry >> id >> n) || (entry >> extra) ||
-                !IsValidFileInstanceId(id) || n > maxIndex || (archiveFormat && n == kArchiveOffset)) return false;
+                (!IsValidFileInstanceId(id) && (allowV1 || id != kRelayPrimaryId || n != 0)) ||
+                n > maxIndex || (archiveFormat && n == kArchiveOffset)) return false;
             const auto index = static_cast<uint32_t>(n);
             if (!positions.insert(index).second || (!Archived(index) && !activeIds.insert(id).second)) return false;
             entries.emplace_back(std::move(id), index);
@@ -397,7 +399,59 @@ class FileVersionStore {
         previous->second = kArchiveOffset + intent.archiveNumber;
         return Save(manifest, entries, key);
     }
+    static bool MigrateLegacyVersions(const std::wstring& serverRoot, const std::wstring& logical,
+            const std::wstring& indexPath, const std::wstring& key, const std::wstring& manifest,
+            const std::string& keyHex, std::string& baselineId, Entries& entries) {
+        const auto legacySidecar = logical + L".fsync.versions";
+        if (IsMissing(legacySidecar)) return true;
+        // Write and flush the replacement metadata before removing the sidecar.
+        Entries old;
+        if (!Load(legacySidecar,old,keyHex,true)) return false;
+        if (entries.empty() && old.size()==1 && old[0].second==0) {
+            if (!baselineId.empty() && baselineId!=old[0].first) return false;
+            if (baselineId.empty()) {
+                if (!RecordBaseline(indexPath,key,old[0].first,serverRoot) || !HideStateRoot(serverRoot)) return false;
+                baselineId=old[0].first;
+            }
+        } else if (entries.empty()) {
+            if (!Save(manifest,old,keyHex) || !HideStateRoot(serverRoot)) return false;
+            entries=std::move(old);
+        } else if (!IsContained(old,entries)) {
+            // Keep a conflicting sidecar available for manual recovery.
+            return false;
+        }
+        return DeleteFileW(legacySidecar.c_str()) || IsMissing(legacySidecar);
+    }
 public:
+    // A relay replacement updates the file at index zero independently of
+    // the source generation. Disown any old mapping before publishing new
+    // bytes so a later normal session cannot archive them under the old ID.
+    static bool ForgetVersionedPrimaryForRelay(const std::wstring& serverRoot,
+            const std::wstring& clientRoot, const std::wstring& logical,
+            const std::wstring& metadataClientRoot = L"") {
+        std::lock_guard<std::mutex> guard(PathLock(serverRoot,clientRoot,logical));
+        std::wstring indexPath,key,manifest;
+        std::string keyHex,baselineId;
+        Entries entries;
+        ArchiveIntent pending;
+        if (!Paths(serverRoot,clientRoot,logical,indexPath,key,metadataClientRoot) ||
+            !StateManifestPath(indexPath,key,manifest,keyHex) ||
+            !ReadBaseline(indexPath,key,baselineId,serverRoot) ||
+            !Load(manifest,entries,keyHex,false,&pending) || pending.archiveNumber ||
+            !MigrateLegacyVersions(serverRoot,logical,indexPath,key,manifest,keyHex,baselineId,entries)) return false;
+        const auto primary = std::find_if(entries.begin(), entries.end(),
+            [](const auto& entry) { return entry.second == 0; });
+        if (primary != entries.end()) {
+            if (primary->first == kRelayPrimaryId) return true;
+            primary->first = kRelayPrimaryId;
+        } else {
+            if (baselineId.empty() || std::any_of(entries.begin(), entries.end(),
+                [](const auto& entry) { return Archived(entry.second); })) return true;
+            entries.emplace_back(kRelayPrimaryId,0u);
+        }
+        return Save(manifest,entries,keyHex) && HideStateRoot(serverRoot);
+    }
+
     static bool ArchiveDeletedGeneration(const std::wstring& serverRoot, const std::wstring& clientRoot,
             const std::wstring& logical, const std::string& identity,
             const std::wstring& metadataClientRoot, std::wstring& archived) {
@@ -457,6 +511,9 @@ public:
             if(!IsMissing(logical+L".fsync.versions"))return false;
             id.clear();
             for(const auto& e:entries)if(e.second==index)id=e.first;
+            // A relay primary has no source generation suitable for a
+            // retention tombstone, even when an old baseline still exists.
+            if(id==kRelayPrimaryId)return false;
             if(index==0&&!baseline.empty() && !std::any_of(entries.begin(), entries.end(),
                 [](const auto& e) {return Archived(e.second);})) {
                 if(!id.empty()&&id!=baseline)return false;
@@ -531,39 +588,15 @@ public:
         std::string keyHex;
         if (!Paths(serverRoot,clientRoot,logical,indexPath,key,metadataClientRoot) ||
             !StateManifestPath(indexPath,key,manifest,keyHex)) return false;
-        const std::wstring legacySidecar = logical + L".fsync.versions";
         std::string baselineId;
         if (!ReadBaseline(indexPath,key,baselineId,serverRoot)) return false;
-        bool hasBaseline=!baselineId.empty();
         Entries entries;
         ArchiveIntent pending;
         if (!Load(manifest,entries,keyHex,false,&pending)) return false;
         if (pending.archiveNumber && !FinishArchive(serverRoot, logical, manifest, keyHex, entries, pending))
             return false;
-
-        // Migration from pre-V6.2. New metadata is written and flushed BEFORE
-        // removing any old sidecar, preventing lost reservations on a crash.
-        if (!IsMissing(legacySidecar)) {
-            Entries old;
-            if (!Load(legacySidecar,old,keyHex,true)) return false;
-            if (entries.empty() && old.size()==1 && old[0].second==0) {
-                // Normal file: one baseline record, no per-file manifest.
-                if (hasBaseline && baselineId!=old[0].first)
-                    return false;
-                if (!hasBaseline) {
-                    if (!RecordBaseline(indexPath,key,old[0].first,serverRoot) || !HideStateRoot(serverRoot)) return false;
-                    baselineId=old[0].first; hasBaseline=true;
-                }
-            } else if (entries.empty()) {
-                if (!Save(manifest,old,keyHex) || !HideStateRoot(serverRoot)) return false;
-                entries=old;
-            } else if (!IsContained(old,entries)) {
-                // Keep the old sidecar for manual recovery rather than guess.
-                return false;
-            }
-            if (!DeleteFileW(legacySidecar.c_str()) && !IsMissing(legacySidecar))
-                return false;
-        }
+        if (!MigrateLegacyVersions(serverRoot,logical,indexPath,key,manifest,keyHex,baselineId,entries)) return false;
+        bool hasBaseline=!baselineId.empty();
 
         // A V5 legacy file may have been adopted (after checking SHA-256) just
         // before a crash; the baseline append succeeded but the manifest remove
@@ -577,7 +610,7 @@ public:
         }
 
         // Generation 0 from an old manifest can be collapsed to baseline.
-        if (entries.size()==1 && entries[0].second==0) {
+        if (entries.size()==1 && entries[0].second==0 && entries[0].first!=kRelayPrimaryId) {
             if (!hasBaseline) {
                 if (!RecordBaseline(indexPath,key,entries[0].first,serverRoot) || !HideStateRoot(serverRoot)) return false;
                 baselineId=entries[0].first; hasBaseline=true;

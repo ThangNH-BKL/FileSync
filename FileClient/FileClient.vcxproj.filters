@@ -10,6 +10,10 @@
     <ClCompile Include="CFClientDlg.cpp"><Filter>Source</Filter></ClCompile>
     <ClCompile Include="ClientService.cpp"><Filter>Source</Filter></ClCompile>
     <ClCompile Include="ServiceInstaller.cpp"><Filter>Source</Filter></ClCompile>
+    <ClCompile Include="ManagedUpdateAgent.cpp"><Filter>Source</Filter></ClCompile>
+    <ClCompile Include="ManagedUpdateSetup.cpp"><Filter>Source</Filter></ClCompile>
+    <ClCompile Include="ManagedUpdateTransaction.cpp"><Filter>Source</Filter></ClCompile>
+    <ClCompile Include="ManagedUpdateTrust.cpp"><Filter>Source</Filter></ClCompile>
     <ClCompile Include="pch.cpp"><Filter>Source</Filter></ClCompile>
   </ItemGroup>
   <ItemGroup>
@@ -18,9 +22,14 @@
     <ClInclude Include="ClientCopyGuard.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ClientService.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ServiceInstaller.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ManagedUpdateAgent.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ManagedUpdateSetup.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ManagedUpdateTransaction.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ManagedUpdateTrust.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="..\Common\ExeCopyPolicy.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="..\Common\ExeCopyWin.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ClientServerIpPolicy.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="ClientLaunchProfile.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="resource.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="..\Common\DashboardAppearance.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="..\Common\DialogActivityLog.h"><Filter>Header</Filter></ClInclude>

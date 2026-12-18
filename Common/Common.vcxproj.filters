@@ -62,6 +62,7 @@
     <ClInclude Include="PathSanitizer.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="FileIo.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ExtensionFilter.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="LatestOnlyRelayPolicy.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="LogFolderPolicy.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ClientReportPolicy.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="RetentionPolicy.h"><Filter>Header</Filter></ClInclude>
@@ -97,6 +98,7 @@
     <ClInclude Include="ExitAuthorization.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ExeCopyPolicy.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ExeCopyWin.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="DirectExeReplace.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="SchedulerThread.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="pch.h"><Filter>Header</Filter></ClInclude>
   </ItemGroup>

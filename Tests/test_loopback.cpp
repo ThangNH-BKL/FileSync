@@ -11,6 +11,7 @@
 #include "Logger.h"
 #include "FileVersionStore.h"
 #include "FrameCodec.h"
+#include "LatestOnlyRelayPolicy.h"
 #include "ClientHealth.h"
 #include "Watcher.h"
 #include <filesystem>
@@ -1185,6 +1186,227 @@ TEST(source_deleted_skips_pending_and_partial_transfer_on_same_session) {
     EXPECT_EQ(server.ClientListDetails().size(), size_t(1));
 }
 
+TEST(latest_only_relay_is_opt_in_for_each_peer_ip) {
+    LatestOnlyRelayPolicy policy;
+    EXPECT_FALSE(policy.IsEnabled("127.0.0.1"));
+    EXPECT_FALSE(policy.SetEnabled("127.0.0.*", true));
+    REQUIRE_TRUE(policy.SetEnabled("127.0.0.1", true));
+    EXPECT_TRUE(policy.IsEnabled("127.0.0.1"));
+    EXPECT_FALSE(policy.IsEnabled("127.0.0.10"));
+    LatestOnlyRelayPolicy restored;
+    restored.Load(policy.Serialize());
+    EXPECT_TRUE(restored.IsEnabled("127.0.0.1"));
+    EXPECT_FALSE(restored.IsEnabled("127.0.0.10"));
+    REQUIRE_TRUE(restored.SetEnabled("127.0.0.1", false));
+    EXPECT_FALSE(restored.IsEnabled("127.0.0.1"));
+}
+
+TEST(latest_only_relay_keeps_one_verified_copy_per_path) {
+    wchar_t temp[MAX_PATH]{}, longTemp[MAX_PATH]{};
+    REQUIRE_TRUE(GetTempPathW(MAX_PATH, temp) > 0);
+    REQUIRE_TRUE(GetLongPathNameW(temp, longTemp, MAX_PATH) > 0);
+    const auto base = fs::path(longTemp) / (L"fs_relay_" + std::to_wstring(GetCurrentProcessId()) +
+        L"_" + std::to_wstring(GetTickCount64()));
+    struct Cleanup {
+        fs::path directory;
+        ~Cleanup() { std::error_code ignored; fs::remove_all(directory, ignored); }
+    } cleanup{base};
+    const auto source = base / L"relay", storage = base / L"server";
+    REQUIRE_TRUE(fs::create_directories(source));
+    REQUIRE_TRUE(fs::create_directories(storage));
+
+    std::wstring relative;
+    REQUIRE_TRUE(server_data_layout::DataRelative("127.0.0.1", source.wstring(), relative));
+    const auto destination = storage / relative;
+    const auto report = destination / L"report.txt";
+    const auto read = [](const fs::path& path) {
+        std::ifstream file(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    const std::string first = "AAAA", second = "BBBB", third = "CCCC";
+    const std::string firstId(40, 'a'), secondId(40, 'b'), thirdId(40, 'c'), fourthId(40, 'd');
+    const std::string name = "report.txt";
+    const auto sha = [](const std::string& bytes) {
+        std::array<uint8_t, 32> digest{};
+        REQUIRE_TRUE(Sha256::HashBuffer(bytes.data(), bytes.size(), digest.data()));
+        return digest;
+    };
+
+    ServerEngine::Config config;
+    config.port = FreeLoopbackPort();
+    REQUIRE_TRUE(config.port != 0);
+    config.token = "latest-only-relay-test";
+    config.serverRootUtf16 = storage.wstring();
+    config.extFilterSpec = "*.txt";
+    config.sched.mode = SchedMode::Window;
+    config.sched.windowStartMin = config.sched.windowEndMin = 0;
+    config.verificationOptionsFromDialog = true;
+    config.fastUnchangedEnabled = true;
+    config.latestOnlyRelayPolicy = std::make_shared<LatestOnlyRelayPolicy>();
+    REQUIRE_TRUE(config.latestOnlyRelayPolicy->SetEnabled("127.0.0.1", true));
+    RecordingUi ui;
+    ServerEngine server(config, &ui);
+    REQUIRE_TRUE(server.Start());
+
+    // Use a raw peer to control physical file identities across replacements.
+    const auto withPeer = [&](const std::vector<TreeEntry>& inventory, const auto& exercise) {
+        struct SocketGuard {
+            SOCKET value = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            ~SocketGuard() { if (value != INVALID_SOCKET) closesocket(value); }
+        } peer;
+        REQUIRE_TRUE(peer.value != INVALID_SOCKET);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(config.port);
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE_TRUE(connect(peer.value, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+        REQUIRE_TRUE(SetSocketNonBlocking(peer.value, true));
+        FrameCodec codec(peer.value);
+        std::atomic<bool> stop{false};
+        std::string error;
+        std::vector<uint8_t> payload;
+        const auto send = [&](MsgType type) {
+            REQUIRE_TRUE(codec.SendFrame(type, payload.data(), static_cast<uint32_t>(payload.size()), 5000, stop, error));
+        };
+        const auto receive = [&](MsgType expected) {
+            for (unsigned control = 0; control < 12; ++control) {
+                MsgType type{};
+                const bool received = codec.RecvFrame(type, payload, 10000, stop, error);
+                if (!received || (type != expected && type != MsgType::HEARTBEAT &&
+                                  type != MsgType::HEARTBEAT_ACK)) ui.DumpLogTail();
+                REQUIRE_TRUE(received);
+                if (type == expected) return;
+                if (type == MsgType::HEARTBEAT) {
+                    payload.clear();
+                    send(MsgType::HEARTBEAT_ACK);
+                } else {
+                    REQUIRE_TRUE(type == MsgType::HEARTBEAT_ACK);
+                }
+            }
+            REQUIRE_TRUE(false);
+        };
+        HelloMsg hello;
+        hello.hostname = "latest-only-relay";
+        hello.ip = kNamedExclusionsCapability;
+        hello.watchRoot = WideToUtf8(source.wstring());
+        hello.token = config.token;
+        hello.exeFolder = "relay";
+        REQUIRE_TRUE(Marshal(hello, payload));
+        send(MsgType::HELLO);
+        receive(MsgType::HELLO_ACK);
+        if (!inventory.empty()) {
+            REQUIRE_TRUE(Marshal(inventory, payload));
+            send(MsgType::TREE_SNAPSHOT);
+        }
+        payload = {1};
+        send(MsgType::TREE_END);
+        exercise(payload, send, receive);
+    };
+    std::string committedId;
+    withPeer({}, [&](auto& payload, const auto& send, const auto& receive) {
+        const auto sendEvent = [&](FileAction action, const std::string& path, const std::string& id, size_t size) {
+            FileEventMsg event{};
+            event.action = action;
+            event.relPath = path;
+            event.size = size;
+            event.instanceId = id;
+            REQUIRE_TRUE(Marshal(event, payload));
+            send(MsgType::FILE_EVENT);
+        };
+        const auto transfer = [&](const std::string& path, const std::string& id, const std::string& bytes,
+                                  const std::array<uint8_t, 32>& baseSha) {
+            sendEvent(FileAction::Modified, path, id, bytes.size());
+            receive(MsgType::V5_SIGNATURE_PAGE);
+            V5SignaturePage page;
+            REQUIRE_TRUE(Unpack(payload.data(), static_cast<uint32_t>(payload.size()), page));
+            REQUIRE_EQ(page.path, path);
+            REQUIRE_EQ(page.expectedInstanceId, id);
+            REQUIRE_EQ(page.baseSha, baseSha);
+            REQUIRE_TRUE(page.last);
+            const auto digest = sha(bytes);
+            FileDoneMsg done{};
+            done.relPath = path;
+            done.finalSize = bytes.size();
+            std::copy(digest.begin(), digest.end(), done.sha256);
+            if (digest == baseSha) {
+                REQUIRE_TRUE(Marshal(done, payload));
+                send(MsgType::V5_UNCHANGED);
+            } else {
+                V5Begin begin{path, bytes.size(), digest, baseSha};
+                REQUIRE_TRUE(Pack(begin, payload));
+                send(MsgType::V5_BEGIN);
+                V5Check check{path, 0, static_cast<uint32_t>(bytes.size()), digest};
+                REQUIRE_TRUE(Pack(check, payload));
+                send(MsgType::V5_CHECK);
+                receive(MsgType::V5_NEED);
+                V5Need need;
+                REQUIRE_TRUE(Unpack(payload.data(), static_cast<uint32_t>(payload.size()), need));
+                REQUIRE_TRUE(need.need && need.path == path && need.dest == 0);
+                V5Bytes literal;
+                literal.path = path;
+                literal.data.assign(bytes.begin(), bytes.end());
+                REQUIRE_TRUE(Pack(literal, payload));
+                send(MsgType::V5_BYTES);
+                REQUIRE_TRUE(Marshal(done, payload));
+                send(MsgType::V5_FINISH);
+            }
+            receive(MsgType::FILE_COMMITTED);
+            FileDoneMsg ack{};
+            REQUIRE_TRUE(Unmarshal(payload.data(), static_cast<uint32_t>(payload.size()), ack));
+            REQUIRE_EQ(ack.relPath, path);
+            REQUIRE_EQ(ack.finalSize, bytes.size());
+            EXPECT_TRUE(std::equal(digest.begin(), digest.end(), ack.sha256));
+        };
+        transfer(name, firstId, first, {});
+        REQUIRE_EQ(read(report), first);
+        transfer(name, secondId, second, sha(first));
+        REQUIRE_EQ(read(report), second);
+        const auto beforeUnchanged = GetFileInstanceId(report.wstring());
+        REQUIRE_TRUE(IsValidFileInstanceId(beforeUnchanged));
+        transfer(name, thirdId, second, sha(second));
+        EXPECT_EQ(GetFileInstanceId(report.wstring()), beforeUnchanged);
+        EXPECT_EQ(read(report), second);
+        EXPECT_FALSE(fs::exists(destination / L"report (1).txt"));
+        EXPECT_FALSE(fs::exists(destination / L"report (2).txt"));
+
+        sendEvent(FileAction::Deleted, name, thirdId, 0);
+        receive(MsgType::CLIENT_DELETE_ACK);
+        FileEventMsg deleted{};
+        REQUIRE_TRUE(Unmarshal(payload.data(), static_cast<uint32_t>(payload.size()), deleted));
+        EXPECT_EQ(deleted.relPath, name);
+        EXPECT_EQ(deleted.instanceId, thirdId);
+        EXPECT_EQ(read(report), second);
+        EXPECT_FALSE(fs::exists(destination / L"report (Client_DL(1)).txt"));
+
+        transfer(name, fourthId, third, sha(second));
+        REQUIRE_EQ(read(report), third);
+        transfer("literal (1).txt", firstId, first, {});
+        EXPECT_EQ(read(destination / L"literal (1).txt"), first);
+        EXPECT_FALSE(fs::exists(destination / L"literal.txt"));
+        committedId = GetFileInstanceId(report.wstring());
+        REQUIRE_TRUE(IsValidFileInstanceId(committedId));
+    });
+
+    REQUIRE_TRUE(WaitFor([&] { return server.ClientListDetails().empty(); }, 10000));
+    const auto expectedHash = sha(third);
+    withPeer({TreeEntry{name, third.size(), 0, firstId}}, [&](auto& payload, const auto& send, const auto& receive) {
+        receive(MsgType::VERIFY_BATCH_REQUEST);
+        std::vector<TreeEntry> batch;
+        REQUIRE_TRUE(Unmarshal(payload.data(), static_cast<uint32_t>(payload.size()), batch));
+        REQUIRE_EQ(batch.size(), size_t(1));
+        REQUIRE_EQ(batch.front().relPath, name);
+        REQUIRE_EQ(batch.front().instanceId, firstId);
+        payload = fast_unchanged::Encode({{true, expectedHash}});
+        send(MsgType::VERIFY_BATCH_HASHES);
+        receive(MsgType::VERIFY_BATCH_ACK);
+        REQUIRE_EQ(payload, std::vector<uint8_t>{1});
+    });
+    EXPECT_EQ(read(report), third);
+    EXPECT_EQ(GetFileInstanceId(report.wstring()), committedId);
+    EXPECT_FALSE(fs::exists(destination / L"report (1).txt"));
+    EXPECT_FALSE(fs::exists(destination / L"report (2).txt"));
+}
+
 TEST(source_deleted_live_client_continues_after_delete_pending) {
     wchar_t temp[MAX_PATH]{}, longTemp[MAX_PATH]{};
     REQUIRE_TRUE(GetTempPathW(MAX_PATH, temp) > 0);
@@ -1285,6 +1507,11 @@ TEST(source_deleted_live_client_continues_after_delete_pending) {
 }
 
 TEST(copy_exit_rejects_missing_invalid_and_mismatched_authorization) {
+    exe_copy::Digest referenceMac{};
+    REQUIRE_TRUE(exit_authorization::RequestMac(exe_copy::Wire{}, "sync-token", referenceMac));
+    EXPECT_EQ(Sha256ToHex(referenceMac.data()),
+        std::string("dbcd0bc02913597c8ceb199921641319659b7583892b4c20bc1b1b6fce89abe2"));
+
     exe_copy::Record request;
     request.kind = exe_copy::Kind::Request;
     request.boot.front() = 1;

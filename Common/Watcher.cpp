@@ -208,26 +208,24 @@ void Watcher::AddPending(const std::string& relPath, FileAction action,
     // Stat target cua event (deleted: file may already be absent).
     std::wstring targetRel = Utf8ToWide(log_folder::Target(msg));
     std::wstring full = JoinPath(rootNorm_, targetRel);
-    // A directory named Log is excluded even when the notification names
-    // the directory itself, not a file below it. If a Log directory is
-    // moved OUT of the exclusion, reconcile its newly eligible subtree.
-    const bool targetIsLogName=log_folder::ExcludedDirectory(targetRel);
+    // A renamed excluded directory can become eligible at its new path.
+    const bool targetExcluded=log_folder::ExcludedSyncDirectory(targetRel);
     const bool fromExcludedDirectory=action==FileAction::Renamed &&
-        log_folder::ExcludedDirectory(relPath);
-    if(targetIsLogName || fromExcludedDirectory) {
+        log_folder::ExcludedSyncDirectory(relPath);
+    if(targetExcluded || fromExcludedDirectory) {
         const DWORD attrs=GetFileAttributesW(full.c_str());
         if(attrs!=INVALID_FILE_ATTRIBUTES && (attrs&FILE_ATTRIBUTE_DIRECTORY)) {
-            if(targetIsLogName) return;
+            if(targetExcluded) return;
             QueueDirectoryContents(full); return;
         }
-        // Do not queue a vanished directory notification named Log.
-        if(targetIsLogName && attrs==INVALID_FILE_ATTRIBUTES) return;
+        // Preserve deletion notifications for files with a marker in their basename.
+        if(attrs==INVALID_FILE_ATTRIBUTES && log_folder::ExcludedDirectory(targetRel)) return;
     }
 
     const DWORD attrs=GetFileAttributesW(full.c_str());
     if(attrs!=INVALID_FILE_ATTRIBUTES && (attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))) {
         pending_.erase(msg.relPath);
-        if(!(attrs&FILE_ATTRIBUTE_REPARSE_POINT) && !log_folder::ExcludedDirectory(targetRel) &&
+        if(!(attrs&FILE_ATTRIBUTE_REPARSE_POINT) && !targetExcluded &&
            (action==FileAction::Created || action==FileAction::Renamed)) QueueDirectoryContents(full);
         return;
     }
@@ -272,7 +270,10 @@ void Watcher::QueueDirectoryContents(const std::wstring& first){
             if(++visited>2048){overflow=true;break;}
             if(fd.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)continue;
             auto full=JoinPath(dir,fd.cFileName);
-            if(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY){if(!log_folder::DirectoryName(fd.cFileName))stack.push_back(std::move(full));continue;}
+            if(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY){
+                if(!log_folder::ExcludedSyncDirectory(fd.cFileName)) stack.push_back(std::move(full));
+                continue;
+            }
             auto rel=full.substr(rootNorm_.size());
             if(!rel.empty()&&(rel[0]==L'\\'||rel[0]==L'/'))rel.erase(0,1);
             AddPending(WideToUtf8(rel),FileAction::Created);
@@ -321,7 +322,7 @@ void Watcher::FullRescan() {
             std::wstring full = JoinPath(dir, fd.cFileName);
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 if(!(fd.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) &&
-                   !log_folder::DirectoryName(fd.cFileName)) stack.push_back(full);
+                   !log_folder::ExcludedSyncDirectory(fd.cFileName)) stack.push_back(full);
             } else {
                 if(fd.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) continue;
                 std::wstring rel = full.substr(rootNorm_.size());

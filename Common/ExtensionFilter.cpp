@@ -159,6 +159,10 @@ std::string ExtensionFilter::Spec() const {
     std::string out;for(const auto& ext:sorted){if(!out.empty())out+=",";out+=ext;}return out;
 }
 
+bool ExtensionFilter::IsExcludedFolderName(std::wstring_view name) const {
+    return MatchesName(name, excludedFolderNames_);
+}
+
 bool ExtensionFilter::Accept(const std::string& relPathUtf8) const {
     if (log_folder::ExcludedFile(relPathUtf8, skipLog_)) return false;
     if (!folderNames_.empty() || HasExclusions()) {

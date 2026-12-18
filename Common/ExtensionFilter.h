@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_set>
 
@@ -21,6 +22,7 @@ public:
     const std::string& ExcludedFolderSpec() const noexcept { return excludedFolderSpec_; }
     const std::string& ExcludedFileSpec() const noexcept { return excludedFileSpec_; }
     bool HasExclusions() const noexcept { return !excludedFolderNames_.empty() || !excludedFileNames_.empty(); }
+    bool IsExcludedFolderName(std::wstring_view name) const;
     void SetSkipLog(bool skip) noexcept { skipLog_ = skip; }
     bool SkipLog() const noexcept { return skipLog_; }
 

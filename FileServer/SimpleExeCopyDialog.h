@@ -20,11 +20,10 @@ class SimpleExeCopyDialog : public CDialogEx {
 public:
     using LiveSnapshot = std::function<std::vector<fsyn::ClientConnectionInfo>()>;
     SimpleExeCopyDialog(std::vector<fsyn::exe_copy::Target> targets,
-                        fsyn::exe_copy::ExitRequester requestExit,
                         LiveSnapshot liveSnapshot,
                         size_t initialSelection, CWnd* parent = nullptr)
         : CDialogEx(IDD_SIMPLE_EXE_COPY, parent), targets_(std::move(targets)),
-          requestExit_(std::move(requestExit)), liveSnapshot_(std::move(liveSnapshot)),
+          liveSnapshot_(std::move(liveSnapshot)),
           initialSelection_(initialSelection) {}
     ~SimpleExeCopyDialog() override;
     void RequestClose(); // UI thread; finish the active HostKey before closing.
@@ -38,7 +37,6 @@ protected:
     afx_msg void OnAllKnown();
     afx_msg void OnClear();
     afx_msg void OnBrowse();
-    afx_msg void OnCheck();
     afx_msg void OnCopy();
     afx_msg void OnDetails(NMHDR* header, LRESULT* result);
     afx_msg void OnTimer(UINT_PTR timer);
@@ -47,7 +45,7 @@ protected:
     afx_msg void OnSettingChange(UINT flags, LPCTSTR section);
 
 private:
-    enum class Action { Browse, Check, Copy };
+    enum class Action { Browse, Copy };
     struct RowResult { size_t index; fsyn::exe_copy::Target target; };
     struct Job {
         Action action = Action::Browse;
@@ -64,13 +62,11 @@ private:
     void RefreshOnline();
     void SetBusy(bool busy);
     void StartBrowse(const std::wstring& path);
-    void StartBatch(Action action);
     void FinishWorker();
     bool StartTimer();
 
     static constexpr UINT_PTR TimerId = 33010;
     std::vector<fsyn::exe_copy::Target> targets_;
-    fsyn::exe_copy::ExitRequester requestExit_;
     LiveSnapshot liveSnapshot_;
     size_t initialSelection_ = static_cast<size_t>(-1);
     CListCtrl list_;

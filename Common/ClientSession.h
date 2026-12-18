@@ -54,6 +54,7 @@ public:
         ExtensionFilter filter;          // bản sao (thread-safe)
         std::shared_ptr<GlobalTransferControl> transferControl;
         std::shared_ptr<HostKeyPolicy> hostKeyPolicy;
+        bool latestOnlyRelay = false; // Copied from policy at connection admission.
         bool retentionEnabled = false;
         bool noResyncDeleted = false;
         std::shared_ptr<retention_history::History> deletionHistory;
@@ -67,6 +68,8 @@ public:
 
     void Start();
     void Stop();
+    void RequestReconnect() { CancelSession(); }
+    bool UsesLatestOnlyRelay() const { return params_.latestOnlyRelay; }
     // Bounded enqueue only; the owning session thread performs network I/O.
     bool EnqueueExitForCopy(const exe_copy::Record& request,std::string& error);
 
@@ -126,6 +129,7 @@ private:
     void HandleSourceMissingNotice(const std::vector<uint8_t>& payload);
     void LogSourceSkipped(const std::string& path, uint64_t stagedBytes, uint64_t receivedBytes);
     bool ProcessClientDeletion();
+    bool ResolveDestination(const std::wstring& logical, const std::string& id, VersionPlan& plan) const;
     std::deque<FileEventMsg> clientDeletions_;
     std::unordered_map<std::string, std::string> deletedGenerations_;
     bool SendV5Signatures(const std::string& path);

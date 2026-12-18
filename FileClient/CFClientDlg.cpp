@@ -3,6 +3,7 @@
 #include "resource.h"
 #include "Util.h"
 #include "DefaultTokenPolicy.h"
+#include "ClientLaunchProfile.h"
 #include "ExitAuthorization.h"
 #include "WinSingleInstance.h"
 #include "ClientServerIpPolicy.h"
@@ -229,37 +230,38 @@ void CFClientDlg::OnToggleToken() {
 
 void CFClientDlg::LoadSettings() {
     CWinApp* app = AfxGetApp();
+    const auto profile = fsyn::client_launch::Current();
     // An existing Registry profile overrides GetProfileString's default.
     // Resolve and persist the old localhost default before tray auto-start.
-    const CStringW savedIp = app->GetProfileString(L"Client", L"ServerIp", L"");
-    const CStringW resolvedIp(fsyn::client_server_ip::Resolve(
+    const CStringW savedIp = app->GetProfileString(profile.section, L"ServerIp", profile.ip);
+    const CStringW resolvedIp = (savedIp.IsEmpty() || profile.zline) ? savedIp : CStringW(fsyn::client_server_ip::Resolve(
         static_cast<LPCWSTR>(savedIp)).c_str());
     GetDlgItem(IDC_EDIT_IP)->SetWindowTextW(resolvedIp);
     if (resolvedIp != savedIp) {
-        if (!app->WriteProfileString(L"Client", L"ServerIp", resolvedIp)) {
+        if (!app->WriteProfileString(profile.section, L"ServerIp", resolvedIp)) {
             AppendLog("WARN: cannot save migrated ServerIp; using resolved IP for this session.");
         }
     }
     // Migrate ONLY the legacy 9000 value; preserve any explicit custom port.
-    CStringW savedPort=app->GetProfileString(L"Client",L"Port",L"9797");
+    CStringW savedPort=app->GetProfileString(profile.section,L"Port",L"9797");
     savedPort.Trim();
     if(fsyn::instance_identity::MigrateLegacyClientPort(static_cast<LPCWSTR>(savedPort))) {
         savedPort=L"9797";
-        app->WriteProfileString(L"Client",L"Port",savedPort);
+        app->WriteProfileString(profile.section,L"Port",savedPort);
     }
     GetDlgItem(IDC_EDIT_PORT)->SetWindowTextW(savedPort);
     // Explicit requirement: default to the directory containing FileClient.exe
     // every time the application starts. Browse remains an optional session override.
     CStringW exeDir = FileClientExecutableDirectory();
     GetDlgItem(IDC_EDIT_WATCH)->SetWindowTextW(exeDir.IsEmpty()
-        ? app->GetProfileString(L"Client", L"WatchRoot", L"") : exeDir);
+        ? app->GetProfileString(profile.section, L"WatchRoot", L"") : exeDir);
     // Migrate the legacy default before automatic startup; preserve custom tokens.
-    const CStringW savedToken = app->GetProfileString(L"Client", L"Token", L"");
-    const CStringW resolvedToken(fsyn::default_token::Resolve(
+    const CStringW savedToken = app->GetProfileString(profile.section, L"Token", profile.token);
+    const CStringW resolvedToken = (savedToken.IsEmpty() || profile.zline) ? savedToken : CStringW(fsyn::default_token::Resolve(
         static_cast<LPCWSTR>(savedToken)).c_str());
     GetDlgItem(IDC_EDIT_TOKEN)->SetWindowTextW(resolvedToken);
     if (resolvedToken != savedToken) {
-        if (!app->WriteProfileString(L"Client", L"Token", resolvedToken)) {
+        if (!app->WriteProfileString(profile.section, L"Token", resolvedToken)) {
             AppendLog("WARN: cannot save migrated Token; using resolved token for this session.");
         }
     }
@@ -267,11 +269,12 @@ void CFClientDlg::LoadSettings() {
 
 void CFClientDlg::SaveSettings() {
     CWinApp* app = AfxGetApp();
+    const auto profile = fsyn::client_launch::Current();
     CString s;
-    GetDlgItem(IDC_EDIT_IP)->GetWindowTextW(s);      app->WriteProfileString(L"Client", L"ServerIp", s);
-    GetDlgItem(IDC_EDIT_PORT)->GetWindowTextW(s);    app->WriteProfileString(L"Client", L"Port", s);
-    GetDlgItem(IDC_EDIT_WATCH)->GetWindowTextW(s);   app->WriteProfileString(L"Client", L"WatchRoot", s);
-    GetDlgItem(IDC_EDIT_TOKEN)->GetWindowTextW(s);   app->WriteProfileString(L"Client", L"Token", s);
+    GetDlgItem(IDC_EDIT_IP)->GetWindowTextW(s);      app->WriteProfileString(profile.section, L"ServerIp", s);
+    GetDlgItem(IDC_EDIT_PORT)->GetWindowTextW(s);    app->WriteProfileString(profile.section, L"Port", s);
+    GetDlgItem(IDC_EDIT_WATCH)->GetWindowTextW(s);   app->WriteProfileString(profile.section, L"WatchRoot", s);
+    GetDlgItem(IDC_EDIT_TOKEN)->GetWindowTextW(s);   app->WriteProfileString(profile.section, L"Token", s);
 }
 
 void CFClientDlg::EnableConfig(bool enabled) {
@@ -568,6 +571,16 @@ LRESULT CFClientDlg::OnTrayIcon(WPARAM, LPARAM lp) {
 }
 
 LRESULT CFClientDlg::OnTrayStartup(WPARAM, LPARAM) {
+    CString ip, port, token;
+    GetDlgItemTextW(IDC_EDIT_IP, ip);
+    GetDlgItemTextW(IDC_EDIT_PORT, port);
+    GetDlgItemTextW(IDC_EDIT_TOKEN, token);
+    unsigned number = 0;
+    if (!fsyn::ui_path::IsIpv4(ip.GetString()) ||
+        !fsyn::ui_server_limits::Parse(port.GetString(), 1, 65535, number) || token.IsEmpty()) {
+        ShowMainWindow();
+        return 0;
+    }
     // Hide the window and start synchronization using saved settings.
     if (trayInstalled_ && !allowDialogVisible_) {
         allowDialogVisible_ = false;

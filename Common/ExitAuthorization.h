@@ -48,12 +48,19 @@ inline bool CheckPassword(std::wstring_view password) {
 
 inline bool RequestMac(const exe_copy::Wire& wire, const std::string& token, exe_copy::Digest& mac) {
     if (token.empty() || token.size() > 4096) return false;
-    std::string input(wire.begin(), wire.end());
-    input += token;
     HmacProvider provider;
-    return provider.handle && BCryptHash(provider.handle, const_cast<PUCHAR>(Verifier.data()),
-        static_cast<ULONG>(Verifier.size()), reinterpret_cast<PUCHAR>(input.data()),
-        static_cast<ULONG>(input.size()), mac.data(), static_cast<ULONG>(mac.size())) == 0;
+    if (!provider.handle) return false;
+
+    // Windows 7 supports CNG's streaming hash API and provider-managed storage.
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    if (BCryptCreateHash(provider.handle, &hash, nullptr, 0, const_cast<PUCHAR>(Verifier.data()),
+        static_cast<ULONG>(Verifier.size()), 0) != 0) return false;
+    const bool ok = BCryptHashData(hash, const_cast<PUCHAR>(wire.data()), static_cast<ULONG>(wire.size()), 0) == 0 &&
+        BCryptHashData(hash, reinterpret_cast<PUCHAR>(const_cast<char*>(token.data())),
+            static_cast<ULONG>(token.size()), 0) == 0 &&
+        BCryptFinishHash(hash, mac.data(), static_cast<ULONG>(mac.size()), 0) == 0;
+    BCryptDestroyHash(hash);
+    return ok;
 }
 
 inline bool Encode(const exe_copy::Record& request, const std::string& token, AuthorizedRequest& output) {

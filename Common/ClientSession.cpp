@@ -447,6 +447,7 @@ bool ClientSession::DoHandshake() {
     }
     LogSession(LogLevel::Info,"LAYOUT accepted HostKey="+key+
         " dest="+compact_log::Quote(WideToUtf8(clientRoot_)));
+    if (params_.latestOnlyRelay) LogSession(LogLevel::Info, "SYNC: keep latest only for relay IP");
     if (!FileIo::EnsureParentDir(JoinPath(clientRoot_, L"dummy"))) {
         SendError(ErrorCode::Io, "cannot create client root");
         LogSessionWin32(LogLevel::Error, "session: ensure client root", GetLastError());
@@ -786,7 +787,7 @@ void ClientSession::HandleVerifyBatch(const std::vector<uint8_t>& payload){
         if(hashes[i].available&&std::chrono::steady_clock::now()<deadline&&
            PathSanitizer::Validate(clientRoot_,item.relPath,full)){
             VersionPlan plan;
-            if(FileVersionStore::Resolve(params_.serverRootUtf16,clientRoot_,full,item.instanceId,plan,metadataRoot_)&&
+            if(ResolveDestination(full,item.instanceId,plan)&&
                plan.destinationExisted&&!plan.legacyAdoption&&!plan.base.empty()&&
                _wcsicmp(plan.base.c_str(),plan.destination.c_str())==0){
                 ReadLease file;
@@ -964,7 +965,7 @@ void ClientSession::ScheduleSyncIfNeeded(const std::string& relPathUtf8,
 
 bool ClientSession::ProcessClientDeletion() {
     const auto& event = clientDeletions_.front();
-    if (!params_.noResyncDeleted) {
+    if (!params_.noResyncDeleted && !params_.latestOnlyRelay) {
         std::shared_lock<std::shared_mutex> retentionLock;
         if (params_.retentionEnabled) {
             retentionLock = std::shared_lock<std::shared_mutex>(
@@ -1257,8 +1258,16 @@ bool ClientSession::PublishTransferStage(const std::wstring& stage, const std::w
         if (!adjacent.Prepare(parent, stage, expectedSha)) return false;
         publish = &adjacent.path;
     }
-    if (params_.hostKeyPolicy && params_.hostKeyPolicy->IsPaused(HostKey())) return false;
+    if (stop_.load() || (params_.hostKeyPolicy && params_.hostKeyPolicy->IsPaused(HostKey()))) return false;
     if (params_.retentionEnabled && !retention::StampStage(*publish)) return false;
+    if (params_.latestOnlyRelay &&
+        !FileVersionStore::ForgetVersionedPrimaryForRelay(params_.serverRootUtf16, clientRoot_,
+            destination, metadataRoot_)) {
+        LogSession(LogLevel::Error, "Relay update cannot safely preserve the version metadata for " +
+            compact_log::Quote(WideToUtf8(destination)));
+        return false;
+    }
+    if (stop_.load() || (params_.hostKeyPolicy && params_.hostKeyPolicy->IsPaused(HostKey()))) return false;
     const bool committed = replace ? FileIo::AtomicReplace(*publish, destination)
         : MoveFileExW(publish->c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
     if (!committed) return false;
@@ -1682,6 +1691,26 @@ void ClientSession::RetryBadReconstruction(const std::string& path) {
     TryStartNextFile();
 }
 
+bool ClientSession::ResolveDestination(const std::wstring& logical, const std::string& id, VersionPlan& plan) const {
+    if (!params_.latestOnlyRelay) {
+        return FileVersionStore::Resolve(params_.serverRootUtf16, clientRoot_, logical, id, plan, metadataRoot_);
+    }
+    if (!IsValidFileInstanceId(id)) return false;
+    const auto attributes = GetFileAttributesW(logical.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const auto error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return false;
+    } else if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return false;
+    }
+    plan = VersionPlan{};
+    plan.identity = id;
+    plan.destination = logical;
+    plan.destinationExisted = attributes != INVALID_FILE_ATTRIBUTES;
+    if (plan.destinationExisted) plan.base = logical;
+    return true;
+}
+
 bool ClientSession::SendV5Signatures(const std::string& path) {
     std::wstring full;
     if (!PathSanitizer::Validate(clientRoot_, path, full)) return false;
@@ -1689,8 +1718,7 @@ bool ClientSession::SendV5Signatures(const std::string& path) {
     if (id == fileInstances_.end()) return false;
     VersionPlan plan;
     const auto beforeResolve=perf::Clock::now();
-    const bool resolved=FileVersionStore::Resolve(params_.serverRootUtf16,
-                                                  clientRoot_,full,id->second,plan,metadataRoot_);
+    const bool resolved=ResolveDestination(full,id->second,plan);
     if(perf::Enabled()) perfMetaResolveUs_+=perf::Us(beforeResolve,perf::Clock::now());
     if (!resolved) {
         LogSession(LogLevel::Error, "versioning: cannot reserve destination for " + path);
@@ -1712,6 +1740,7 @@ bool ClientSession::SendV5Signatures(const std::string& path) {
     const auto beforeSig=perf::Clock::now();
     FileIo committed;
     const bool baseExists = !plan.base.empty() && committed.OpenForRead(plan.base);
+    if (params_.latestOnlyRelay && plan.destinationExisted && !baseExists) return false;
     const uint64_t baseSize = baseExists ? committed.Size() : 0;
     const uint32_t blockSize = SelectDeltaBlockSize(baseSize);
     V5SignaturePage pg;
@@ -2003,10 +2032,11 @@ void ClientSession::HandleV5Finish(const std::vector<uint8_t>& payload) {
     // An operator may pause a HostKey while a large SHA-256 calculation is
     // running. Do not publish new data after such a pause.
     if (params_.hostKeyPolicy && params_.hostKeyPolicy->IsPaused(HostKey())) return;
-    // New generation: NO replace flag. Even if another process creates this
-    // name between the collision check and commit, preserve its file.
+    const bool sameRelayContent = params_.latestOnlyRelay && v5_.destinationExistedAtStart &&
+        std::memcmp(finalSha, v5_.baseSha.data(), 32) == 0;
     const auto beforeCommit=perf::Clock::now();
-    const bool committed = PublishTransferStage(v5_.stagePath, v5_.destination,
+    if (sameRelayContent) FileIo::DeleteFileQuiet(v5_.stagePath);
+    const bool committed = sameRelayContent || PublishTransferStage(v5_.stagePath, v5_.destination,
                                                  v5_.destinationExistedAtStart, done.sha256);
     if(perf::Enabled()) perfCommitUs_+=perf::Us(beforeCommit,perf::Clock::now());
     if (!committed) {
@@ -2018,7 +2048,7 @@ void ClientSession::HandleV5Finish(const std::vector<uint8_t>& payload) {
     const std::string savedRel = savedPath.size() > clientRoot_.size()+1
         ? WideToUtf8(savedPath.substr(clientRoot_.size()+1)) : v5_.path;
     if(!RememberVerified(v5_.destination,v5AdvertisedInstanceId_))return;
-    if(!perf::QuietSuccess()) {
+    if(!sameRelayContent && !perf::QuietSuccess()) {
         auto line=compact_log::Done(v5_.path,v5_.finalSize,v5_.transferredBytes);
         if(savedRel!=v5_.path)line+=" saved="+compact_log::Quote(savedRel);
         if(perf::Enabled())line+=" ReusedBytes="+std::to_string(copied+stagedReuse)+
@@ -2031,7 +2061,7 @@ void ClientSession::HandleV5Finish(const std::vector<uint8_t>& payload) {
     if (actualDestination.size() > clientRoot_.size() + 1)
         NotifyTreeUpdate(WideToUtf8(actualDestination.substr(clientRoot_.size() + 1)));
     else NotifyTreeUpdate(committedPath);
-    SendCommitted(done);
+    SendCommitted(done, !sameRelayContent);
 }
 
 void ClientSession::HandleV5Unchanged(const std::vector<uint8_t>& payload) {

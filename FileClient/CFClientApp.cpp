@@ -2,9 +2,11 @@
 #include "CFClientApp.h"
 #include "CFClientDlg.h"
 #include "ClientService.h"
+#include "ManagedUpdateAgent.h"
 #include "ServiceInstaller.h"
 #include "WinSingleInstance.h"
 #include <afxcmn.h>
+#include <afxdlgs.h>
 #include <shellapi.h>
 #include <thread>
 #include <algorithm>
@@ -337,6 +339,18 @@ private:
     }
     afx_msg void OnStartSelected() { RunAction(ServiceAction::Start); }
     afx_msg void OnStopSelected() { RunAction(ServiceAction::Stop); }
+    void ChooseRelease(bool folders) {
+        if (passwordDialog_ || closing_) return;
+        CFileDialog picker(TRUE, L"exe", L"FileClient.exe",
+            OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST, L"Executable (*.exe)|*.exe||", this);
+        if (picker.DoModal() != IDOK) return;
+        CWaitCursor wait;
+        const std::wstring path = picker.GetPathName().GetString();
+        if (folders) fsyn::service_installer::CopyStoppedClientFolders(GetSafeHwnd(), path);
+        else fsyn::service_installer::ChooseInstalledClientCopy(GetSafeHwnd(), path);
+    }
+    afx_msg void OnCopyClientExe() { ChooseRelease(false); }
+    afx_msg void OnCopyClientFolders() { ChooseRelease(true); }
     afx_msg void OnExit() { CloseController(); }
     afx_msg void OnSelectAll() {
         const bool check = IsDlgButtonChecked(IDC_SERVICE_SELECT_ALL) != BST_CHECKED;
@@ -415,6 +429,8 @@ BEGIN_MESSAGE_MAP(ServiceControlDialog, CDialogEx)
     ON_BN_CLICKED(IDC_BTN_START, &ServiceControlDialog::OnStopAll)
     ON_BN_CLICKED(IDC_SERVICE_START_SELECTED, &ServiceControlDialog::OnStartSelected)
     ON_BN_CLICKED(IDC_SERVICE_STOP_SELECTED, &ServiceControlDialog::OnStopSelected)
+    ON_BN_CLICKED(IDC_SERVICE_COPY_EXE, &ServiceControlDialog::OnCopyClientExe)
+    ON_BN_CLICKED(IDC_SERVICE_COPY_FOLDERS, &ServiceControlDialog::OnCopyClientFolders)
     ON_BN_CLICKED(IDC_SERVICE_SELECT_ALL, &ServiceControlDialog::OnSelectAll)
     ON_NOTIFY(LVN_ITEMCHANGED, IDC_SERVICE_SOURCES, &ServiceControlDialog::OnSelectionChanged)
     ON_NOTIFY(NM_CLICK, IDC_SERVICE_SOURCES, &ServiceControlDialog::OnSourceClicked)
@@ -427,12 +443,35 @@ CFClientApp theApp;
 
 BOOL CFClientApp::InitInstance() {
     constexpr std::wstring_view workerArgument = L"--source-service ";
+    constexpr std::wstring_view verifyArgument = L"--verify-source ";
     const std::wstring_view arguments(m_lpCmdLine);
+    if (arguments == fsyn::managed_update::AgentArgument)
+        ::ExitProcess(fsyn::service_installer::RunNativeUpdateAgent());
+    const auto command = [arguments](std::wstring_view name) {
+        return arguments == name || (arguments.size() > name.size() &&
+            arguments.substr(0, name.size()) == name && arguments[name.size()] == L' ');
+    };
+    if (command(fsyn::managed_update::SetupArgument))
+        ::ExitProcess(fsyn::service_installer::RunNativeUpdateSetup(false));
+    if (command(fsyn::managed_update::ApproveArgument))
+        ::ExitProcess(fsyn::service_installer::RunNativeUpdateSetup(true));
+    if (command(fsyn::service_installer::CopyInstalledArgument))
+        ::ExitProcess(fsyn::service_installer::RunInstalledClientCopy());
+    constexpr auto managedControl = fsyn::service_installer::ManagedControlArgument;
+    if (command(managedControl)) {
+        auto parameters = arguments.substr(managedControl.size());
+        if (!parameters.empty()) parameters.remove_prefix(1);
+        ::ExitProcess(fsyn::service_installer::RunManagedUpdateControl(parameters));
+    }
+    if (arguments.substr(0, verifyArgument.size()) == verifyArgument)
+        ::ExitProcess(fsyn::client_service::VerifyWorkerReady(arguments.substr(verifyArgument.size())));
     if (arguments.substr(0, workerArgument.size()) == workerArgument)
         ::ExitProcess(fsyn::client_service::RunDispatcher(arguments.substr(workerArgument.size())));
     if (wcscmp(m_lpCmdLine, L"--service") == 0) {
         ::ExitProcess(fsyn::client_service::RunDispatcher());
     }
+    if (arguments.empty() && fsyn::service_installer::IsStagedUpdateImage())
+        ::ExitProcess(fsyn::service_installer::RunStagedUpdate());
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&controls);
     CWinApp::InitInstance();

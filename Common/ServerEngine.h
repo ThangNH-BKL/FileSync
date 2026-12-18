@@ -9,6 +9,7 @@
 #include "ExtensionFilter.h"
 #include "Scheduler.h"
 #include "HostKeyPolicy.h"
+#include "LatestOnlyRelayPolicy.h"
 #include "VerificationBenchmark.h"
 #include "ExeCopyPolicy.h"
 #include <windows.h>
@@ -49,6 +50,7 @@ public:
         bool         fastUnchangedEnabled = true;
         bool         comparisonLogEnabled = false;
         std::shared_ptr<HostKeyPolicy> hostKeyPolicy; // shared live pause-list
+        std::shared_ptr<LatestOnlyRelayPolicy> latestOnlyRelayPolicy;
         uint64_t     inboundBytesPerSecond = 4ull * 1024 * 1024;
         bool         adaptiveServerFlow = true;
         uint64_t     adaptiveMaximumBytesPerSecond = 10ull * 1024 * 1024;
@@ -67,6 +69,7 @@ public:
     // UI có thể gọi để biết danh sách client
     std::vector<std::pair<std::string, std::string>> ClientList() const; // <hostKey, peerIp>
     std::vector<ClientConnectionInfo> ClientListDetails() const; // UI only, includes original WatchRoot
+    void ReconnectLatestOnlyRelayIp(const std::string& ip);
     // True means queued on one matching live session, never that Client exited.
     bool RequestClientExitForCopy(const std::string& hostKey,const std::string& peerIp,
         const std::string& watchRoot,const exe_copy::Record& request,std::string& error);

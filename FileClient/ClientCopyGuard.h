@@ -1,6 +1,7 @@
 #pragma once
 // Process-lifetime guard and clean-stop receipt for FileClient updates.
 #include "ExeCopyWin.h"
+#include "ClientLaunchProfile.h"
 
 namespace fsyn { namespace exe_copy {
 class ClientCopyGuard {
@@ -22,7 +23,8 @@ public:
         wchar_t image[32768]{};
         const DWORD count=GetModuleFileNameW(nullptr,image,_countof(image));
         if(root_.empty()||!PlainRoot(root_)||!count||count>=_countof(image)||
-           Fold(std::wstring(image,count))!=Fold(ExePath(root_))) {
+           (Fold(std::wstring(image,count))!=Fold(ExePath(root_)) &&
+            Fold(std::wstring(image,count))!=Fold(root_+L"\\"+client_launch::ZlineImage))) {
             detail_=L"Copy EXE unavailable: run FileClient.exe from a normal local folder.";
             return true;
         }
@@ -45,7 +47,7 @@ public:
             detail_=L"Copy EXE unavailable: cannot initialize the lifecycle record.";
             guard_.reset();return true;
         }
-        image_=OpenRead(ExePath(root_));
+        image_=OpenRead(image);
         if(!image_) {
             detail_=L"Copy EXE unavailable: cannot keep a read lock on FileClient.exe.";
             guard_.reset();return true;

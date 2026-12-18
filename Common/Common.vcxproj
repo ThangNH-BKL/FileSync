@@ -99,6 +99,7 @@
     <ClInclude Include="PathSanitizer.h" />
     <ClInclude Include="FileIo.h" />
     <ClInclude Include="ExtensionFilter.h" />
+    <ClInclude Include="LatestOnlyRelayPolicy.h" />
     <ClInclude Include="LogFolderPolicy.h" />
     <ClInclude Include="ClientReportPolicy.h" />
     <ClInclude Include="RetentionPolicy.h" />
@@ -134,6 +135,7 @@
     <ClInclude Include="ExeCopyPolicy.h" />
     <ClInclude Include="ExitAuthorization.h" />
     <ClInclude Include="ExeCopyWin.h" />
+    <ClInclude Include="DirectExeReplace.h" />
     <ClInclude Include="SchedulerThread.h" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="targetver.h" />

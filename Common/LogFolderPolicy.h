@@ -1,7 +1,8 @@
 #pragma once
 // V8.6.18: fixed folder exclusion, independent of extension filter.
-// Exclude exact directory components Log/Logs and FileClient diagnostic logs.
+// Exclude Log/Logs, temporary sync subtrees and FileClient diagnostic logs.
 // V8.6.29: optional Server-controlled .log suffix exclusion for ordinary data.
+#include <algorithm>
 #include <string_view>
 #include "Protocol.h"
 
@@ -14,20 +15,34 @@ template<class C> inline bool Name(std::basic_string_view<C> s) noexcept {
         (s[0]==C('L') || s[0]==C('l')) && (s[1]==C('O') || s[1]==C('o')) &&
         (s[2]==C('G') || s[2]==C('g'));
 }
-template<class C> inline bool Path(std::basic_string_view<C> s, bool includeFinal) noexcept {
+template<class C> inline bool ContainsFolderMarker(std::basic_string_view<C> component, std::string_view marker) noexcept {
+    const auto matches = [](C character, char expected) {
+        if (character >= C('A') && character <= C('Z')) character = C(character - C('A') + C('a'));
+        return character == C(expected);
+    };
+    return std::search(component.begin(), component.end(), marker.begin(), marker.end(), matches) != component.end();
+}
+template<class C> inline bool Path(std::basic_string_view<C> s, bool includeFinal, bool syncSubtree = false) noexcept {
+    const auto excluded = [syncSubtree](std::basic_string_view<C> component) {
+        return Name(component) || (syncSubtree &&
+            (ContainsFolderMarker(component, "_me") || ContainsFolderMarker(component, ".collector")));
+    };
     size_t start=0;
     for(size_t i=0;i<s.size();++i) {
         if(Separator(s[i])) {
-            if(Name(s.substr(start,i-start))) return true;
+            if(excluded(s.substr(start,i-start))) return true;
             start=i+1;
         }
     }
-    return includeFinal && Name(s.substr(start));
+    return includeFinal && excluded(s.substr(start));
 }
 inline bool DirectoryName(std::string_view s) noexcept {return Name(s);}
 inline bool DirectoryName(std::wstring_view s) noexcept {return Name(s);}
 inline bool ExcludedDirectory(std::string_view s) noexcept {return Path(s,true);}
 inline bool ExcludedDirectory(std::wstring_view s) noexcept {return Path(s,true);}
+// The marker rule takes a path relative to the Watch folder.
+inline bool ExcludedSyncDirectory(std::string_view s) noexcept {return Path(s,true,true);}
+inline bool ExcludedSyncDirectory(std::wstring_view s) noexcept {return Path(s,true,true);}
 template<class C> inline bool DiagnosticFile(std::basic_string_view<C> s) noexcept {
     size_t start=0;
     for(size_t i=0;i<s.size();++i) if(Separator(s[i])) start=i+1;
@@ -52,10 +67,10 @@ template<class C> inline bool LogExtension(std::basic_string_view<C> s) noexcept
         (s[2]==C('o')||s[2]==C('O')) && (s[3]==C('g')||s[3]==C('G'));
 }
 inline bool ExcludedFile(std::string_view s, bool skipLog=false) noexcept {
-    return Path(s,false)||DiagnosticFile(s)||(skipLog&&LogExtension(s));
+    return Path(s,false,true)||DiagnosticFile(s)||(skipLog&&LogExtension(s));
 }
 inline bool ExcludedFile(std::wstring_view s, bool skipLog=false) noexcept {
-    return Path(s,false)||DiagnosticFile(s)||(skipLog&&LogExtension(s));
+    return Path(s,false,true)||DiagnosticFile(s)||(skipLog&&LogExtension(s));
 }
 inline const std::string& Target(const FileEventMsg& e) noexcept {
     return e.action==FileAction::Renamed && !e.newRelPath.empty()?e.newRelPath:e.relPath;
@@ -65,8 +80,7 @@ inline std::string EventQueueKey(const FileEventMsg& e) {
     if (e.action != FileAction::Deleted) return Target(e);
     return std::string(1, '\0') + e.instanceId + e.relPath;
 }
-// Moving a file out of Log makes it eligible; never propagate the excluded old name.
-// Moving into Log is ignored; existing committed Server data is retained.
+// A file moved out of an excluded directory becomes eligible under its new name.
 inline bool NormalizeEvent(FileEventMsg& e, bool skipLog=false) {
     if(ExcludedFile(Target(e),skipLog)) return false;
     if(e.action==FileAction::Renamed && !e.newRelPath.empty() && ExcludedFile(e.relPath,skipLog)) {

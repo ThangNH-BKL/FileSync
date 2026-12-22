@@ -115,6 +115,10 @@ private:
         // Start/Stop and Exit remain subject to their normal authorization.
         if (controllerOpen) ChangeWindowMessageFilterEx(GetSafeHwnd(), controllerOpen, MSGFLT_ALLOW, nullptr);
         sources_.SubclassDlgItem(IDC_SERVICE_SOURCES, this);
+        if (fsyn::service_installer::FolderService) {
+            GetDlgItem(IDC_SERVICE_COPY_EXE)->ShowWindow(SW_HIDE);
+            GetDlgItem(IDC_SERVICE_COPY_FOLDERS)->ShowWindow(SW_HIDE);
+        }
         sources_.SetExtendedStyle(LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT |
             LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
         CRect area;
@@ -445,6 +449,7 @@ BOOL CFClientApp::InitInstance() {
     constexpr std::wstring_view workerArgument = L"--source-service ";
     constexpr std::wstring_view verifyArgument = L"--verify-source ";
     const std::wstring_view arguments(m_lpCmdLine);
+#ifndef FILESYNC_FOLDER_SERVICE
     if (arguments == fsyn::managed_update::AgentArgument)
         ::ExitProcess(fsyn::service_installer::RunNativeUpdateAgent());
     const auto command = [arguments](std::wstring_view name) {
@@ -463,14 +468,15 @@ BOOL CFClientApp::InitInstance() {
         if (!parameters.empty()) parameters.remove_prefix(1);
         ::ExitProcess(fsyn::service_installer::RunManagedUpdateControl(parameters));
     }
+#endif
     if (arguments.substr(0, verifyArgument.size()) == verifyArgument)
         ::ExitProcess(fsyn::client_service::VerifyWorkerReady(arguments.substr(verifyArgument.size())));
     if (arguments.substr(0, workerArgument.size()) == workerArgument)
         ::ExitProcess(fsyn::client_service::RunDispatcher(arguments.substr(workerArgument.size())));
-    if (wcscmp(m_lpCmdLine, L"--service") == 0) {
+    if (!fsyn::service_installer::FolderService && wcscmp(m_lpCmdLine, L"--service") == 0) {
         ::ExitProcess(fsyn::client_service::RunDispatcher());
     }
-    if (arguments.empty() && fsyn::service_installer::IsStagedUpdateImage())
+    if (!fsyn::service_installer::FolderService && arguments.empty() && fsyn::service_installer::IsStagedUpdateImage())
         ::ExitProcess(fsyn::service_installer::RunStagedUpdate());
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&controls);
@@ -483,7 +489,13 @@ BOOL CFClientApp::InitInstance() {
         return FALSE;
     }
     const auto serviceDir = fsyn::client_service::LocalDirectory(dir);
-    if (fsyn::service_installer::IsInstalledControlImage() || fsyn::client_service::OwnsDirectory(serviceDir)) {
+    using fsyn::service_installer::FolderLaunch;
+    const bool standaloneControl = !fsyn::service_installer::FolderService &&
+        (fsyn::service_installer::IsInstalledControlImage() || fsyn::client_service::OwnsDirectory(serviceDir));
+    const auto launch = standaloneControl ? FolderLaunch::Controller :
+        serviceDir.empty() ? FolderLaunch::Desktop : fsyn::service_installer::EnrollCurrentFolder();
+    if (launch == FolderLaunch::Handled) return FALSE;
+    if (launch == FolderLaunch::Controller) {
         if (fsyn::client_service::CopyBlocksController(serviceDir)) return FALSE;
         DWORD session = 0;
         ProcessIdToSessionId(GetCurrentProcessId(), &session);
@@ -495,11 +507,10 @@ BOOL CFClientApp::InitInstance() {
         dialog.DoModal();
         return FALSE;
     }
-    if (!serviceDir.empty() && fsyn::service_installer::EnrollCurrentFolder()) return FALSE;
     if (!fsyn::win_instance::ClientGuard().AcquireOrShow(
             fsyn::instance_identity::ClientKeyForDirectory(dir),
             L"FileClient - same folder already running")) return FALSE;
-    CFClientDlg dlg;
+    CFClientDlg dlg(nullptr, launch == FolderLaunch::ReviewDesktop);
     m_pMainWnd = &dlg;
     dlg.DoModal();
     return FALSE;

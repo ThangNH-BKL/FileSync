@@ -24,6 +24,7 @@
     <ClCompile Include="test_scheduler.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="test_absolute_schedule.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="test_client_presence.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="test_client_installation_acl.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="test_v86_ui.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="test_transfer_progress.cpp"><Filter>Source Files</Filter></ClCompile>
   </ItemGroup>

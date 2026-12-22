@@ -14,16 +14,21 @@
 #include <algorithm>
 #include "PerfDiagnostics.h"
 #include "AdaptiveServerPolicy.h"
+#include "AdaptiveVerification.h"
+#include "VerificationLane.h"
 
 namespace fsyn {
 class GlobalTransferControl {
 public:
     explicit GlobalTransferControl(unsigned activeLimit=12,uint64_t bytesPerSec=4ull*1024*1024,
                                    uint64_t spoolBudget=64ull*1024*1024*1024,
-                                   bool adaptive=false,uint64_t maximum=10ull*1024*1024)
+                                   bool adaptive=false,uint64_t maximum=10ull*1024*1024,
+                                   const std::wstring& verificationRoot={})
         : limit_((std::max)(1u,activeLimit)),
           rate_(bytesPerSec),
-          spoolBudget_(spoolBudget),
+          diskPolicy_(verificationRoot.empty()?AdaptiveVerification::Drive::Unknown:
+              AdaptiveVerification::DetectDrive(verificationRoot),verificationRoot),
+          diskReads_(diskPolicy_.Limit()),spoolBudget_(spoolBudget),
           last_(std::chrono::steady_clock::now()),
           credit_(static_cast<double>(bytesPerSec)),
           adaptive_(adaptive), policy_(1024ull*1024,maximum,bytesPerSec) {
@@ -74,22 +79,23 @@ public:
             if(it!=waiters_.end()) waiters_.erase(it);
         }
     }
-    // Separate bounded verification lane: hash probes do not consume file-transfer slots.
-    bool TryEnterVerification(const void* session){
-        if(!session)return false;
-        std::lock_guard<std::mutex> lock(mu_);
-        if(verifyOwners_.count(session))return true;
-        if(verifyQueued_.insert(session).second)verifyWaiters_.push_back(session);
-        if(verifyOwners_.size()>=2||verifyWaiters_.empty()||verifyWaiters_.front()!=session)return false;
-        verifyWaiters_.pop_front();verifyQueued_.erase(session);verifyOwners_.insert(session);return true;
+    // Probe credits cover remote work. Disk permits only cover local reads.
+    bool TryEnterProbe(const void* s){return probes_.TryEnter(s);}
+    void CancelProbe(const void* s){probes_.Cancel(s);}
+    bool TryEnterVerification(const void* s){return diskReads_.TryEnter(s);}
+    void CancelVerification(const void* s){diskReads_.Cancel(s);}
+    bool WaitForVerification(const void* s,bool disk){
+        return (disk?diskReads_:probes_).WaitIfQueued(s,std::chrono::milliseconds(50));
     }
-    void CancelVerification(const void* session){
-        std::lock_guard<std::mutex> lock(mu_);
-        verifyOwners_.erase(session);
-        if(verifyQueued_.erase(session)){
-            auto it=std::find(verifyWaiters_.begin(),verifyWaiters_.end(),session);
-            if(it!=verifyWaiters_.end())verifyWaiters_.erase(it);
-        }
+    unsigned VerificationLimit()const{return diskPolicy_.Limit();}
+    void ObserveVerification(uint64_t us,uint64_t bytes,size_t count){
+        diskPolicy_.Observe(us,bytes,count);
+    }
+    void TickVerification(){
+        diskPolicy_.Tick();
+        const auto n=diskPolicy_.Limit();
+        diskReads_.SetLimit(n);
+        probes_.SetLimit((std::max)(12u,n+4u));
     }
     // Conservative best-effort disk inventory budget shared across sessions.
     // Reserve BEFORE writing each snapshot frame; refund when spool is deleted.
@@ -108,6 +114,7 @@ public:
     uint64_t BytesPerSecond() const {std::lock_guard<std::mutex> g(mu_);return rate_;}
     bool Adaptive() const {return adaptive_;}
     void ObserveStageFlush(uint64_t elapsedUs) {
+        diskPolicy_.ObserveFlush(elapsedUs);
         stageFlushUs_.fetch_add(elapsedUs,std::memory_order_relaxed);
         stageFlushCount_.fetch_add(1,std::memory_order_relaxed);
     }
@@ -165,8 +172,8 @@ private:
     bool reportActive_=false;
     std::deque<const void*> waiters_;
     std::unordered_set<const void*> queued_, owners_;
-    std::deque<const void*> verifyWaiters_;
-    std::unordered_set<const void*> verifyQueued_,verifyOwners_;
+    AdaptiveVerification diskPolicy_;
+    VerificationLane probes_{12},diskReads_;
     uint64_t spoolBudget_=0, spoolUsed_=0;
     std::chrono::steady_clock::time_point last_;
     double credit_;

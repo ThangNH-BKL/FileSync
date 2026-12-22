@@ -7,11 +7,16 @@ assert 'kVersion      = 14' in r('Common/Protocol.h')
 assert 'snapshotSpoolRemaining_ + snapshotCandidates_.size() + verifyBatch_.size()' in s
 assert 'transferQueue_.HasPending(item.relPath)' in s
 assert 'TryEnterVerification(this)' in s and 'CancelVerification(this)' in s
-assert 'plan.destinationExisted&&!plan.legacyAdoption' in s
+assert 'plan.destinationExisted&&!plan.legacyAdoption' in ''.join(s.split())
+assert 'TryEnterProbe(this)' in s and 'WaitForVerification(this' in s
+assert 'verifyPaths_.size()!=verifyBatch_.size()' in s
 assert 'SameDigest(hashes[i],actual)' in s and 'RememberVerified(plan.destination,item.instanceId)' in s
 assert s.index('MsgType::VERIFY_BATCH_ACK,ack.data()')<s.index('progressCounters_.completed+=matched')
 assert 'FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE' in f
-assert 'file.Open(path,true)' in c and 'SameDigest(first,second)' in c and 'GetFileInstanceId(path)==e.instanceId' in c
+probe=r('Common/SourceBatchVerification.h')
+assert 'SourceBatch(cfg_.watchRootUtf16' in c and 'file.Open(path,true)' in probe and 'SameDigest(first,second)' in probe
+assert 'current.Open(path,true) && Matches(current, e)' in probe and 'file.Identity() == e.instanceId' in probe
+assert 'file.Size() == e.size && file.MtimeNs() == e.mtimeNs' in probe and 'now == change' in probe
 assert 'file.Token(after)&&after==token&&file.StillAtPath()' in s
 assert 'GetVolumePathNameW' in f and 'FSCTL_READ_FILE_USN_DATA' in f and 'before.journalId!=after.journalId' in f
 assert 'FILESYNC_EXPERIMENTAL_VERIFIED_CACHE' in r('Common/ServerEngine.cpp') and 'FILESYNC_DISABLE_FAST_UNCHANGED' in r('Common/ServerEngine.cpp')

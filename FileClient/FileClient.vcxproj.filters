@@ -21,6 +21,7 @@
     <ClInclude Include="CFClientDlg.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ClientCopyGuard.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ClientService.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="InstallationAcl.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ServiceInstaller.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ManagedUpdateAgent.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ManagedUpdateSetup.h"><Filter>Header</Filter></ClInclude>

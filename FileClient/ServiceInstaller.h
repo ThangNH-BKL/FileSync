@@ -4,6 +4,11 @@
 #include <string_view>
 
 namespace fsyn::service_installer {
+#ifdef FILESYNC_FOLDER_SERVICE
+inline constexpr bool FolderService = true;
+#else
+inline constexpr bool FolderService = false;
+#endif
 inline constexpr std::wstring_view ManagedControlArgument = L"--managed-update-control";
 inline constexpr std::wstring_view CopyInstalledArgument = L"--copy-installed-client";
 void ChooseInstalledClientCopy(HWND owner, const std::wstring& path);
@@ -16,5 +21,6 @@ DWORD RunNativeUpdateAgent();
 DWORD RunNativeUpdateSetup(bool approveOnly);
 bool HandleSetupCommandLine(std::wstring_view commandLine);
 bool IsInstalledControlImage();
-bool EnrollCurrentFolder();
+enum class FolderLaunch { Handled, Desktop, ReviewDesktop, Controller };
+FolderLaunch EnrollCurrentFolder();
 }

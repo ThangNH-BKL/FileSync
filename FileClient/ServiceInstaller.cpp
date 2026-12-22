@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "ServiceInstaller.h"
+#include "InstallationAcl.h"
 #include "ClientLaunchProfile.h"
 #include "ClientService.h"
 #include "ManagedUpdateAgent.h"
@@ -117,6 +118,29 @@ bool TrustedSid(PSID sid) {
     return IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid);
 }
 
+std::wstring DescribeSid(PSID sid) {
+    LPWSTR value = nullptr;
+    if (!ConvertSidToStringSidW(sid, &value)) return L"unknown SID";
+    const LocalMemory release(value);
+    if (IsWellKnownSid(sid, WinBuiltinUsersSid)) return std::wstring(L"Users / ") + value;
+    if (IsWellKnownSid(sid, WinAuthenticatedUserSid)) return std::wstring(L"Authenticated Users / ") + value;
+    if (IsWellKnownSid(sid, WinWorldSid)) return std::wstring(L"Everyone / ") + value;
+    return value;
+}
+
+std::wstring DescribeRights(DWORD rights) {
+    std::wstring result;
+    if (rights & FILE_DELETE_CHILD) result += L" DELETE_CHILD";
+    if (rights & DELETE) result += L" DELETE";
+    if (rights & WRITE_DAC) result += L" WRITE_DAC";
+    if (rights & WRITE_OWNER) result += L" WRITE_OWNER";
+    if (rights & FILE_WRITE_DATA) result += L" WRITE_DATA/ADD_FILE";
+    if (rights & FILE_APPEND_DATA) result += L" APPEND_DATA/ADD_SUBDIRECTORY";
+    if (rights & FILE_WRITE_ATTRIBUTES) result += L" WRITE_ATTRIBUTES";
+    if (rights & FILE_WRITE_EA) result += L" WRITE_EA";
+    return result;
+}
+
 // Use a service image whose files and parent entries ordinary users cannot
 // replace. Restrict the application DLL search directory as well.
 void CheckProtectedPath(const fs::path& path, DWORD changeRights, PSID permittedService = nullptr) {
@@ -126,37 +150,26 @@ void CheckProtectedPath(const fs::path& path, DWORD changeRights, PSID permitted
     const DWORD result = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
         OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &ownerSid, nullptr, &acl, nullptr, &security);
     const LocalMemory release(security);
-    Check(result, L"Cannot check access rights on the service installation path.");
-    if (!ownerSid || !acl) Check(ERROR_ACCESS_DENIED, L"The service installation folder must have a Windows access-control list.");
+    const auto location = L"\r\nPath: " + path.wstring();
+    Check(result, L"Cannot read installation permissions." + location);
+    if (!ownerSid || !acl) Check(ERROR_ACCESS_DENIED, L"Missing owner or access-control list." + location);
     PSID installerSid = nullptr;
     Require(ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
         &installerSid), L"Cannot resolve the Windows TrustedInstaller identity.");
     const LocalMemory releaseInstaller(installerSid);
     const auto trusted = [&](PSID sid) { return TrustedSid(sid) || EqualSid(sid, installerSid); };
     if (!trusted(ownerSid)) Check(ERROR_ACCESS_DENIED,
-        L"The installation path must be owned by Administrators or SYSTEM. Place FileClient.exe in a protected folder.\r\n\r\nPath: " + path.wstring());
+        L"Untrusted installation owner: " + DescribeSid(ownerSid) + location);
 
-    GENERIC_MAPPING mapping{FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
-    for (DWORD i = 0; i < acl->AceCount; ++i) {
-        void* item = nullptr;
-        Require(GetAce(acl, i, &item), L"Cannot check a file permission entry.");
-        const auto& header = *static_cast<const ACE_HEADER*>(item);
-        if (header.AceFlags & INHERIT_ONLY_ACE) continue;
-        if (header.AceType != ACCESS_ALLOWED_ACE_TYPE) {
-            if (header.AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE ||
-                header.AceType == ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE ||
-                header.AceType == ACCESS_ALLOWED_OBJECT_ACE_TYPE)
-                Check(ERROR_ACCESS_DENIED, L"The service installation path has an unsupported access-control entry.");
-            continue;
-        }
-        const auto& entry = *static_cast<ACCESS_ALLOWED_ACE*>(item);
-        DWORD access = entry.Mask;
-        MapGenericMask(&access, &mapping);
-        const auto sid = const_cast<DWORD*>(&entry.SidStart);
-        if ((access & changeRights) && !trusted(sid) && !(permittedService && EqualSid(sid, permittedService)))
-            Check(ERROR_ACCESS_DENIED,
-                L"Ordinary accounts can modify this installation path. Place FileClient.exe in a protected folder.\r\n\r\nPath: " + path.wstring());
+    const auto decision = installation_acl::Inspect(acl, changeRights, [&](PSID sid) {
+        return trusted(sid) || (permittedService && EqualSid(sid, permittedService));
+    });
+    if (decision.sid) {
+        Check(decision.error, L"Service installation blocked by permissions." + location +
+            L"\r\nAccount: " + DescribeSid(decision.sid) + L"\r\nRights:" + DescribeRights(decision.rights) +
+            L"\r\nChecked by: " + CurrentImage().wstring());
     }
+    Check(decision.error, L"Invalid or unsupported installation permissions." + location);
 }
 
 fs::path ControlImage() {
@@ -180,26 +193,33 @@ bool UsesControlImage(const fs::path& image) {
     return args && count == 2 && PathEquals(args[0], image.wstring()) && wcscmp(args[1], L"--service") == 0;
 }
 
-void ValidateControlFolder(const fs::path& folder) {
+void ValidateControlFolder(const fs::path& folder, bool allowMissingFolder = false) {
     if (!exe_copy::SafeRoot(folder.wstring()))
         Check(ERROR_BAD_PATHNAME, L"Invalid FileSync installation path.\r\n\r\nPath: " + folder.wstring());
     auto current = folder.root_path();
     if (GetDriveTypeW(current.c_str()) != DRIVE_FIXED)
         Check(ERROR_BAD_PATHNAME, L"FileSync requires a fixed local drive.\r\n\r\nDrive: " + current.wstring());
+    bool missing = false;
     for (const auto& component : folder.relative_path()) {
         current /= component;
         const DWORD flags = GetFileAttributesW(current.c_str());
-        if (flags == INVALID_FILE_ATTRIBUTES)
-            Check(GetLastError(), L"Cannot access the FileSync installation directory.\r\n\r\nPath: " + current.wstring());
+        if (flags == INVALID_FILE_ATTRIBUTES) {
+            const DWORD error = GetLastError();
+            if (allowMissingFolder && current == folder && error == ERROR_FILE_NOT_FOUND) {
+                missing = true;
+                break;
+            }
+            Check(error, L"Cannot access the FileSync installation directory.\r\n\r\nPath: " + current.wstring());
+        }
         if (!(flags & FILE_ATTRIBUTE_DIRECTORY))
             Check(ERROR_DIRECTORY, L"The installation path contains a file in place of a directory.\r\n\r\nPath: " + current.wstring());
         if (flags & FILE_ATTRIBUTE_REPARSE_POINT)
             Check(ERROR_REPARSE_POINT_ENCOUNTERED, L"The installation path contains a junction or other reparse point.\r\n\r\nPath: " + current.wstring());
     }
     const DWORD replace = DELETE | WRITE_DAC | WRITE_OWNER;
-    CheckProtectedPath(folder, replace | FILE_DELETE_CHILD | FILE_ADD_FILE | FILE_WRITE_ATTRIBUTES);
+    if (!missing) CheckProtectedPath(folder, replace | FILE_DELETE_CHILD | FILE_ADD_FILE | FILE_WRITE_ATTRIBUTES);
     for (auto parent = folder.parent_path(); !parent.empty(); parent = parent.parent_path()) {
-        CheckProtectedPath(parent, replace | FILE_DELETE_CHILD);
+        CheckProtectedPath(parent, installation_acl::ParentRights(parent == parent.root_path()));
         if (parent == parent.root_path()) break;
     }
 }
@@ -593,19 +613,69 @@ std::wstring SourceDirectory(const std::wstring& requested) {
     return canonical;
 }
 
-void Enroll(const Settings& settings, const fs::path& legacy) {
-    const fs::path image = CurrentImage();
-    ValidateControlImage(image);
-    const auto watch = SourceDirectory(settings.watch);
-    const auto dataRoot = KnownFolder(FOLDERID_ProgramData) / client_service::Name;
-    const auto folder = image.parent_path();
-    if (AtOrUnder(dataRoot, watch) || AtOrUnder(watch, dataRoot) ||
-        AtOrUnder(folder, watch) || AtOrUnder(watch, folder))
-        Check(ERROR_INVALID_PARAMETER, L"Choose a Watch folder separate from the FileSync program and state folders.");
+std::wstring SourceId(const std::wstring& watch) {
     exe_copy::Digest directoryId{};
     if (!exe_copy::RootDigest(watch, directoryId))
         Check(ERROR_GEN_FAILURE, L"Cannot identify the source folder.");
-    const auto id = exe_copy::Hex(directoryId.data(), directoryId.size());
+    return exe_copy::Hex(directoryId.data(), directoryId.size());
+}
+
+std::wstring WorkerCommand(const fs::path& image, const std::wstring& id) {
+    return L"\"" + image.wstring() + L"\" --source-service " + id;
+}
+
+void ValidateEnrollmentImage(const fs::path& image) {
+    if (!FolderService) {
+        ValidateControlImage(image);
+        return;
+    }
+    ValidateControlFolder(image.parent_path());
+    if (!PathEquals(image.filename().wstring(), WorkerImageName) ||
+        image.wstring().find(L'%') != std::wstring::npos || !exe_copy::OpenRead(image.wstring()))
+        Check(ERROR_BAD_PATHNAME, L"Use a regular FileClient.exe in a protected local folder without % in its path.");
+    CheckProtectedPath(image, DELETE | WRITE_DAC | WRITE_OWNER | FILE_WRITE_DATA |
+        FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA);
+}
+
+// Never retarget a worker already registered to the Program Files edition.
+bool FolderWorkerInstalled(const fs::path& image, const std::wstring& id) {
+    Service manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+    Require(manager != nullptr, L"Cannot inspect the service manager.");
+    const auto name = client_service::WorkerPrefix + id;
+    Service service(OpenServiceW(manager.get(), name.c_str(), SERVICE_QUERY_CONFIG));
+    if (!service) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_SERVICE_DOES_NOT_EXIST) return false;
+        Check(error, L"Cannot check the registered folder service.");
+    }
+    DWORD size = 0;
+    QueryServiceConfigW(service.get(), nullptr, 0, &size);
+    if (!size) Check(ERROR_INVALID_DATA, L"Cannot determine the registered service configuration.");
+    std::vector<BYTE> buffer(size);
+    auto config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data());
+    Require(QueryServiceConfigW(service.get(), config, size, &size), L"Cannot inspect the registered service.");
+    if (config->dwServiceType != SERVICE_WIN32_OWN_PROCESS || !config->lpBinaryPathName ||
+        !PathEquals(config->lpBinaryPathName, WorkerCommand(image, id)) ||
+        !config->lpServiceStartName || !PathEquals(config->lpServiceStartName, ServiceAccount))
+        Check(ERROR_SERVICE_EXISTS, L"This folder already uses another service configuration. Open its existing controller.");
+    return true;
+}
+
+void Enroll(const Settings& settings, const fs::path& legacy) {
+    const fs::path image = CurrentImage();
+    ValidateEnrollmentImage(image);
+    const auto watch = SourceDirectory(settings.watch);
+    const auto dataRoot = KnownFolder(FOLDERID_ProgramData) / client_service::Name;
+    const auto folder = image.parent_path();
+    if (AtOrUnder(dataRoot, watch) || AtOrUnder(watch, dataRoot))
+        Check(ERROR_INVALID_PARAMETER, L"Choose a Watch folder separate from the FileSync state folder.");
+    if (FolderService) {
+        if (!PathEquals(folder.wstring(), watch))
+            Check(ERROR_INVALID_PARAMETER, L"The folder service can only register the directory containing this FileClient.exe.");
+    } else if (AtOrUnder(folder, watch) || AtOrUnder(watch, folder)) {
+        Check(ERROR_INVALID_PARAMETER, L"Choose a Watch folder separate from the FileSync program folder.");
+    }
+    const auto id = SourceId(watch);
     const auto sourceState = dataRoot / L"Workers" / id;
     const auto queue = sourceState / L"event_queues";
     const auto logs = sourceState / L"Logs";
@@ -640,8 +710,8 @@ void Enroll(const Settings& settings, const fs::path& legacy) {
         Check(GetLastError(), L"Cannot inspect the previous service.");
     }
 
-    const auto workerImage = folder / WorkerImageName;
-    if (Attributes(workerImage) == INVALID_FILE_ATTRIBUTES)
+    const auto workerImage = FolderService ? image : folder / WorkerImageName;
+    if (!FolderService && Attributes(workerImage) == INVALID_FILE_ATTRIBUTES)
         Require(CopyFileW(image.c_str(), workerImage.c_str(), TRUE), L"Cannot install the worker executable.");
     if (!Plain(workerImage, false)) Check(ERROR_BAD_PATHNAME, L"The service worker executable is invalid.");
     CheckProtectedPath(workerImage, DELETE | WRITE_DAC | WRITE_OWNER | FILE_WRITE_DATA |
@@ -651,11 +721,13 @@ void Enroll(const Settings& settings, const fs::path& legacy) {
     const auto serviceKey = ServicesKey + serviceName;
     Service service(OpenServiceW(manager.get(), serviceName.c_str(), serviceAccess));
     const bool fresh = !service;
+    if (FolderService && !fresh)
+        Check(ERROR_SERVICE_EXISTS, L"The source was already registered. Reopen FileClient.exe to manage it.");
     if (fresh) {
         Check(GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST ? ERROR_SUCCESS : GetLastError(),
             L"Cannot open the existing FileSyncClient service.");
         // The manual startup type leaves an incomplete installation dormant.
-        const std::wstring arguments = L"\"" + workerImage.wstring() + L"\" --source-service " + id;
+        const auto arguments = WorkerCommand(workerImage, id);
         const auto display = L"FileSync Client | " + watch.substr(0, 235) + L" | " + id.substr(0, 8);
         service.reset(CreateServiceW(manager.get(), serviceName.c_str(), display.c_str(),
             serviceAccess, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, arguments.c_str(),
@@ -978,7 +1050,7 @@ void LaunchEnrollment(const fs::path& image, const Settings& settings) {
 void ProcessEnrollment(std::wstring_view key) {
     if (key.size() != sizeof(exe_copy::Id) * 2 || key.find_first_not_of(L"0123456789ABCDEF") != std::wstring_view::npos)
         Check(ERROR_INVALID_PARAMETER, L"Invalid enrollment request.");
-    ValidateControlImage(CurrentImage());
+    ValidateEnrollmentImage(CurrentImage());
     const auto endpoint = EnrollmentPipePrefix + std::wstring(key);
     exe_copy::Handle pipe(CreateFileW(endpoint.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
         OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
@@ -1593,24 +1665,42 @@ bool IsInstalledControlImage() {
     catch (...) { return false; }
 }
 
-bool EnrollCurrentFolder() {
+bool CanOfferDesktop(const std::wstring& watch) {
+    exe_copy::Digest directoryId{};
+    if (!exe_copy::RootDigest(watch, directoryId)) return false;
+    const auto worker = client_service::WorkerPrefix + exe_copy::Hex(directoryId.data(), directoryId.size());
+    Service manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+    if (!manager) return false;
+    Service service(OpenServiceW(manager.get(), worker.c_str(), SERVICE_QUERY_STATUS));
+    return !service && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST;
+}
+
+FolderLaunch EnrollCurrentFolder() {
     try {
-        const auto control = ControlImage();
+        const auto control = FolderService ? CurrentImage() : ControlImage();
         SERVICE_STATUS_PROCESS current{};
         const DWORD state = client_service::Query(current);
         if (state != ERROR_SUCCESS && state != ERROR_SERVICE_DOES_NOT_EXIST)
             Check(state, L"Cannot check the FileSyncClient service.");
-        if (state == ERROR_SUCCESS && !UsesControlImage(control))
+        if (state == ERROR_SUCCESS && (FolderService || !UsesControlImage(control)))
             Check(ERROR_SERVICE_EXISTS, L"A legacy FileSyncClient service uses another executable. Migrate or remove it before adding sources to the central controller.");
-        if (state == ERROR_SERVICE_DOES_NOT_EXIST && MessageBoxW(nullptr,
-            L"Manage this data folder with the Windows FileSync service?\r\n\r\nChoose No to run in desktop mode.",
-            Title, MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
 
         Settings settings;
         settings.watch = CurrentImage().parent_path().wstring();
+        if (!FolderService && state == ERROR_SERVICE_DOES_NOT_EXIST && MessageBoxW(nullptr,
+            L"Manage this data folder with the Windows FileSync service?\r\n\r\nChoose No to run in desktop mode.",
+            Title, MB_YESNO | MB_ICONQUESTION) != IDYES) return FolderLaunch::Desktop;
         const auto canonical = SourceDirectory(settings.watch);
         std::vector<client_service::SourceStatus> existing;
-        if (client_service::ListSources(existing) == ERROR_SUCCESS) {
+        if (FolderService) {
+            if (FolderWorkerInstalled(control, SourceId(canonical))) return FolderLaunch::Controller;
+            const auto prompt = L"Register this executable as a Windows service?\r\n\r\n" +
+                control.wstring() + L"\r\n\r\nThe service synchronizes this folder as LocalService and starts "
+                L"with Windows. Keep this file in place.\r\n\r\nYes: configure service    No: desktop only";
+            const int choice = MessageBoxW(nullptr, prompt.c_str(), Title, MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3);
+            if (choice == IDNO) return FolderLaunch::ReviewDesktop;
+            if (choice != IDYES) return FolderLaunch::Handled;
+        } else if (client_service::ListSources(existing) == ERROR_SUCCESS) {
             for (const auto& item : existing) {
                 if (PathEquals(exe_copy::NormalizeRoot(item.watchRoot), exe_copy::NormalizeRoot(settings.watch)) ||
                     PathEquals(exe_copy::NormalizeRoot(item.watchRoot), canonical)) {
@@ -1618,10 +1708,25 @@ bool EnrollCurrentFolder() {
                         Attributes(control.parent_path() / WorkerImageName) != INVALID_FILE_ATTRIBUTES) {
                         InstallControl(control, true);
                         OpenController(control);
-                        return true;
+                        return FolderLaunch::Handled;
                     }
                 }
             }
+        }
+        // Check the installation path before collecting credentials or
+        // asking Explorer to create anything. Recheck after the copy as usual.
+        try {
+            if (FolderService) ValidateEnrollmentImage(control);
+            else ValidateControlFolder(control.parent_path(), true);
+        } catch (const SetupError& error) {
+            if (error.code != ERROR_ACCESS_DENIED || state != ERROR_SERVICE_DOES_NOT_EXIST ||
+                !CanOfferDesktop(canonical)) throw;
+            const auto message = error.message +
+                L"\r\n\r\nOpen this folder in desktop mode instead?\r\n" +
+                canonical + L"\r\nReview the settings and click Start. Sync runs while the app is open.";
+            if (MessageBoxW(nullptr, message.c_str(), Title, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES)
+                return FolderLaunch::ReviewDesktop;
+            return FolderLaunch::Handled;
         }
         auto* app = AfxGetApp();
         const auto profile = client_launch::Current();
@@ -1658,25 +1763,26 @@ bool EnrollCurrentFolder() {
             settings.port > 65535 || tokenBytes <= 0 || tokenBytes > 4096;
         if (needsSettings) {
             SetupDialog dialog(settings);
-            if (dialog.DoModal() != IDOK) return true;
+            if (dialog.DoModal() != IDOK) return FolderLaunch::Handled;
         }
         // Reuse only a protected controller of the same trusted release during
         // migration from a stopped shared service.
         if (state == ERROR_SUCCESS && current.dwCurrentState != SERVICE_STOPPED)
             Check(ERROR_BUSY, L"Stop the old shared service safely before migrating sources.");
-        InstallControl(control, !existing.empty());
+        if (!FolderService) InstallControl(control, !existing.empty());
         LaunchEnrollment(control, settings);
         if (needsSettings) {
             app->WriteProfileString(profile.section, L"ServerIp", settings.ip.c_str());
             app->WriteProfileString(profile.section, L"Port", std::to_wstring(settings.port).c_str());
             app->WriteProfileString(profile.section, L"Token", settings.token.c_str());
         }
+        if (FolderService) return FolderLaunch::Controller;
         OpenController(control);
     } catch (const SetupError& error) {
         if (error.code != ERROR_CANCELLED) ShowError(error);
     } catch (const std::exception&) {
         ShowError({L"Cannot configure the source. Existing source data have been retained.", ERROR_GEN_FAILURE});
     }
-    return true;
+    return FolderLaunch::Handled;
 }
 }

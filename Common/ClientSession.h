@@ -243,6 +243,13 @@ private:
     void HandleVerifyBatch(const std::vector<uint8_t>& payload);
     std::deque<TreeEntry> snapshotCandidates_;
     std::vector<TreeEntry> verifyBatch_;
+    std::vector<std::wstring> verifyPaths_;
+    std::vector<fast_unchanged::HashResult> verifyHashes_;
+    void TryFinishVerification();
+    bool waitingProbe_=false,waitingMetadata_=false;
+    fast_unchanged::BatchBudget batchBudget_;
+    std::chrono::steady_clock::time_point hashesReceived_{};
+    uint64_t probeWaitUs_=0,metadataUs_=0,diskWaitUs_=0,diskReadUs_=0,remoteUs_=0;
     std::chrono::steady_clock::time_point verifyDeadline_{},verifyStarted_{};
     uint64_t fastVerified_=0,fastCacheHits_=0,fastFallback_=0,fastBatches_=0,fastWallUs_=0;
     bool verifiedCacheWarned_=false;

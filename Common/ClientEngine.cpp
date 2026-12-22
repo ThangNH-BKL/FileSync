@@ -21,6 +21,8 @@
 #include "SafeDeferredSyncPolicy.h"
 #include "LogFolderPolicy.h"
 #include "FastUnchangedFile.h"
+#include "AdaptiveVerification.h"
+#include "SourceBatchVerification.h"
 #include "ClientReportPolicy.h"
 #include <chrono>
 #include <algorithm>
@@ -949,25 +951,15 @@ void ClientEngine::HandleVerifyRequest(FrameCodec& fc,const std::vector<uint8_t>
         }
         bytes+=e.size;
     }
-    std::vector<HashResult> hashes;hashes.reserve(entries.size());
-    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
-    for(const auto& e:entries){
-        HashResult r;std::wstring path;
-        // Never wait for a writer or clear a pending local event on a probe.
-        if(!stop_.load()&&std::chrono::steady_clock::now()<deadline&&IsSourceStable(e.mtimeNs)&&
-           PathSanitizer::Validate(cfg_.watchRootUtf16,e.relPath,path)){
-            ReadLease file;
-            if(file.Open(path,true)&&file.Identity()==e.instanceId&&file.Size()==e.size&&file.MtimeNs()==e.mtimeNs){
-                // Preserve the inherited two-source-hash safeguard, without denying writer access.
-                const auto first=file.Hash(stop_,deadline);
-                if(first.available){
-                    const auto second=file.Hash(stop_,deadline);
-                    if(SameDigest(first,second)&&GetFileInstanceId(path)==e.instanceId)r=second;
-                }
-            }
-        }
-        hashes.push_back(r);
-    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    // One dedicated WorkerThreadProc per source. Cache the storage hint only,
+    // never an identity or digest, across batches and reconnections.
+    using Drive = AdaptiveVerification::Drive;
+    thread_local const auto drive = AdaptiveVerification::DetectDrive(cfg_.watchRootUtf16);
+    const unsigned cap = drive == Drive::NVMe ? 3u : drive == Drive::SSD ? 2u : 1u;
+    const unsigned readers = (std::min)(cap, (std::max)(1u, std::thread::hardware_concurrency() / 2));
+    auto hashes = SourceBatch(cfg_.watchRootUtf16, entries, stop_, connectionStop_, deadline).Run(readers);
+    if (stop_.load() || connectionStop_.load()) return;
     verifyAckCount_ = hashes.size();
     if (!PublishSourceStatus(fc)) return;
     auto wire=Encode(hashes);std::string error;

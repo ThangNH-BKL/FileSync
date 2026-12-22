@@ -84,8 +84,8 @@ struct ClientCopyExitNotice {
     ULONGLONG receivedMs=0;
 };
 
-CFClientDlg::CFClientDlg(CWnd* pParent)
-    : CDialogEx(IDD_FILECLIENT_DIALOG, pParent) {}
+CFClientDlg::CFClientDlg(CWnd* pParent, bool reviewBeforeStart)
+    : CDialogEx(IDD_FILECLIENT_DIALOG, pParent), reviewBeforeStart_(reviewBeforeStart) {}
 
 CFClientDlg::CFClientDlg(CWnd* parent, fsyn::client_service::SourceStatus source,
     std::function<fsyn::client_service::SourceStatus()> status, std::function<void(bool)> action)
@@ -571,6 +571,10 @@ LRESULT CFClientDlg::OnTrayIcon(WPARAM, LPARAM lp) {
 }
 
 LRESULT CFClientDlg::OnTrayStartup(WPARAM, LPARAM) {
+    if (reviewBeforeStart_) {
+        ShowMainWindow();
+        return 0;
+    }
     CString ip, port, token;
     GetDlgItemTextW(IDC_EDIT_IP, ip);
     GetDlgItemTextW(IDC_EDIT_PORT, port);

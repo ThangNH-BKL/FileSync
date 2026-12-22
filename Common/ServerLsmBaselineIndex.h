@@ -507,7 +507,10 @@ private:
         return true;
     }
     bool Open(){
-        if(opened_)return !unhealthy_;
+        // A failed WAL replay may already hold the writer lock. Never retry
+        // over partially loaded state or overwrite the handle before teardown.
+        if(unhealthy_)return false;
+        if(opened_)return true;
         std::error_code ec;std::filesystem::create_directories(dir_,ec);
         if(ec||!AcquireWriterLock())return false;
         if(!InitializeWal()||!LoadManifest()||!InitializeActiveMarker()){

@@ -11,6 +11,28 @@ constexpr uint64_t kMaxFileBytes=32ull*1024*1024;
 constexpr uint64_t kMaxBatchBytes=32ull*1024*1024;
 constexpr size_t kMaxRequestBytes=64*1024;
 constexpr size_t kHashRecordBytes=33;
+// Per-session feedback: leave ample headroom for the 5 s/8 s hash budgets.
+// Queueing for the disk is intentionally excluded from the measurements.
+class BatchBudget {
+    size_t files_=kMaxFiles;
+    uint64_t bytes_=kMaxBatchBytes;
+public:
+    bool Full(size_t count,uint64_t bytes,uint64_t next,bool changedPending) const {
+        // A single legal large file must always make forward progress.
+        if(!count)return false;
+        return count>=files_ || bytes+next>bytes_ ||
+            (changedPending && (count>=64 || bytes+next>4ull*1024*1024));
+    }
+    void Observe(uint64_t remoteUs,uint64_t diskUs) {
+        if(remoteUs>=2000000 || diskUs>=2500000){
+            files_=files_>32?files_/2:16;
+            bytes_=bytes_>2ull*1024*1024?bytes_/2:1024*1024;
+        } else if(remoteUs<600000 && diskUs<750000) {
+            files_=files_+32<kMaxFiles?files_+32:kMaxFiles;
+            bytes_=bytes_+2*1024*1024<kMaxBatchBytes?bytes_+2*1024*1024:kMaxBatchBytes;
+        }
+    }
+};
 struct HashResult { bool available=false; std::array<uint8_t,32> sha{}; };
 inline bool Fits(size_t count,uint64_t bytes,size_t wireBytes,uint64_t next,size_t pathBytes){
     return count<kMaxFiles && next<=kMaxFileBytes && bytes<=kMaxBatchBytes-next &&

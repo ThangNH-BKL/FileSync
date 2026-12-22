@@ -17,23 +17,25 @@ assert e.index('verificationOptions_=')<e.index('acceptThread_ =')
 assert 'p.fastUnchangedEnabled = verificationOptions_.fast;' in e
 assert 'p.comparisonLogEnabled = verificationOptions_.stats;' in e
 assert 'if(verificationOptions_.experimentalCache)' in e
-assert 'params_.fastUnchangedEnabled&&item.size<=kMaxFileBytes' in s
+assert 'params_.fastUnchangedEnabled&&Fits(0,0,4,item.size,item.relPath.size())' in s
+assert 'next<=kMaxFileBytes' in r('Common/FastUnchangedPolicy.h')
 assert 'comparisonReport_.Begin(params_.comparisonLogEnabled,params_.fastUnchangedEnabled,' in s
 assert 'ReportComparison(publishedSyncState_,true,publishedFileInventoryComplete_);' in s
-assert 'ReportComparison(state,false,snapshotComplete_ && !buffered && !uiDrainingEvents_);' in s
+assert 'ReportComparison(state, false, inventoryComplete);' in s
+assert 'inventoryComplete = snapshotComplete_ && sourceReady_ && clientDeletions_.empty() && !buffered && !uiDrainingEvents_;' in s
 assert 'if(!params_.comparisonLogEnabled)return;' in s
 assert 'kVersion      = 14' in r('Common/Protocol.h')
-# Resource geometry: all first-row controls stay within the unchanged dialog,
-# and do not intersect one another. Runtime font rendering still needs MFC QA.
-first=rc[rc.index('BEGIN'):rc.index('    LTEXT           "Root:"')]
+# Validate the actual row with both verification options.
+first=rc[rc.index('    LTEXT           "Storage &root"'):rc.index('IDC_CHECK_COMPARE_LOG')].rsplit('\n',1)[0]
+first+='\n'+next(line for line in rc.splitlines() if 'IDC_CHECK_COMPARE_LOG' in line)
 rects=[]
 for line in first.splitlines():
     m=re.search(r', (\d+), (\d+), (\d+), (\d+)(?:,|$)',line)
     if m: rects.append(tuple(map(int,m.groups())))
-assert len(rects)==10,rects
+assert len(rects)==5,rects
 for i,(x,y,w,height) in enumerate(rects):
-    assert x>=0 and y>=0 and x+w<=535 and y+height<=28
+    assert x>=0 and y>=47 and x+w<=558 and y+height<=65
     for xx,yy,ww,hh in rects[:i]:
         assert x+w<=xx or xx+ww<=x or y+height<=yy or yy+hh<=y,(x,y,w,height,xx,yy,ww,hh)
 for p in root.rglob('*.vcxproj*'):ET.parse(p)
-print('PASS checkbox config, immutable Start options, session reports, first-row resource geometry, protocol and project XML')
+print('PASS checkbox config, immutable Start options, session reports, verification row geometry, protocol and project XML')

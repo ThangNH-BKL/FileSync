@@ -221,7 +221,10 @@ void ClientSession::ReleaseTransferSlot() {
     if(retentionLease_.owns_lock()) retentionLease_.unlock();
     if(activeTransferSlot_ && params_.transferControl) params_.transferControl->Leave(this);
     activeTransferSlot_=false;
-    if(activeVerificationSlot_&&params_.transferControl)params_.transferControl->CancelVerification(this);
+    if(activeVerificationSlot_&&params_.transferControl){
+        params_.transferControl->CancelVerification(this);
+        params_.transferControl->CancelProbe(this);
+    }
     activeVerificationSlot_=false;
 }
 
@@ -263,7 +266,7 @@ void ClientSession::CloseSession() {
         syncState_.clear();
     }
     ReleaseTransferSlot();
-    if(params_.transferControl){params_.transferControl->Cancel(this);params_.transferControl->CancelVerification(this);}
+    if(params_.transferControl){params_.transferControl->Cancel(this);params_.transferControl->CancelVerification(this);params_.transferControl->CancelProbe(this);}
     sourceLease_.Release(); // only after all stage/report handles are closed
     if (!dead_.exchange(true) && ui_) {
         try {
@@ -327,12 +330,17 @@ void ClientSession::ThreadProc() {
             LogSession(LogLevel::Warn,"CLIENT_REPORT timeout; report skipped for this session");
             ResetClientReport();reportFinished_=true;
         }
-        if(!verifyBatch_.empty()&&now>=verifyDeadline_){
+        if(!verifyBatch_.empty()&&verifyHashes_.empty()&&now>=verifyDeadline_){
             LogSession(LogLevel::Warn, "VERIFY_BATCH timeout; reconnect for a fresh inventory");
             CancelSession();
             break;
         }
 
+        // Finish accepted work even if the schedule closes, just like an
+        // in-flight transfer. While queued, continue consuming watcher events.
+        if(!verifyHashes_.empty())TryFinishVerification();
+        if(stop_.load())break;
+        waitingProbe_=waitingMetadata_=false;
         // Flush pending nếu đã vào window
         if (inWindow_.load()) {
             FlushPendingEvents();
@@ -340,8 +348,24 @@ void ClientSession::ThreadProc() {
             MaybeRequestClientReport();
         }else if(!activeVerificationSlot_&&params_.transferControl){
             params_.transferControl->CancelVerification(this);
+            params_.transferControl->CancelProbe(this);
         }
 
+        // Wake the next FIFO waiter on release, without shortening a frame
+        // read timeout. Check the socket first so heartbeats and newer events
+        // keep flowing even when a slow disk holds all permits.
+        if((waitingProbe_ || !verifyHashes_.empty()) && params_.transferControl &&
+           !sessionActivity_.ReceiveIdleExpired(SessionActivity::NowMs(),kHeartbeatTimeoutMs)){
+            fd_set input; FD_ZERO(&input); FD_SET(params_.sock,&input);
+            timeval zero{};
+            if(::select(0,&input,nullptr,nullptr,&zero)==0){
+                const auto before=perf::Clock::now();
+                if(params_.transferControl->WaitForVerification(this,waitingMetadata_ || !verifyHashes_.empty())){
+                    if(waitingProbe_)probeWaitUs_+=perf::Us(before,perf::Clock::now());
+                    continue;
+                }
+            }
+        }
         // Recv frame
         MsgType type;
         std::vector<uint8_t> payload;
@@ -665,7 +689,12 @@ void ClientSession::ReportComparison(HostSyncState state,bool closing,bool inven
     if(!params_.comparisonLogEnabled)return;
     const auto line=comparisonReport_.Maybe(state,closing,inventoryComplete,progressCounters_,
         {fastVerified_,fastCacheHits_,fastFallback_,fastBatches_,fastWallUs_},perf::Clock::now());
-    if(!line.empty())LogSession(LogLevel::Info,line);
+    if(!line.empty()){
+        LogSession(LogLevel::Info,line+(params_.fastUnchangedEnabled?
+            " probe_wait_us="+std::to_string(probeWaitUs_)+" metadata_us="+std::to_string(metadataUs_)+" remote_us="+std::to_string(remoteUs_)+
+            " disk_wait_us="+std::to_string(diskWaitUs_)+" disk_verify_us="+std::to_string(diskReadUs_)+
+            " disk_limit="+std::to_string(params_.transferControl?params_.transferControl->VerificationLimit():1):""));
+    }
 }
 
 void ClientSession::HandleTreeSnapshot(const std::vector<uint8_t>& payload) {
@@ -719,6 +748,7 @@ void ClientSession::HandleTreeSnapshot(const std::vector<uint8_t>& payload) {
 bool ClientSession::LoadSnapshotBatch() {
     using namespace fast_unchanged;
     if(!verifyBatch_.empty())return false;
+    const auto metadataStart=perf::Clock::now();
     if(snapshotCandidates_.empty()&&!snapshotSpoolFinished_){
         std::vector<DiskSnapshotSpool::Entry> entries;
         bool end=false;
@@ -730,6 +760,10 @@ bool ClientSession::LoadSnapshotBatch() {
         if(perf::Enabled())perfSpoolReadUs_+=perf::Us(beforeRead,perf::Clock::now());
         snapshotSpoolRemaining_-=entries.size();
         for(const auto& item:entries)snapshotCandidates_.push_back({item.path,item.size,item.mtime,item.instance});
+        // Order only the newly loaded page, never an unbounded inventory.
+        if(params_.fastUnchangedEnabled && params_.latestOnlyRelay)
+            std::stable_sort(snapshotCandidates_.begin(),snapshotCandidates_.end(),
+                [](const auto& a,const auto& b){return a.mtimeNs>b.mtimeNs;});
         if(end){snapshotSpoolFinished_=true;snapshotSpool_.Close(true);ReleaseSnapshotSpoolBudget();}
     }
     uint64_t bytes=0;size_t wireBytes=4;
@@ -742,7 +776,8 @@ bool ClientSession::LoadSnapshotBatch() {
             snapshotCandidates_.pop_front();continue;
         }
         std::wstring full;WIN32_FILE_ATTRIBUTE_DATA attrs{};
-        const bool candidate=params_.fastUnchangedEnabled&&item.size<=kMaxFileBytes&&PathSanitizer::Validate(clientRoot_,item.relPath,full)&&
+        const bool candidate=params_.fastUnchangedEnabled&&Fits(0,0,4,item.size,item.relPath.size())&&
+            PathSanitizer::Validate(clientRoot_,item.relPath,full)&&
             GetFileAttributesExW(full.c_str(),GetFileExInfoStandard,&attrs)&&
             !(attrs.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))&&
             ((uint64_t(attrs.nFileSizeHigh)<<32)|attrs.nFileSizeLow)==item.size;
@@ -752,10 +787,15 @@ bool ClientSession::LoadSnapshotBatch() {
             transferQueue_.Enqueue(item.relPath,item.size,item.mtimeNs,{},inventoryQueuedAt_==std::chrono::steady_clock::time_point{}?std::chrono::steady_clock::now():inventoryQueuedAt_);
             snapshotCandidates_.pop_front();continue;
         }
-        if(!Fits(verifyBatch_.size(),bytes,wireBytes,item.size,item.relPath.size()))break;
+        if(!Fits(verifyBatch_.size(),bytes,wireBytes,item.size,item.relPath.size()) ||
+           batchBudget_.Full(verifyBatch_.size(),bytes,item.size,transferQueue_.HasEligible()))break;
+        verifyPaths_.push_back(std::move(full));
         bytes+=item.size;wireBytes+=item.relPath.size()+60;
         verifyBatch_.push_back(item);snapshotCandidates_.pop_front();
     }
+    // Return the local metadata permit before sending anything over TCP.
+    if(params_.transferControl)params_.transferControl->CancelVerification(this);
+    metadataUs_+=perf::Us(metadataStart,perf::Clock::now());
     if(!verifyBatch_.empty()){
         std::vector<uint8_t> payload;std::string error;FrameCodec fc(params_.sock,&sessionActivity_);
         if(!Marshal(verifyBatch_,payload)||payload.size()>kMaxRequestBytes||
@@ -770,26 +810,50 @@ bool ClientSession::LoadSnapshotBatch() {
 
 void ClientSession::HandleVerifyBatch(const std::vector<uint8_t>& payload){
     using namespace fast_unchanged;
-    std::vector<HashResult> hashes;
-    if(transferQueue_.Active()||!Decode(payload,verifyBatch_.size(),hashes)){
+    if(!verifyHashes_.empty() || transferQueue_.Active() || verifyPaths_.size()!=verifyBatch_.size() ||
+       !Decode(payload,verifyBatch_.size(),verifyHashes_)){
         LogSession(LogLevel::Warn,"VERIFY_BATCH invalid hashes");CancelSession();return;
     }
-    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    hashesReceived_=perf::Clock::now();
+    TryFinishVerification();
+}
+
+void ClientSession::TryFinishVerification(){
+    using namespace fast_unchanged;
+    if(verifyHashes_.empty())return;
+    if(params_.transferControl && !params_.transferControl->TryEnterVerification(this))return;
+    const auto diskStart=perf::Clock::now();
+    const auto remoteUs=perf::Us(verifyStarted_,hashesReceived_);
+    diskWaitUs_+=perf::Us(hashesReceived_,diskStart);
+    remoteUs_+=remoteUs;
+    const auto& hashes=verifyHashes_;
+    const auto deadline=diskStart+std::chrono::seconds(8);
+    uint64_t readBytes=0;
+    size_t readCount=0;
     std::vector<uint8_t> ack(verifyBatch_.size(),0);
     std::vector<std::pair<std::wstring,std::string>> evidence;
     uint64_t matched=0,cacheHits=0,fallback=0,verifiedBytes=0;
     for(size_t i=0;i<verifyBatch_.size();++i){
-        if(stop_.load()||(params_.hostKeyPolicy&&params_.hostKeyPolicy->IsPaused(HostKey())))return;
+        if(stop_.load())return;
+        if(params_.hostKeyPolicy&&params_.hostKeyPolicy->IsPaused(HostKey())){
+            CancelSession();return;
+        }
         const auto& item=verifyBatch_[i];
         // Never let a sampled snapshot overwrite a pending newer event.
         if(transferQueue_.HasPending(item.relPath))continue;
-        bool same=false,hit=false;std::wstring full;
-        if(hashes[i].available&&std::chrono::steady_clock::now()<deadline&&
-           PathSanitizer::Validate(clientRoot_,item.relPath,full)){
+        bool same=false,hit=false;
+        if(hashes[i].available && std::chrono::steady_clock::now()<deadline){
+            // Only the sanitized path string is reused. The actual destination
+            // must always be reopened, checked for aliases and hashed under a
+            // write/delete-denying lease. Relay mode has no version manifest.
+            const auto& full=verifyPaths_[i];
             VersionPlan plan;
-            if(ResolveDestination(full,item.instanceId,plan)&&
-               plan.destinationExisted&&!plan.legacyAdoption&&!plan.base.empty()&&
-               _wcsicmp(plan.base.c_str(),plan.destination.c_str())==0){
+            const bool resolved=params_.latestOnlyRelay ||
+                (ResolveDestination(full,item.instanceId,plan)&&plan.destinationExisted&&
+                 !plan.legacyAdoption&&!plan.base.empty()&&
+                 _wcsicmp(plan.base.c_str(),plan.destination.c_str())==0);
+            if(resolved){
+                if(params_.latestOnlyRelay)plan.destination=full;
                 ReadLease file;
                 if(file.Open(plan.destination)&&file.Size()==item.size){
                     std::string token,after;std::wstring key;
@@ -798,6 +862,8 @@ void ClientSession::HandleVerifyBatch(const std::vector<uint8_t>& payload){
                         same=true;hit=true;
                     }else{
                         const auto actual=file.Hash(stop_,deadline);
+                        ++readCount;
+                        if(actual.available)readBytes+=item.size;
                         same=SameDigest(hashes[i],actual);
                         if(same&&!key.empty()&&file.Token(after)&&after==token&&file.StillAtPath())
                             evidence.emplace_back(key,item.instanceId);
@@ -817,6 +883,13 @@ void ClientSession::HandleVerifyBatch(const std::vector<uint8_t>& payload){
             transferQueue_.Enqueue(item.relPath,item.size,item.mtimeNs,{},inventoryQueuedAt_==std::chrono::steady_clock::time_point{}?std::chrono::steady_clock::now():inventoryQueuedAt_);++fallback;
         }
     }
+    const auto diskUs=perf::Us(diskStart,perf::Clock::now());
+    diskReadUs_+=diskUs;
+    batchBudget_.Observe(remoteUs,diskUs);
+    if(params_.transferControl){
+        params_.transferControl->CancelVerification(this);
+        if(readCount)params_.transferControl->ObserveVerification(diskUs,readBytes,readCount);
+    }
     // Optional cache writes are bounded, grouped, and cannot suppress a failed verification.
     if(params_.verifiedIndex&&!evidence.empty()&&!params_.verifiedIndex->RememberBatch(evidence)){
         if(!verifiedCacheWarned_){LogSession(LogLevel::Warn,"VERIFIED_CACHE write failed; strict SHA256 fallback");verifiedCacheWarned_=true;}
@@ -835,7 +908,8 @@ void ClientSession::HandleVerifyBatch(const std::vector<uint8_t>& payload){
             " unchanged="+std::to_string(fastVerified_)+" cache_hits="+std::to_string(fastCacheHits_)+
             " fallback="+std::to_string(fastFallback_)+" wall_us="+std::to_string(fastWallUs_));
     }
-    verifyBatch_.clear();ReleaseTransferSlot();PublishProgress();TryStartNextFile();
+    verifyHashes_.clear();verifyPaths_.clear();verifyBatch_.clear();
+    ReleaseTransferSlot();PublishProgress();TryStartNextFile();
 }
 
 void ClientSession::HandleSourceStatus(const std::vector<uint8_t>& payload) {
@@ -958,7 +1032,7 @@ void ClientSession::ScheduleSyncIfNeeded(const std::string& relPathUtf8,
     fileInstances_[relPathUtf8] = instanceId;
     // All queue changes occur on the session thread. Deduplicate watcher
     // updates; an update to the active file is queued for a second pass.
-    transferQueue_.Enqueue(relPathUtf8, clientSize, mtimeNs);
+    transferQueue_.Enqueue(relPathUtf8, clientSize, mtimeNs,{},SequentialTransferQueue::Clock::now(),params_.fastUnchangedEnabled);
     if (snapshotComplete_) PublishProgress();
     TryStartNextFile();
 }
@@ -1039,20 +1113,32 @@ void ClientSession::HandleSourceMissingNotice(const std::vector<uint8_t>& payloa
 
 void ClientSession::TryStartNextFile() {
     for(unsigned skippedBatch=0;skippedBatch<64;++skippedBatch) {
-    if(!inWindow_.load()&&!activeVerificationSlot_&&params_.transferControl)params_.transferControl->CancelVerification(this);
+    if(!inWindow_.load()&&!activeVerificationSlot_&&params_.transferControl){
+        params_.transferControl->CancelProbe(this);
+        params_.transferControl->CancelVerification(this);
+    }
     if (!snapshotComplete_ || !inWindow_.load() || stop_.load() ||
         params_.sock == INVALID_SOCKET || transferQueue_.Active() || !verifyBatch_.empty() || reportRequested_) return;
     if (!clientDeletions_.empty() && !ProcessClientDeletion()) return;
     const bool normalReady=transferQueue_.HasEligible();
-    if((!preferNormalAfterInventory_||!normalReady)&&
+    // Bounded preference: resume the inventory after 64 eligible changes.
+    if(!(normalSinceInventory_<64 && transferQueue_.HasReadyChange()) &&
+       (!preferNormalAfterInventory_||!normalReady)&&
        (transferQueue_.PendingCount()<500||
-        (normalSinceInventory_>=64&&transferQueue_.PendingCount()<10000))&&
+        ((!normalReady||normalSinceInventory_>=64)&&transferQueue_.PendingCount()<10000))&&
        (!snapshotSpoolFinished_||!snapshotCandidates_.empty())){
         // A separate global verification lane protects HDD and leaves transfer slots free.
         if(params_.transferControl){
-            if(!normalReady)params_.transferControl->Cancel(this);
+            const bool keepTicket=!normalReady || normalSinceInventory_>=64;
+            if(keepTicket)params_.transferControl->Cancel(this);
+            if(!params_.transferControl->TryEnterProbe(this)){
+                if(keepTicket){waitingProbe_=true;return;}
+                goto normal_queue;
+            }
+            // Meter spool/attribute lookups too. Keep this FIFO position
+            // after 64 transfers even when the watcher has more data.
             if(!params_.transferControl->TryEnterVerification(this)){
-                if(!transferQueue_.HasEligible())return;
+                if(keepTicket){waitingProbe_=waitingMetadata_=true;return;}
                 goto normal_queue;
             }
             params_.transferControl->Cancel(this); // acquired verification lane; release normal waiter
@@ -1068,7 +1154,10 @@ void ClientSession::TryStartNextFile() {
         ReleaseTransferSlot();
     }
     normal_queue:
-    if(params_.transferControl)params_.transferControl->CancelVerification(this);
+    if(params_.transferControl){
+        params_.transferControl->CancelProbe(this);
+        params_.transferControl->CancelVerification(this);
+    }
     if (!transferQueue_.HasEligible()) {if(params_.transferControl)params_.transferControl->Cancel(this);return;}
     if (params_.transferControl && !params_.transferControl->TryEnter(this)) return;
     activeTransferSlot_=true;

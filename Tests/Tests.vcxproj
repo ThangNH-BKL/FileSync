@@ -79,6 +79,7 @@
     <ClCompile Include="test_scheduler.cpp" />
     <ClCompile Include="test_absolute_schedule.cpp" />
     <ClCompile Include="test_client_presence.cpp" />
+    <ClCompile Include="test_client_installation_acl.cpp" />
     <ClCompile Include="test_v86_ui.cpp" />
     <ClCompile Include="test_filter.cpp" />
     <ClCompile Include="test_heartbeat.cpp" />

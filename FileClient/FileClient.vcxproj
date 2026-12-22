@@ -80,11 +80,21 @@
     </Link>
     <Manifest><AdditionalManifestFiles>FileClient.manifest;%(AdditionalManifestFiles)</AdditionalManifestFiles></Manifest>
   </ItemDefinitionGroup>
+  <PropertyGroup Condition="'$(FileSyncFolderService)'=='true'">
+    <OutDir>$(SolutionDir)build\$(Platform)\$(Configuration)\FolderService\</OutDir>
+    <IntDir>$(SolutionDir)build\obj\$(ProjectName)\$(Platform)\$(Configuration)\FolderService\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(FileSyncFolderService)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>FILESYNC_FOLDER_SERVICE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="CFClientApp.h" />
     <ClInclude Include="CFClientDlg.h" />
     <ClInclude Include="ClientCopyGuard.h" />
     <ClInclude Include="ClientService.h" />
+    <ClInclude Include="InstallationAcl.h" />
     <ClInclude Include="ServiceInstaller.h" />
     <ClInclude Include="ManagedUpdateAgent.h" />
     <ClInclude Include="ManagedUpdateSetup.h" />
@@ -124,7 +134,7 @@
     </ProjectReference>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
-  <Target Name="BuildZlineClient" AfterTargets="Build">
+  <Target Name="BuildZlineClient" AfterTargets="Build" Condition="'$(FileSyncFolderService)'!='true'">
     <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(OutDir)FileClient_Zline.exe" SkipUnchangedFiles="true" />
   </Target>
   <Target Name="CleanZlineClient" AfterTargets="Clean">

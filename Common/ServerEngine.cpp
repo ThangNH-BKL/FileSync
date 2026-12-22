@@ -132,7 +132,11 @@ bool ServerEngine::Start() {
     }
     transferControl_=std::make_shared<GlobalTransferControl>(
         cfg_.maxActiveTransfers,cfg_.inboundBytesPerSecond,cfg_.maxInventorySpoolBytes,
-        cfg_.adaptiveServerFlow,cfg_.adaptiveMaximumBytesPerSecond);
+        cfg_.adaptiveServerFlow,cfg_.adaptiveMaximumBytesPerSecond,
+        verificationOptions_.fast ? cfg_.serverRootUtf16 : std::wstring{});
+    if(verificationOptions_.fast)
+        log_->Log(LogLevel::Info,"FAST verification: independent probe and disk queues, initial disk limit="+
+            std::to_string(transferControl_->VerificationLimit()));
     log_->Log(LogLevel::Info,"Global active-file limit="+
         std::to_string(cfg_.maxActiveTransfers)+" receive pacing="+
         std::to_string(cfg_.inboundBytesPerSecond)+" B/s initial (best effort), mode="+
@@ -178,7 +182,7 @@ bool ServerEngine::Start() {
     running_.store(true);
 
     acceptThread_ = std::thread(&ServerEngine::AcceptThreadProc, this);
-    if(cfg_.adaptiveServerFlow)
+    if(cfg_.adaptiveServerFlow || verificationOptions_.fast)
         flowMonitorThread_ = std::thread(&ServerEngine::FlowMonitorProc,this);
 
     schedThread_ = std::make_unique<SchedulerThread>(
@@ -293,6 +297,8 @@ void ServerEngine::FlowMonitorProc() {
         for(int i=0;i<10 && !stop_.load();++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         if(stop_.load()) break;
+        if(verificationOptions_.fast)transferControl_->TickVerification();
+        if(!cfg_.adaptiveServerFlow)continue;
         const double external=sampler.MeasureOtherFraction(
             transferControl_->ReceivedBytes(),cfg_.adaptiveMaximumBytesPerSecond);
         transferControl_->UpdateAdaptive(external);

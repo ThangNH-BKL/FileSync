@@ -43,6 +43,14 @@ public:
         path_=std::move(actual);return true;
     }
     uint64_t Size()const{return (uint64_t(info_.nFileSizeHigh)<<32)|info_.nFileSizeLow;}
+    // Additional invalidation signal for a shared source. A matching change
+    // time never replaces a content hash or a fresh file identity check.
+    bool ChangeStamp(int64_t& value)const{
+        FILE_BASIC_INFO basic{};
+        if(!GetFileInformationByHandleEx(h_,FileBasicInfo,&basic,sizeof(basic)))return false;
+        value=basic.ChangeTime.QuadPart;
+        return true;
+    }
     int64_t MtimeNs()const{
         const uint64_t t=(uint64_t(info_.ftLastWriteTime.dwHighDateTime)<<32)|info_.ftLastWriteTime.dwLowDateTime;
         constexpr uint64_t epoch=116444736000000000ull;

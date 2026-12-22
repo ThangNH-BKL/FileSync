@@ -65,6 +65,9 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="AdaptiveServerPolicy.h" />
+    <ClInclude Include="AdaptiveVerification.h" />
+    <ClInclude Include="VerificationLane.h" />
+    <ClInclude Include="SourceBatchVerification.h" />
     <ClInclude Include="ServerNetworkSampler.h" />
     <ClInclude Include="ServerLimitSettings.h" />
     <ClInclude Include="DurabilityTelemetry.h" />

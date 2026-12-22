@@ -17,7 +17,7 @@
 
 class CFClientDlg : public CDialogEx, public fsyn::IUiCallbacks {
 public:
-    CFClientDlg(CWnd* pParent = nullptr);
+    CFClientDlg(CWnd* pParent = nullptr, bool reviewBeforeStart = false);
     CFClientDlg(CWnd* parent, fsyn::client_service::SourceStatus source,
         std::function<fsyn::client_service::SourceStatus()> status, std::function<void(bool)> action);
     virtual ~CFClientDlg();
@@ -70,6 +70,7 @@ private:
     bool copyExit_=false;
     bool lastStopHealthy_=true;
     NOTIFYICONDATAW trayIcon_{};
+    bool reviewBeforeStart_ = false;
     bool trayInstalled_ = false;
     bool exiting_ = false;
     const char* exitReason_ = "explicit exit";

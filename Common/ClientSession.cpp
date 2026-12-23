@@ -1,6 +1,7 @@
 ﻿#include "pch.h"
 #include "ExitAuthorization.h"
 #include "ClientSession.h"
+#include "ReportTransport.h"
 #include "Logger.h"
 #include "CompactSyncLog.h"
 #include "Callbacks.h"
@@ -331,6 +332,7 @@ void ClientSession::ThreadProc() {
             ResetClientReport();reportFinished_=true;
         }
         if(!verifyBatch_.empty()&&verifyHashes_.empty()&&now>=verifyDeadline_){
+            StatusNote("VERIFY_TIMEOUT","RETRYING","No verification reply in 60 seconds");
             LogSession(LogLevel::Warn, "VERIFY_BATCH timeout; reconnect for a fresh inventory");
             CancelSession();
             break;
@@ -380,12 +382,14 @@ void ClientSession::ThreadProc() {
         } else {
             if (err == "recv timeout") {
                 if (sessionActivity_.ReceiveIdleExpired(SessionActivity::NowMs(),kHeartbeatTimeoutMs)) {
+                    StatusNote("HEARTBEAT_TIMEOUT","RETRYING","No incoming traffic for 60 seconds");
                     LogSession(LogLevel::Warn, "heartbeat timeout: no RX while ready; rx_age_ms="+std::to_string(sessionActivity_.RxAge())+" tx_age_ms="+std::to_string(sessionActivity_.TxAge()));
                     break;
                 }
                 continue;
             }
             if (err == "stopped") break;
+            if(!stop_.load())StatusNote("CONNECTION_LOST","OFFLINE",err);
             LogSession(LogLevel::Warn, "recv failed: " + err + (transferQueue_.Active() ? " file="+compact_log::Quote(transferQueue_.Active()->path) : std::string{}));
             break;
         }
@@ -397,6 +401,60 @@ void ClientSession::ThreadProc() {
     CloseSession();
 }
 
+// Diagnostic reports never call Prepare: receiving an offline report cannot
+// create a binding, a server storage folder, a transfer, or an online row.
+void ClientSession::PostNote(SourceNote n) noexcept {
+    if(!ui_)return;
+    try{
+        n.ip=peerIp_;
+        n.when=client_health::WallSeconds();
+        if(n.watchRoot.empty())return;
+        const auto watch=Utf8ToWide(n.watchRoot);
+        std::wstring relative;
+        if(WideToUtf8(watch)!=n.watchRoot || !server_data_layout::DataRelative(peerIp_,watch,relative))return;
+        if(n.hostKey.empty()){
+            const auto& root=params_.serverRootUtf16;
+            const auto proposed=server_layout_binding::SourceBindingName(relative);
+            const auto file=server_layout_binding::BindingPath(root,peerIp_,proposed);
+            const auto matches=[&](const std::wstring& f){
+                std::wstring physical,source;
+                return server_layout_binding::Read(f,physical,source)&&
+                    server_layout_binding::EqualPath(source,watch)&&
+                    server_layout_binding::EqualPath(physical,relative);
+            };
+            if(!proposed.empty() && server_layout_binding::IsSafeExistingParent(file,root)){
+                if(matches(file))n.hostKey=peerIp_+"\\"+proposed;
+                else {
+                    // Legacy bindings may predate src_<digest>. Match only the
+                    // exact logical root and peer, never a parent or a sibling.
+                    std::error_code ec;
+                    const auto dir=std::filesystem::path(file).parent_path();
+                    std::filesystem::directory_iterator it(dir,ec),end;
+                    size_t seen=0;
+                    for(;it!=end&&!ec&&seen++<source_host::kMaxBindingsPerIp;it.increment(ec)){
+                        const auto& f=it->path();
+                        if(f.extension()!=L".binding")continue;
+                        auto key=peerIp_+"\\"+WideToUtf8(f.stem().wstring());
+                        if(HostKeyPolicy::Valid(key)&&matches(f.wstring())){
+                            if(!n.hostKey.empty()){n.hostKey.clear();break;}
+                            n.hostKey=std::move(key);
+                        }
+                    }
+                }
+            }
+        }
+        ui_->OnSourceNote(n);
+    }catch(...){/* optional diagnostics cannot abort a transfer */}
+}
+void ClientSession::StatusNote(const char* code,const char* action,const std::string& detail,DWORD e) noexcept {
+    if(!ui_||clientWatchRoot_.empty())return;
+    try{
+        SourceNote n;
+        n.hostKey=hostKey_;n.watchRoot=clientWatchRoot_;n.code=code;n.detail=detail;n.action=action;n.error=e;
+        n.confirmedInventory=(n.code=="HEALTHY");
+        PostNote(std::move(n));
+    }catch(...){}
+}
 bool ClientSession::DoHandshake() {
     FrameCodec fc(params_.sock,&sessionActivity_);
     MsgType type;
@@ -404,6 +462,11 @@ bool ClientSession::DoHandshake() {
     std::string err;
 
     if (!fc.RecvFrame(type, payload, 10000, stop_, err)) return false;
+    if(type==MsgType::NOTE_OPEN){
+        SourceNote n;
+        if(diagnostic::Receive(fc,payload,params_.expectedToken,stop_,n))PostNote(std::move(n));
+        return false;
+    }
     if (type != MsgType::HELLO) {
         SendError(ErrorCode::Proto, "expected HELLO");
         return false;
@@ -420,9 +483,15 @@ bool ClientSession::DoHandshake() {
         LogSession(LogLevel::Warn, "auth failed");
         return false;
     }
+    // This socket's WatchRoot is only a diagnostic candidate until bound.
+    const auto rejected=[&](const char* code,const char* action,const std::string& reason){
+        SourceNote n;n.watchRoot=hello.watchRoot;n.code=code;n.action=action;n.detail=reason;
+        PostNote(std::move(n));
+    };
 
     // Authenticate the actual TCP peer and select the source by full WatchRoot.
     if (params_.filter.HasExclusions() && hello.ip != kNamedExclusionsCapability) {
+        rejected("CLIENT_VERSION","BLOCKED","Client does not support folder exclusions");
         SendError(ErrorCode::Proto, "Update FileClient to use the Server's folder and file exclusions");
         return false;
     }
@@ -433,6 +502,7 @@ bool ClientSession::DoHandshake() {
         SendError(ErrorCode::Path,"invalid UTF-8 WatchRoot");return false;
     }
     if(log_folder::ExcludedDirectory(hello.watchRoot)) {
+        rejected("FILTER","BLOCKED","Source root is excluded");
         SendError(ErrorCode::Path,"FILTER: WatchRoot is inside excluded Log/Logs folder");
         return false;
     }
@@ -441,6 +511,7 @@ bool ClientSession::DoHandshake() {
     if(!server_layout_binding::Prepare(params_.serverRootUtf16,ipFolder,hello.exeFolder,
               watchRoot,physicalRoot,metadataRoot,bindingError,&bindingName,&boundWatchRoot)) {
         SendError(ErrorCode::Path, "LAYOUT: "+bindingError);
+        rejected(bindingError.find("overlapping")!=std::string::npos?"OVERLAP":"LAYOUT","BLOCKED",bindingError);
         LogSession(LogLevel::Error,"LAYOUT refuse ip="+ipFolder+" root="+
             compact_log::Quote(hello.watchRoot)+": "+bindingError);
         return false;
@@ -448,6 +519,7 @@ bool ClientSession::DoHandshake() {
     const std::string key = ipFolder + "\\" + bindingName;
     // Preserve old policy keys for existing bindings; new sources are independent.
     if(params_.hostKeyPolicy && params_.hostKeyPolicy->IsPaused(key)) {
+        rejected("SERVER_PAUSED","PAUSED","Paused by Server operator");
         SendError(ErrorCode::Io,"HostKey paused by Server operator");
         return false;
     }
@@ -458,6 +530,7 @@ bool ClientSession::DoHandshake() {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     if(!leaseAcquired) {
+        rejected("HOST_BUSY","RETRYING","Another session owns this source");
         SendError(ErrorCode::Io,"HostKey already has an active session; retry");
         return false;
     }
@@ -473,6 +546,7 @@ bool ClientSession::DoHandshake() {
         " dest="+compact_log::Quote(WideToUtf8(clientRoot_)));
     if (params_.latestOnlyRelay) LogSession(LogLevel::Info, "SYNC: keep latest only for relay IP");
     if (!FileIo::EnsureParentDir(JoinPath(clientRoot_, L"dummy"))) {
+        StatusNote("DESTINATION","BLOCKED","Cannot create server destination",GetLastError());
         SendError(ErrorCode::Io, "cannot create client root");
         LogSessionWin32(LogLevel::Error, "session: ensure client root", GetLastError());
         return false;
@@ -488,6 +562,7 @@ bool ClientSession::DoHandshake() {
     std::filesystem::path spoolDir=root/L".fsync_state"/L"inventory_spool"/
         Utf8ToWide(ipFolder)/Utf8ToWide(bindingName);
     if(!snapshotSpool_.Open(spoolDir/spoolName)) {
+        StatusNote("INVENTORY_IO","BLOCKED","Cannot open server inventory spool");
         SendError(ErrorCode::Io,"cannot create disk inventory spool");
         return false;
     }
@@ -683,6 +758,11 @@ void ClientSession::PublishProgress() {
         publishedFileInventoryComplete_ = inventoryComplete;
     }
     ReportComparison(state, false, inventoryComplete);
+    if(state!=HostSyncState::Done)clearedNote_=false;
+    else if(inventoryComplete&&!clearedNote_){
+        clearedNote_=true;
+        StatusNote("HEALTHY","RECOVERED","Inventory and pending work complete");
+    }
 }
 
 void ClientSession::ReportComparison(HostSyncState state,bool closing,bool inventoryComplete) {

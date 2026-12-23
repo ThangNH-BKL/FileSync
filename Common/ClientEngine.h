@@ -15,6 +15,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <chrono>
+#include <functional>
+#include "SourceRetryPolicy.h"
 #include "SafeDeferredSyncPolicy.h"
 #include "ClientHealth.h"
 #include "ExtensionFilter.h"
@@ -30,6 +32,8 @@ class SegmentedEventLog;
 class ClientEngine {
 public:
     struct Config {
+        // Kept at original enrollment spelling for WAL scope and server routing.
+        // All file operations below use watchRootUtf16, the actual physical path.
         std::string  serverIp;
         uint16_t     port = 0;
         std::wstring watchRootUtf16;
@@ -39,6 +43,12 @@ public:
         std::wstring queueDirectory; // optional service-owned WAL directory
         std::wstring logDirectory;   // optional service-owned diagnostics directory
         bool centralManaged = false; // membership in the shared service on this PC
+        std::function<void(const std::string& code,const std::string& detail,const std::string& action,
+                           uint32_t winError,uint32_t attempts)> reportProblem;
+        std::wstring managedFolderId; // optional Manager-enrolled directory fingerprint
+        std::wstring stableWatchRoot;
+        std::function<bool()> publishReady; // per-worker local readiness, never a network command
+        std::string sourceId; // existing service key (never derived from the new path)
     };
 
     ClientEngine(const Config& cfg, IUiCallbacks* ui);
@@ -57,6 +67,9 @@ public:
 
 private:
     void WorkerThreadProc();
+    bool CheckSourceRoot();
+    void NoteDirectoryFailure(const std::wstring& path, DWORD error);
+    source_retry::Issue directoryProblem_; // worker thread only
     void NoteConnectionFailure(client_health::ReconnectReason reason);
     void CancelConnection(client_health::ReconnectReason reason=client_health::ReconnectReason::TransferOrProtocol);
     client_health::Report HealthReport(uint64_t attempts,client_health::ReconnectReason reason) const;

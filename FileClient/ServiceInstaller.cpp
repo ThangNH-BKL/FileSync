@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "ServiceInstaller.h"
 #include "InstallationAcl.h"
+#include "../FileSyncManager/ManagerHost.h"
 #include "ClientLaunchProfile.h"
 #include "ClientService.h"
 #include "ManagedUpdateAgent.h"
@@ -625,7 +626,7 @@ std::wstring WorkerCommand(const fs::path& image, const std::wstring& id) {
 }
 
 void ValidateEnrollmentImage(const fs::path& image) {
-    if (!FolderService) {
+    if (!FolderService || PathEquals(image.wstring(), ControlImage().wstring())) {
         ValidateControlImage(image);
         return;
     }
@@ -661,15 +662,71 @@ bool FolderWorkerInstalled(const fs::path& image, const std::wstring& id) {
     return true;
 }
 
+// A marker is a hint, never authority to create a worker or change its command.
+std::wstring RegisteredSourceAt(const std::wstring& watch, bool enrolling = false) {
+    const auto marker = fs::path(watch) / L".FileSyncIdentity";
+    std::wstring marked;
+    if (Attributes(marker) != INVALID_FILE_ATTRIBUTES) {
+        exe_copy::Handle file(CreateFileW(marker.c_str(), GENERIC_READ, FILE_SHARE_READ,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        BY_HANDLE_FILE_INFORMATION info{};
+        DWORD size = 0;
+        char data[64]{};
+        if (!file || !GetFileInformationByHandle(file.h, &info) || info.nNumberOfLinks != 1 ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            info.nFileSizeHigh || info.nFileSizeLow != sizeof(data) ||
+            !ReadFile(file.h, data, sizeof(data), &size, nullptr) || size != sizeof(data))
+            Check(ERROR_INVALID_DATA, L"Cannot verify the source marker. Check FileSync Manager.");
+        marked.assign(data, data + sizeof(data));
+        if (marked.find_first_not_of(L"0123456789ABCDEF") != std::wstring::npos)
+            Check(ERROR_INVALID_DATA, L"Invalid FileSync source marker.");
+    }
+    const auto original = SourceId(watch);
+    std::vector<client_service::SourceStatus> rows;
+    Check(client_service::RegisteredPaths(rows), L"Cannot verify registered Client folders.");
+    std::wstring match;
+    for (const auto& row : rows) {
+        const auto other = exe_copy::NormalizeRoot(row.watchRoot);
+        if (PathEquals(other, watch)) {
+            if (!match.empty() || (!marked.empty() && !PathEquals(marked, row.id)))
+                Check(ERROR_DUP_NAME, L"Conflicting FileSync source identity. Check FileSync Manager.");
+            match = row.id;
+        } else if (PathEquals(row.id, original) || (!marked.empty() && PathEquals(row.id, marked)) ||
+                   AtOrUnder(other, watch) || AtOrUnder(watch, other)) {
+            Check(ERROR_ALREADY_EXISTS, L"Folder or source ID overlaps an existing registration. Check FileSync Manager.\r\n" + row.watchRoot);
+        } else if (enrolling) {
+            // Check under the enrollment lock with elevated read access. A
+            // moved worker still owns its original tree on the Server.
+            const auto key = std::wstring(ServicesKey) + client_service::WorkerPrefix + row.id + L"\\Parameters";
+            DWORD bytes = 0;
+            auto rc = RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),L"StableWatchRoot",RRF_RT_REG_SZ,nullptr,nullptr,&bytes);
+            if (rc == ERROR_FILE_NOT_FOUND) continue;
+            Check(rc,L"Cannot check the existing source's original Watch folder.");
+            if (bytes <= sizeof(wchar_t) || bytes > 32768 * sizeof(wchar_t) || bytes % sizeof(wchar_t))
+                Check(ERROR_INVALID_DATA,L"Invalid original Watch folder.");
+            std::wstring old(bytes / sizeof(wchar_t),L'\0');
+            Check(RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),L"StableWatchRoot",RRF_RT_REG_SZ,nullptr,old.data(),&bytes),
+                L"Cannot read the original Watch folder.");
+            old.resize(bytes / sizeof(wchar_t) - 1);
+            if (!PathEquals(SourceId(old),row.id) || AtOrUnder(old,watch) || AtOrUnder(watch,old))
+                Check(ERROR_ALREADY_EXISTS,L"Another Client still uses this original data path on the Server.\r\n" + old);
+        }
+    }
+    if (match.empty() && !marked.empty())
+        Check(ERROR_NOT_FOUND, L"Source moved or copied. Verify this folder using FileSync Manager before registration.");
+    return match;
+}
+
 void Enroll(const Settings& settings, const fs::path& legacy) {
     const fs::path image = CurrentImage();
+    const bool localWorker = FolderService && !PathEquals(image.wstring(), ControlImage().wstring());
     ValidateEnrollmentImage(image);
     const auto watch = SourceDirectory(settings.watch);
     const auto dataRoot = KnownFolder(FOLDERID_ProgramData) / client_service::Name;
     const auto folder = image.parent_path();
     if (AtOrUnder(dataRoot, watch) || AtOrUnder(watch, dataRoot))
         Check(ERROR_INVALID_PARAMETER, L"Choose a Watch folder separate from the FileSync state folder.");
-    if (FolderService) {
+    if (localWorker) {
         if (!PathEquals(folder.wstring(), watch))
             Check(ERROR_INVALID_PARAMETER, L"The folder service can only register the directory containing this FileClient.exe.");
     } else if (AtOrUnder(folder, watch) || AtOrUnder(watch, folder)) {
@@ -686,6 +743,11 @@ void Enroll(const Settings& settings, const fs::path& legacy) {
     if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
         Check(ERROR_BUSY, L"Another FileSync source enrollment is in progress.");
     struct Unlock { HANDLE mutex; ~Unlock() { ReleaseMutex(mutex); } } unlock{setupLock.h};
+
+    const auto existingId = RegisteredSourceAt(watch, true);
+    if (!existingId.empty() && (!PathEquals(existingId, id) ||
+        Attributes(fs::path(watch) / L".FileSyncIdentity") != INVALID_FILE_ATTRIBUTES))
+        Check(ERROR_SERVICE_EXISTS, L"Managed source already enrolled. Use its existing controller.");
 
     const std::wstring instance = L"Global\\" + instance_identity::ClientKeyForDirectory(L"\\\\?\\" + watch);
     SetLastError(ERROR_SUCCESS);
@@ -710,8 +772,8 @@ void Enroll(const Settings& settings, const fs::path& legacy) {
         Check(GetLastError(), L"Cannot inspect the previous service.");
     }
 
-    const auto workerImage = FolderService ? image : folder / WorkerImageName;
-    if (!FolderService && Attributes(workerImage) == INVALID_FILE_ATTRIBUTES)
+    const auto workerImage = localWorker ? image : folder / WorkerImageName;
+    if (!localWorker && Attributes(workerImage) == INVALID_FILE_ATTRIBUTES)
         Require(CopyFileW(image.c_str(), workerImage.c_str(), TRUE), L"Cannot install the worker executable.");
     if (!Plain(workerImage, false)) Check(ERROR_BAD_PATHNAME, L"The service worker executable is invalid.");
     CheckProtectedPath(workerImage, DELETE | WRITE_DAC | WRITE_OWNER | FILE_WRITE_DATA |
@@ -721,7 +783,7 @@ void Enroll(const Settings& settings, const fs::path& legacy) {
     const auto serviceKey = ServicesKey + serviceName;
     Service service(OpenServiceW(manager.get(), serviceName.c_str(), serviceAccess));
     const bool fresh = !service;
-    if (FolderService && !fresh)
+    if (localWorker && !fresh)
         Check(ERROR_SERVICE_EXISTS, L"The source was already registered. Reopen FileClient.exe to manage it.");
     if (fresh) {
         Check(GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST ? ERROR_SUCCESS : GetLastError(),
@@ -821,12 +883,24 @@ void Enroll(const Settings& settings, const fs::path& legacy) {
         Require(QueryServiceStatus(service.get(), &status), L"Cannot check the service after enrollment.");
         if (alreadyPublished && status.dwCurrentState == SERVICE_STOPPED) return;
         ConfigureRecovery(service.get());
+        // The worker reads ManagerFolderId only when it starts. This thread
+        // owns the enrollment mutex. Do not launch another enrollment helper.
+        std::wstring managerDetail;
+        DWORD managerError=ERROR_SUCCESS;
+        if(!alreadyPublished)
+            managerError=filesync_manager::EnableForSource(id,managerDetail);
         if (status.dwCurrentState == SERVICE_STOPPED) StartAndWait(service.get());
         else if (status.dwCurrentState == SERVICE_RUNNING) {
             // Its configuration is already published and remains unchanged.
         }
         else Check(ERROR_BUSY, L"Source saved. Wait for the service to finish starting or stopping.");
         EnableAutomatic(service.get());
+        if(managerError!=ERROR_SUCCESS){
+            const auto message=L"Client registered. Automatic folder tracking needs attention.\r\n"+
+                managerDetail+L"\r\nWindows error "+std::to_wstring(managerError)+
+                L".\r\nAfter resolving the error, stop this source and use Enable Manager.";
+            MessageBoxW(nullptr,message.c_str(),Title,MB_OK|MB_ICONWARNING);
+        }
     } catch (...) {
         if (fresh && !configured) DeleteService(service.get());
         throw;
@@ -922,7 +996,7 @@ void InstallControl(const fs::path& target, bool enrolledService) {
     exe_copy::Digest before{}, copied{};
     if (!pinned || !exe_copy::Hash(pinned.h, before))
         Check(ERROR_ACCESS_DENIED, L"Cannot verify the FileClient.exe release.");
-    const auto prompt = L"Install this FileSync release in Program Files? Approve Windows access only if this is the release you trust.\r\n\r\nFile: " +
+    const auto prompt = L"Install FileClientControl in Program Files with the FileSync Manager Windows service? Manager starts with Windows and tracks registered folders on their original NTFS volume. Approve only a trusted release.\r\n\r\nFile: " +
         source.wstring() + L"\r\nSHA-256: " + exe_copy::Hex(before.data(), before.size());
     if (MessageBoxW(nullptr, prompt.c_str(), Title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
         Check(ERROR_CANCELLED, L"Installation was cancelled.");
@@ -1441,14 +1515,15 @@ void CopyStoppedClientFolders(HWND owner, const std::wstring& path) {
             try {
                 Check(source.error, L"Cannot read the registered Watch folder.");
                 const auto folder = SourceDirectory(source.watchRoot);
-                exe_copy::Digest directoryId{};
-                if (!exe_copy::RootDigest(folder, directoryId) ||
-                    !PathEquals(exe_copy::Hex(directoryId.data(), directoryId.size()), source.id))
-                    Check(ERROR_BAD_PATHNAME, L"The Watch folder no longer matches its registration.");
+                Check(client_service::VerifyUpdateFolder(source.id,folder),
+                    L"Cannot verify the stopped source's location. Check FileSync Manager and administrator access.");
                 auto destination = fs::path(folder) / WorkerImageName;
                 if (Attributes(destination) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND)
                     destination = fs::path(folder) / client_launch::ZlineImage;
-                const auto checkStopped = [&] { return client_service::CheckWorkerStopped(source.id); };
+                const auto checkStopped = [&] {
+                    if(const auto e=client_service::CheckWorkerStopped(source.id))return e;
+                    return client_service::VerifyUpdateFolder(source.id,folder);
+                };
                 Check(checkStopped(), L"The service is no longer stopped.");
                 if (PathEquals(destination.wstring(), path)) {
                     ++alreadyCurrent;
@@ -1468,6 +1543,7 @@ void CopyStoppedClientFolders(HWND owner, const std::wstring& path) {
             }
         }
         auto message = L"Updated " + std::to_wstring(copied) + L" folder(s).";
+        if(copied)message+=L"\r\nFor managed folder services, select the stopped sources and click Enable Manager to approve the new EXE before the next move.";
         if (alreadyCurrent) message += L" Selected file already in " + std::to_wstring(alreadyCurrent) + L" folder(s).";
         if (failed) message += L" Failed in " + std::to_wstring(failed) + L" folder(s).\r\n" + details;
         if (retainedBackups) message += L" Backups were retained next to " + std::to_wstring(retainedBackups) + L" replaced file(s).";
@@ -1652,7 +1728,73 @@ DWORD RunNativeUpdateSetup(bool approveOnly) {
     }
 }
 
+void ManageSelected(HWND owner,const std::wstring& ids) {
+    try{
+        if(ids.empty()||ids.size()>client_service::MaxSources*65 ||
+            ids.find_first_not_of(L"0123456789ABCDEF,")!=std::wstring::npos)
+            Check(ERROR_INVALID_PARAMETER,L"Invalid source selection.");
+        const auto central=ControlImage();
+        InstallControl(central,true);
+        if(!filesync_manager::IsControllerV2(central.wstring()))
+            Check(ERROR_REVISION_MISMATCH,L"Update FileClientControl.exe in Program Files to the integrated Manager release first. Keep existing Client services.");
+        const auto arg=filesync_manager::adoptArg+ids;
+        const auto wd=central.parent_path();
+        const auto result=reinterpret_cast<INT_PTR>(ShellExecuteW(owner,L"runas",central.c_str(),arg.c_str(),wd.c_str(),SW_SHOWNORMAL));
+        if(result<=32)Check(ERROR_CANCELLED,L"Manager setup was not approved.");
+    }catch(const SetupError& error){ShowError(error,owner);}
+    catch(...){ShowError({L"Cannot start Manager setup.",ERROR_GEN_FAILURE},owner);}
+}
+
+static void AttachExisting(std::wstring_view identifiers){
+    RequireElevatedAdmin();
+    ValidateControlImage(CurrentImage());
+    std::vector<client_service::SourceStatus> all,selected;
+    Check(client_service::RegisteredPaths(all),L"Cannot read existing services.");
+    std::wstring prompt=L"Enable FileSync Manager for these registered sources? The Manager service starts with Windows and tracks moves by NTFS file ID. This also migrates a stopped standalone Manager if present.\r\n";
+    do {
+        if(identifiers.size()<64||selected.size()>=client_service::MaxSources)
+            Check(ERROR_INVALID_PARAMETER,L"Invalid source selection.");
+        auto id=identifiers.substr(0,64);
+        auto it=std::find_if(all.begin(),all.end(),[&](const auto& r){return r.id==id;});
+        if(it==all.end())Check(ERROR_NOT_FOUND,L"Source is no longer registered.");
+        selected.push_back(*it);
+        prompt+=L"\r\n"+it->watchRoot;
+        all.erase(it);
+        if(identifiers.size()==64)break;
+        if(identifiers[64]!=L','||identifiers.size()<130)Check(ERROR_INVALID_PARAMETER,L"Invalid selection.");
+        identifiers.remove_prefix(65);
+    }while(true);
+    if(MessageBoxW(nullptr,prompt.c_str(),Title,MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)return;
+    unsigned ok=0;
+    std::wstring errors;
+    for(const auto& item:selected){
+        UpdateLock lock(30000);
+        std::wstring detail;
+        const auto error=filesync_manager::EnableForSource(item.id,detail);
+        if(!error)++ok;
+        else errors+=L"\r\n"+item.watchRoot+L"\r\n"+detail+L" ("+std::to_wstring(error)+L")\r\n";
+    }
+    auto summary=L"NTFS tracking enabled for "+std::to_wstring(ok)+L" of "+std::to_wstring(selected.size())+
+        L" sources. Stopped Clients stay stopped. Use Start selected when ready.\r\n"+errors;
+    MessageBoxW(nullptr,summary.c_str(),Title,MB_OK|(errors.empty()?MB_ICONINFORMATION:MB_ICONWARNING));
+}
+
+static void OfferExisting(const std::wstring& id){
+    const auto key=std::wstring(ServicesKey)+client_service::WorkerPrefix+id+L"\\SourceDisplay";
+    DWORD v=0,n=sizeof(v);
+    if(RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),L"ManagerById",RRF_RT_REG_DWORD,nullptr,&v,&n)==ERROR_SUCCESS&&v==1)return;
+    if(client_service::CheckWorkerStopped(id)==ERROR_SUCCESS &&
+        MessageBoxW(nullptr,L"Enable automatic NTFS folder tracking for this stopped Client? Its existing service and queue will be retained.",
+            Title,MB_YESNO|MB_ICONQUESTION)==IDYES)ManageSelected(nullptr,id);
+}
+
 bool HandleSetupCommandLine(std::wstring_view arguments) {
+    if(arguments.rfind(filesync_manager::adoptArg,0)==0){
+        try{AttachExisting(arguments.substr(std::size(filesync_manager::adoptArg)-1));}
+        catch(const SetupError& error){ShowError(error);}
+        catch(...){ShowError({L"Cannot manage these sources.",ERROR_GEN_FAILURE});}
+        return true;
+    }
     if (arguments.rfind(EnrollmentArgument, 0) != 0) return false;
     try { ProcessEnrollment(arguments.substr(std::size(EnrollmentArgument) - 1)); }
     catch (const SetupError& error) { ShowError(error); }
@@ -1687,19 +1829,44 @@ FolderLaunch EnrollCurrentFolder() {
 
         Settings settings;
         settings.watch = CurrentImage().parent_path().wstring();
-        if (!FolderService && state == ERROR_SERVICE_DOES_NOT_EXIST && MessageBoxW(nullptr,
-            L"Manage this data folder with the Windows FileSync service?\r\n\r\nChoose No to run in desktop mode.",
-            Title, MB_YESNO | MB_ICONQUESTION) != IDYES) return FolderLaunch::Desktop;
         const auto canonical = SourceDirectory(settings.watch);
+        const auto registered = RegisteredSourceAt(canonical);
+        if (!FolderService && registered.empty() && state == ERROR_SERVICE_DOES_NOT_EXIST && MessageBoxW(nullptr,
+            L"Register this folder with FileSync Client and enable FileSync Manager to track moves on this NTFS volume?\r\n\r\nChoose No to run in desktop mode.",
+            Title, MB_YESNO | MB_ICONQUESTION) != IDYES) return FolderLaunch::Desktop;
         std::vector<client_service::SourceStatus> existing;
         if (FolderService) {
-            if (FolderWorkerInstalled(control, SourceId(canonical))) return FolderLaunch::Controller;
+            if (FolderWorkerInstalled(control, registered.empty() ? SourceId(canonical) : registered)){
+                const auto central=ControlImage();
+                if(Attributes(central)==INVALID_FILE_ATTRIBUTES){
+                    try{InstallControl(central,true);}
+                    catch(const SetupError& error){
+                        if(error.code!=ERROR_CANCELLED)ShowError(error);
+                        return FolderLaunch::Controller;
+                    }
+                }
+                if(!filesync_manager::IsControllerV2(central.wstring())){
+                    MessageBoxW(nullptr,L"An older FileClientControl.exe is installed. To enable NTFS tracking, close Control and update its EXE in Program Files. Keep the existing Client services.",Title,MB_OK|MB_ICONINFORMATION);
+                    return FolderLaunch::Controller;
+                }
+                ValidateControlImage(central);
+                if(!registered.empty())OfferExisting(registered);
+                OpenController(central);
+                return FolderLaunch::Handled;
+            }
+            if (!registered.empty()) Check(ERROR_SERVICE_DOES_NOT_EXIST, L"Check the existing folder registration in FileSync Manager.");
             const auto prompt = L"Register this executable as a Windows service?\r\n\r\n" +
                 control.wstring() + L"\r\n\r\nThe service synchronizes this folder as LocalService and starts "
-                L"with Windows. Keep this file in place.\r\n\r\nYes: configure service    No: desktop only";
+                L"with Windows. FileSync Manager will track this directory by NTFS ID on this volume.\r\n\r\nYes: configure service    No: desktop only";
             const int choice = MessageBoxW(nullptr, prompt.c_str(), Title, MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3);
             if (choice == IDNO) return FolderLaunch::ReviewDesktop;
             if (choice != IDYES) return FolderLaunch::Handled;
+        } else if (!registered.empty()) {
+            if (Attributes(control) == INVALID_FILE_ATTRIBUTES)InstallControl(control,true);
+            ValidateControlImage(control);
+            OfferExisting(registered);
+            OpenController(control);
+            return FolderLaunch::Handled;
         } else if (client_service::ListSources(existing) == ERROR_SUCCESS) {
             for (const auto& item : existing) {
                 if (PathEquals(exe_copy::NormalizeRoot(item.watchRoot), exe_copy::NormalizeRoot(settings.watch)) ||
@@ -1769,15 +1936,17 @@ FolderLaunch EnrollCurrentFolder() {
         // migration from a stopped shared service.
         if (state == ERROR_SUCCESS && current.dwCurrentState != SERVICE_STOPPED)
             Check(ERROR_BUSY, L"Stop the old shared service safely before migrating sources.");
-        if (!FolderService) InstallControl(control, !existing.empty());
+        const auto central=ControlImage();
+        InstallControl(central, true);
+        if(!filesync_manager::IsControllerV2(central.wstring()))
+            Check(ERROR_REVISION_MISMATCH,L"Update the existing FileClientControl.exe in Program Files to the integrated Manager release. Keep all worker services.");
         LaunchEnrollment(control, settings);
         if (needsSettings) {
             app->WriteProfileString(profile.section, L"ServerIp", settings.ip.c_str());
             app->WriteProfileString(profile.section, L"Port", std::to_wstring(settings.port).c_str());
             app->WriteProfileString(profile.section, L"Token", settings.token.c_str());
         }
-        if (FolderService) return FolderLaunch::Controller;
-        OpenController(control);
+        OpenController(central);
     } catch (const SetupError& error) {
         if (error.code != ERROR_CANCELLED) ShowError(error);
     } catch (const std::exception&) {

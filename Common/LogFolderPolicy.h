@@ -54,7 +54,7 @@ template<class C> inline bool DiagnosticFile(std::basic_string_view<C> s) noexce
             if(c!=C(name[i])) return false; }
         return true;
     };
-    return eq("client_conn.log") || eq("client_conn.log.old");
+    return eq("client_conn.log") || eq("client_conn.log.old") || eq(".filesyncidentity");
 }
 template<class C> inline bool LogExtension(std::basic_string_view<C> s) noexcept {
     size_t start=0;

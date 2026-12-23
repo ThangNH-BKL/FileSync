@@ -4,6 +4,7 @@
 #include "Util.h"
 #include "PathSanitizer.h"
 #include "LogFolderPolicy.h"
+#include "SourceRootGuard.h"
 #include <utility>
 
 namespace fsyn {
@@ -22,8 +23,9 @@ int64_t FiletimeToUnixNs(ULARGE_INTEGER u) {
 }
 } // namespace
 
-Watcher::Watcher(const std::wstring& rootUtf16, EventFn onEvent, Logger* log, RecoveryFn onRecovery)
-    : root_(rootUtf16),
+Watcher::Watcher(const std::wstring& rootUtf16, EventFn onEvent, Logger* log, RecoveryFn onRecovery,
+                 const std::wstring& expectedFolderId)
+    : root_(rootUtf16), expectedFolderId_(expectedFolderId),
       onEvent_(std::move(onEvent)),
       onRecovery_(std::move(onRecovery)),
       log_(log),
@@ -61,14 +63,19 @@ void Watcher::Stop() {
 void Watcher::ThreadProc() {
     bool recovering = false;
     while (WaitForSingleObject(stopEvent_, 0) == WAIT_TIMEOUT) {
-        const HANDLE directory = CreateFileW(root_.c_str(), FILE_LIST_DIRECTORY,
+        const bool verify=!expectedFolderId_.empty();
+        const HANDLE directory = CreateFileW(root_.c_str(), FILE_LIST_DIRECTORY|(verify?FILE_READ_ATTRIBUTES:0),
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED | (verify?FILE_FLAG_OPEN_REPARSE_POINT:0), nullptr);
         DWORD error = ERROR_SUCCESS;
         if (directory == INVALID_HANDLE_VALUE) {
             error = GetLastError();
         } else {
-            error = WatchDirectory(directory, recovering);
+            // Validate the actual handle being armed; a pathname-only check
+            // before CreateFile could attach this worker to a replacement.
+            try{if(verify)error=source_retry::CheckHandle(directory,expectedFolderId_);}
+            catch(...){error=ERROR_OUTOFMEMORY;}
+            if(error==ERROR_SUCCESS)error=WatchDirectory(directory, recovering);
             CloseHandle(directory);
         }
         if (WaitForSingleObject(stopEvent_, 0) != WAIT_TIMEOUT) break;
@@ -112,9 +119,17 @@ DWORD Watcher::WatchDirectory(HANDLE directory, bool& recovering) {
         monitoring_.store(true);
 
         const HANDLE waits[] = { stopEvent_, ovEvent_ };
+        auto nextCheck=std::chrono::steady_clock::now()+std::chrono::seconds(1);
         while (true) {
             const auto wait = WaitForMultipleObjects(2, waits, FALSE, 100);
             if (wait == WAIT_OBJECT_0) break;
+            if(!expectedFolderId_.empty() && std::chrono::steady_clock::now()>=nextCheck){
+                // A renamed directory can remain valid on the old handle for
+                // hours. Cancel and drain pending I/O before any new watch.
+                error=source_retry::ProbeDirectory(root_,expectedFolderId_);
+                if(error!=ERROR_SUCCESS)break;
+                nextCheck=std::chrono::steady_clock::now()+std::chrono::seconds(1);
+            }
             if (wait == WAIT_OBJECT_0 + 1) {
                 DWORD bytes = 0;
                 if (!GetOverlappedResult(directory, &request, &bytes, FALSE)) {

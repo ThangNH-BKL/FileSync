@@ -21,6 +21,7 @@ DWORD RunNativeUpdateAgent();
 DWORD RunNativeUpdateSetup(bool approveOnly);
 bool HandleSetupCommandLine(std::wstring_view commandLine);
 bool IsInstalledControlImage();
+void ManageSelected(HWND owner, const std::wstring& ids);
 enum class FolderLaunch { Handled, Desktop, ReviewDesktop, Controller };
 FolderLaunch EnrollCurrentFolder();
 }

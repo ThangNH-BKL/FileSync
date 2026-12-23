@@ -238,19 +238,20 @@ bool FrameCodec::SendFrame(MsgType type,
 bool FrameCodec::RecvFrame(MsgType& outType, std::vector<uint8_t>& outPayload,
                            uint32_t timeoutMs,
                            const std::atomic<bool>& stop,
-                           std::string& err) {
+                           std::string& err, uint32_t maxBody) {
     FrameHeader h{};
     if (!RecvFull(sock_, &h, kHeaderSize, timeoutMs, stop, err)) return false;
 
     if (h.magic != kMagic)     { err = "bad magic";    return false; }
     if (h.version != kVersion) { err = "bad version";  return false; }
     if (h.reserved != 0)       { err = "bad reserved"; return false; }
-    if (h.payloadLen > kMaxPayload) { err = "payload too large"; return false; }
+    if (h.payloadLen > kMaxPayload || h.payloadLen > maxBody) { err = "payload too large"; return false; }
 
     outType = (MsgType)h.type;
     outPayload.resize(h.payloadLen);
     if (h.payloadLen > 0) {
-        if (!RecvFull(sock_, outPayload.data(), h.payloadLen, (std::max)(timeoutMs,30000u), stop, err)) {
+        const uint32_t bodyTimeout=maxBody<kMaxPayload?timeoutMs:(std::max)(timeoutMs,30000u);
+        if (!RecvFull(sock_, outPayload.data(), h.payloadLen, bodyTimeout, stop, err)) {
             // Even if zero payload bytes arrived, the header has already been
             // consumed. Never interpret the delayed body as a fresh header.
             if (err == "recv timeout") err = "partial frame timeout";

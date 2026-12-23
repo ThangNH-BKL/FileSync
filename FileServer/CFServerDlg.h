@@ -8,6 +8,7 @@
 #include "ServerEngine.h"
 #include "AbsoluteSchedule.h"
 #include "ClientPresence.h"
+#include "SourceNoteHistory.h"
 #include "HostKeyPolicy.h"
 #include "LatestOnlyRelayPolicy.h"
 #include <unordered_set>
@@ -37,6 +38,7 @@ public:
     void OnConnState(fsyn::ConnStateUi) override {}
     void OnClientListChanged() override;
     void OnClientDisconnected(const fsyn::ClientDisconnectInfo&) override;
+    void OnSourceNote(const fsyn::SourceNote&) override;
     void OnTreeUpdate(const std::string& relPath) override;
     void OnRetentionSweep() override { retentionTreeDirty_.store(true); }
 
@@ -97,6 +99,11 @@ private:
     bool exiting_ = false;
     void AppendLog(const std::string& line);
     void RefreshClientList();
+    void LoadSourceNotes();
+    void ReconcileSourceNotes();
+    void SaveSourceNotes(bool force);
+    CStringW NoteLabel(const fsyn::ClientPresence::Entry&) const;
+    void ShowSourceNote(const fsyn::ClientPresence::Entry&);
     CStringW ClientStatusLabel(const fsyn::ClientPresence::Entry&) const;
     void BuildClientStatusIcons();
     void UpdateClientStatusIcons();
@@ -185,6 +192,10 @@ private:
     std::atomic<bool> clientListDirty_{false};
     std::mutex clientDisconnectMu_;
     std::vector<fsyn::ClientDisconnectInfo> clientDisconnects_;
+    std::deque<fsyn::SourceNote> pendingSourceNotes_; // protected by clientDisconnectMu_
+    fsyn::source_notes::Book sourceNotes_; // UI thread only
+    bool notesDirty_=false,notesSaveWarning_=false;
+    ULONGLONG notesLastSave_=0;
     CTreeCtrl   treeFiles_;
     CProgressCtrl progressFiles_;
     fsyn::TransferProgress lastProgress_{};

@@ -15,6 +15,7 @@
     <ClInclude Include="CFServerApp.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ServerDialogLayout.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ClientCsvExport.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="SourceNoteHistory.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="CFServerDlg.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="SimpleExeCopyDialog.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="SimpleExeCopy.h"><Filter>Header</Filter></ClInclude>

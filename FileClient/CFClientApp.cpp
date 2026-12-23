@@ -4,6 +4,7 @@
 #include "ClientService.h"
 #include "ManagedUpdateAgent.h"
 #include "ServiceInstaller.h"
+#include "../FileSyncManager/ManagerHost.h"
 #include "WinSingleInstance.h"
 #include <afxcmn.h>
 #include <afxdlgs.h>
@@ -279,11 +280,21 @@ private:
         CheckDlgButton(IDC_SERVICE_SELECT_ALL, selected == 0 ? BST_UNCHECKED :
             selected == sources_.GetItemCount() ? BST_CHECKED : BST_INDETERMINATE);
         GetDlgItem(IDC_SERVICE_SELECT_ALL)->EnableWindow(!rows_.empty());
+        GetDlgItem(IDC_SERVICE_MANAGER)->EnableWindow(listAvailable_ && selected>0);
         GetDlgItem(IDC_SERVICE_START_SELECTED)->EnableWindow(listAvailable_ && startSelected);
         GetDlgItem(IDC_SERVICE_STOP_SELECTED)->EnableWindow(listAvailable_ && stopSelected);
         GetDlgItem(IDC_BTN_START)->EnableWindow(listAvailable_ && stopAll);
     }
 
+    void OnEnableManager(){
+        std::wstring ids;
+        for (int i=0;i<sources_.GetItemCount() && size_t(i)<rows_.size();++i){
+            if(!sources_.GetCheck(i))continue;
+            if(!ids.empty())ids+=L",";
+            ids+=rows_[i].id;
+        }
+        if(!ids.empty())fsyn::service_installer::ManageSelected(GetSafeHwnd(),ids);
+    }
     void ApplySnapshot(ControllerSnapshot snapshot) {
         if (closing_) return;
         if (fsyn::client_service::CopyBlocksController(directory_)) {
@@ -435,6 +446,7 @@ BEGIN_MESSAGE_MAP(ServiceControlDialog, CDialogEx)
     ON_BN_CLICKED(IDC_SERVICE_STOP_SELECTED, &ServiceControlDialog::OnStopSelected)
     ON_BN_CLICKED(IDC_SERVICE_COPY_EXE, &ServiceControlDialog::OnCopyClientExe)
     ON_BN_CLICKED(IDC_SERVICE_COPY_FOLDERS, &ServiceControlDialog::OnCopyClientFolders)
+    ON_BN_CLICKED(IDC_SERVICE_MANAGER, &ServiceControlDialog::OnEnableManager)
     ON_BN_CLICKED(IDC_SERVICE_SELECT_ALL, &ServiceControlDialog::OnSelectAll)
     ON_NOTIFY(LVN_ITEMCHANGED, IDC_SERVICE_SOURCES, &ServiceControlDialog::OnSelectionChanged)
     ON_NOTIFY(NM_CLICK, IDC_SERVICE_SOURCES, &ServiceControlDialog::OnSourceClicked)
@@ -449,6 +461,8 @@ BOOL CFClientApp::InitInstance() {
     constexpr std::wstring_view workerArgument = L"--source-service ";
     constexpr std::wstring_view verifyArgument = L"--verify-source ";
     const std::wstring_view arguments(m_lpCmdLine);
+    if(arguments==filesync_manager::serviceArg)
+        ::ExitProcess(filesync_manager::DispatchEmbedded());
 #ifndef FILESYNC_FOLDER_SERVICE
     if (arguments == fsyn::managed_update::AgentArgument)
         ::ExitProcess(fsyn::service_installer::RunNativeUpdateAgent());
@@ -490,8 +504,8 @@ BOOL CFClientApp::InitInstance() {
     }
     const auto serviceDir = fsyn::client_service::LocalDirectory(dir);
     using fsyn::service_installer::FolderLaunch;
-    const bool standaloneControl = !fsyn::service_installer::FolderService &&
-        (fsyn::service_installer::IsInstalledControlImage() || fsyn::client_service::OwnsDirectory(serviceDir));
+    const bool standaloneControl = fsyn::service_installer::IsInstalledControlImage() ||
+        (!fsyn::service_installer::FolderService && fsyn::client_service::OwnsDirectory(serviceDir));
     const auto launch = standaloneControl ? FolderLaunch::Controller :
         serviceDir.empty() ? FolderLaunch::Desktop : fsyn::service_installer::EnrollCurrentFolder();
     if (launch == FolderLaunch::Handled) return FALSE;

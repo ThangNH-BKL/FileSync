@@ -31,7 +31,7 @@ public:
     bool RecvFrame(MsgType& outType, std::vector<uint8_t>& outPayload,
                    uint32_t timeoutMs,
                    const std::atomic<bool>& stop,
-                   std::string& err);
+                   std::string& err, uint32_t maxBody=kMaxPayload);
 
     // Heartbeat is unnecessary while real protocol traffic is flowing.
     // Prevents a control sender from competing with a busy FILE_CHUNK writer.

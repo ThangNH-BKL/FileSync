@@ -116,6 +116,12 @@
     <ClCompile Include="CFClientDlg.cpp" />
     <ClCompile Include="ClientService.cpp" />
     <ClCompile Include="ServiceInstaller.cpp" />
+    <ClCompile Include="..\FileSyncManager\Manager.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <PreprocessorDefinitions>FILESYNC_EMBEDDED_MANAGER;NOMINMAX;WIN32_LEAN_AND_MEAN;WINVER=0x0601;_WIN32_WINNT=0x0601;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClInclude Include="..\FileSyncManager\ManagerHost.h" />
+    <ClInclude Include="..\FileSyncManager\VolumeLookup.h" />
     <ClCompile Include="ManagedUpdateAgent.cpp" />
     <ClCompile Include="ManagedUpdateSetup.cpp" />
     <ClCompile Include="ManagedUpdateTransaction.cpp" />

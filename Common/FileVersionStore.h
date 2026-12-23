@@ -62,6 +62,33 @@ class FileVersionStore {
         static std::array<std::mutex,257> locks;
         return locks[std::hash<std::wstring>{}(root+L"|"+client+L"|"+logical)%locks.size()];
     }
+    // Only for filesystem calls on validated metadata paths. Keep the original
+    // spelling for containment checks, locks, keys, LSM records and wire data.
+    // The extended Win32 namespace does not normalize separators, dot
+    // components or trailing spaces. Never opt ambiguous paths into it.
+    static std::wstring MetadataIoPath(const std::wstring& path) {
+#ifdef _WIN32
+        if(path.size()<200)return path;
+        const bool drive=((path[0]>=L'A' && path[0]<=L'Z') || (path[0]>=L'a' && path[0]<=L'z')) &&
+            path[1]==L':' && path[2]==L'\\';
+        const bool unc=path[0]==L'\\' && path[1]==L'\\' && path[2]!=L'?' && path[2]!=L'.';
+        if(!drive && !unc)return path;
+        size_t start=drive?3:2;
+        if(path.find_first_of(L"/:*?\"<>|",start)!=std::wstring::npos ||
+           path.find(L'\0')!=std::wstring::npos)return path;
+        size_t components=0;
+        while(start<path.size()) {
+            const size_t slash=path.find(L'\\',start);
+            const size_t end=slash==std::wstring::npos?path.size():slash;
+            if(end==start || path[end-1]==L'.' || path[end-1]==L' ')return path;
+            ++components;
+            start=end+1;
+        }
+        if(drive)return L"\\\\?\\"+path;
+        if(components>=3)return L"\\\\?\\UNC\\"+path.substr(2);
+#endif
+        return path;
+    }
     class BaselineFacade {
     public:
         BaselineFacade(const std::wstring& clientState,const std::wstring& trustedServerRoot)
@@ -77,6 +104,7 @@ class FileVersionStore {
             for(const auto& piece:relative) {
                 if(piece==L".." || piece==L".") {blocked_=true;return;}
             }
+            const auto storage=std::filesystem::path(MetadataIoPath(clientState_));
             const auto marker=serverRoot/L".fsync_state"/L"baseline_lsm_v85"/L"ACTIVE_V85";
             std::error_code ec;
             char mode[8]{};
@@ -94,9 +122,9 @@ class FileVersionStore {
                     lsm_=std::make_shared<ServerLsmBaselineIndex>(serverRoot);
                     ptr=lsm_;
                 }
-                bool hasLegacy=std::filesystem::exists(state/L"baseline.log",ec);
+                bool hasLegacy=std::filesystem::exists(storage/L"baseline.log",ec);
                 if(ec){blocked_=true;return;}
-                const auto oldDir=state/L"baseline_v7";
+                const auto oldDir=storage/L"baseline_v7";
                 if(std::filesystem::exists(oldDir,ec)) {
                     if(ec){blocked_=true;return;}
                     for(const auto& entry:std::filesystem::directory_iterator(oldDir,ec)) {
@@ -107,15 +135,15 @@ class FileVersionStore {
                     }
                 }
                 if(ec){blocked_=true;return;}
-                if(hasLegacy)legacy_=std::make_unique<DiskBaselineLookup>(clientState_);
+                if(hasLegacy)legacy_=std::make_unique<DiskBaselineLookup>(storage);
             } else {
                 // Stop a silent downgrade from ignoring newer WAL reservations.
                 if(std::filesystem::exists(marker,ec)||ec){blocked_=true;return;}
                 if(GetEnvironmentVariableA("FILESYNC_EXPERIMENTAL_DISK_INDEX",mode,sizeof(mode))==1 &&
                    mode[0]=='1')
-                    v8_=std::make_unique<DiskBaselineLookup>(clientState_);
+                    v8_=std::make_unique<DiskBaselineLookup>(storage);
                 else
-                    v7_=std::make_unique<ShardedBaselineIndex>(clientState_);
+                    v7_=std::make_unique<ShardedBaselineIndex>(storage);
             }
         }
         bool Find(const std::wstring& key,std::string& out) {
@@ -309,6 +337,7 @@ class FileVersionStore {
         if (slash==std::wstring::npos) return false;
         manifest=indexPath.substr(0,slash) + L"\\versions\\" +
                  Utf8Ascii(hash.substr(0,2)) + L"\\" + Utf8Ascii(hash) + L".vmap";
+        manifest=MetadataIoPath(manifest);
         return true;
     }
     static std::wstring Utf8Ascii(const std::string& s) {
@@ -402,7 +431,7 @@ class FileVersionStore {
     static bool MigrateLegacyVersions(const std::wstring& serverRoot, const std::wstring& logical,
             const std::wstring& indexPath, const std::wstring& key, const std::wstring& manifest,
             const std::string& keyHex, std::string& baselineId, Entries& entries) {
-        const auto legacySidecar = logical + L".fsync.versions";
+        const auto legacySidecar = MetadataIoPath(logical + L".fsync.versions");
         if (IsMissing(legacySidecar)) return true;
         // Write and flush the replacement metadata before removing the sidecar.
         Entries old;

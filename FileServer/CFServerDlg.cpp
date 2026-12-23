@@ -169,10 +169,9 @@ BOOL CFServerDlg::OnInitDialog() {
                    L"FileServer", MB_OK | MB_ICONWARNING);
     }
 
-    // The status icon is shown beside HostKey; the final column also shows
-    // Online/Offline in text (useful when the user cannot distinguish colors).
+    // Keep the peer IP for routing, CSV and diagnostic details only.
     listClients_.InsertColumn(0, _T("Client folder"), LVCFMT_LEFT, 275);
-    listClients_.InsertColumn(1, _T("IP"), LVCFMT_LEFT, 88);
+    listClients_.InsertColumn(1, _T("NOTE"), LVCFMT_LEFT, 215);
     listClients_.InsertColumn(2, _T("Status / Offline since"), LVCFMT_LEFT, 155);
     listClients_.InsertColumn(3, _T("Total / Copied"), LVCFMT_RIGHT, 95);
     listClients_.InsertColumn(4, _T("Pending / Deferred / Oldest / Retry"), LVCFMT_LEFT, 240);
@@ -188,7 +187,7 @@ BOOL CFServerDlg::OnInitDialog() {
     listClients_.InsertColumn(14,L"RX age / Report age",LVCFMT_LEFT,160);
     // Keep warning visible beside the source label. Horizontal scrolling
     // exposes details without increasing the minimum dialog size.
-    int columnOrder[] = {0,5,2,3,4,6,7,8,9,10,11,12,13,14,1};
+    int columnOrder[] = {0,1,2,3,5,4,6,7,8,9,10,11,12,13,14};
     listClients_.SetColumnOrderArray(static_cast<int>(sizeof(columnOrder)/sizeof(columnOrder[0])),columnOrder);
     listClients_.SetExtendedStyle(listClients_.GetExtendedStyle() |
         LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP | LVS_EX_CHECKBOXES);
@@ -365,15 +364,15 @@ void CFServerDlg::LayoutDashboard() {
     move(IDC_STATIC_STATUS, layout.status);
     if (!batch) return; // Nothing applied if Windows rejected the batch.
     ::EndDeferWindowPos(batch);
-    // Keep the full HostKey useful at any width (horizontal scroll remains
-    // available instead of truncating away IP/path columns).
+    // Leave the diagnosis beside the path, even at narrow window sizes.
     const auto columnPixels = [&](int dialogUnits) { return MulDiv(dialogUnits, fontUnits.right, 100); };
     const int healthWidth = columnPixels(55);
     const int statusWidth = columnPixels(104);
     const int filesWidth = columnPixels(66);
+    const int noteWidth = (std::clamp)(layout.clients.w / 4, columnPixels(95), columnPixels(185));
     const int hostWidth = (std::max)(columnPixels(94),
-        layout.clients.w - healthWidth - statusWidth - filesWidth - columnPixels(12));
-    const std::pair<int, int> widths[] = {{0, hostWidth}, {1, columnPixels(59)},
+        layout.clients.w - noteWidth - healthWidth - statusWidth - filesWidth - columnPixels(12));
+    const std::pair<int, int> widths[] = {{0, hostWidth}, {1, noteWidth},
         {2, statusWidth}, {3, filesWidth}, {kHealthColumn, healthWidth}};
     for (const auto& [column, width] : widths) {
         if (listClients_.GetColumnWidth(column) != width) listClients_.SetColumnWidth(column, width);
@@ -1053,6 +1052,7 @@ LRESULT CFServerDlg::OnAppStopComplete(WPARAM, LPARAM) {
     UpdateStatus(scheduleStoppedAtEnd_ ? L"Status: Completed (scheduled end)" : L"Status: Stopped");
     AppendLog(scheduleStoppedAtEnd_ ? "Server stopped at scheduled end." : "Server stopped.");
     RefreshClientList(); // Keep known clients visible, now with red indicators.
+    SaveSourceNotes(true);
     progressInitialized_ = false;
     RefreshTransferProgress();
     scheduleStoppedAtEnd_ = false;
@@ -1075,6 +1075,7 @@ void CFServerDlg::OnClose() {
 }
 
 void CFServerDlg::OnDestroy() {
+    SaveSourceNotes(true);
     fsyn::win_instance::ServerGuard().DetachWindow(GetSafeHwnd());
     // A pending SMB probe may still be blocked by an offline host. Never let
     // its background thread access the dialog or post to a destroyed window.
@@ -1206,6 +1207,13 @@ void CFServerDlg::OnClientListChanged() {
 void CFServerDlg::OnClientDisconnected(const fsyn::ClientDisconnectInfo& disconnected) {
     std::lock_guard<std::mutex> lock(clientDisconnectMu_);
     if (clientDisconnects_.size() < 4096) clientDisconnects_.push_back(disconnected);
+}
+void CFServerDlg::OnSourceNote(const fsyn::SourceNote& note) {
+    if (!source_notes::Valid(note)) return;
+    std::lock_guard<std::mutex> lock(clientDisconnectMu_);
+    if (pendingSourceNotes_.size() >= source_notes::MaxSources) pendingSourceNotes_.pop_front();
+    pendingSourceNotes_.push_back(note);
+    clientListDirty_.store(true, std::memory_order_relaxed);
 }
 void CFServerDlg::OnTreeUpdate(const std::string& relPath) {
     // Worker threads enqueue paths; never flood the MFC message queue.
@@ -1399,7 +1407,8 @@ void CFServerDlg::UpdateDashboardCounts() {
 void CFServerDlg::UpdateHostActionButtons() {
     const int row=listClients_.GetNextItem(-1,LVNI_SELECTED);
     const auto& entries=clientPresence_.Entries();
-    const bool valid=row>=0 && static_cast<size_t>(row)<entries.size();
+    const bool valid=row>=0 && static_cast<size_t>(row)<entries.size() &&
+        !source_notes::Diagnostic(entries[static_cast<size_t>(row)].hostKey);
     const bool paused=valid && pausedHosts_->IsPaused(entries[static_cast<size_t>(row)].hostKey);
     GetDlgItem(IDC_BTN_HOST_PAUSE)->EnableWindow(valid);
     SetDlgItemText(IDC_BTN_HOST_PAUSE, paused?L"Resume":L"Pause");
@@ -1436,7 +1445,8 @@ void CFServerDlg::OnExportClients() {
     std::string csv = fsyn::client_csv::Header;
     for (const auto& entry : clientPresence_.Entries()) {
         if (!checkedClientKeys_.count(fsyn::ClientPresence::Identity(entry))) continue;
-        const std::string_view fields[] = {entry.ip, entry.hostKey, entry.watchRoot};
+        const auto host=source_notes::Diagnostic(entry.hostKey)?std::string_view{}:std::string_view(entry.hostKey);
+        const std::string_view fields[] = {entry.ip, host, entry.watchRoot};
         for (const auto field : fields) {
             fsyn::client_csv::AppendText(csv, field);
             csv.push_back(',');
@@ -1470,7 +1480,7 @@ void CFServerDlg::OnBnClickedExeCopy() {
     std::unordered_map<std::string, size_t> pcRows;
     for (size_t i = 0; i < entries.size(); ++i) {
         const auto& entry = entries[i];
-        if (!fsyn::ui_path::IsIpv4(entry.ip)) continue;
+        if (source_notes::Diagnostic(entry.hostKey) || !fsyn::ui_path::IsIpv4(entry.ip)) continue;
         const auto [row, inserted] = pcRows.emplace(entry.ip, targets.size());
         if (inserted) targets.push_back(fsyn::exe_copy::MakeTarget(entry.ip, entry.online));
         else targets[row->second].online = targets[row->second].online || entry.online;
@@ -1537,8 +1547,134 @@ void CFServerDlg::OnClientHealthDraw(NMHDR* pNMHDR,LRESULT* pResult){
     }
 }
 
+void CFServerDlg::LoadSourceNotes() {
+    sourceNotes_={};
+    notesDirty_=notesSaveWarning_=false;
+    notesLastSave_=0;
+    if (loadedTreeRoot_.empty()) return;
+    BYTE* raw=nullptr;
+    UINT bytes=0;
+    const auto section=fsyn::ui_host_root_scope::ProfileSection(loadedTreeRoot_);
+    if (!AfxGetApp()->GetProfileBinary(section.c_str(),L"DiagnosticNotesV1",&raw,&bytes)) return;
+    std::unique_ptr<BYTE[]> data(raw);
+    if (!raw || !sourceNotes_.Load({reinterpret_cast<const char*>(raw),bytes}))
+        AppendLog("WARN: ignored unreadable Client NOTE history for this storage root");
+}
+void CFServerDlg::SaveSourceNotes(bool force) {
+    if (!notesDirty_ || loadedTreeRoot_.empty()) return;
+    const auto now=GetTickCount64();
+    if (!force && now-notesLastSave_<2000) return;
+    notesLastSave_=now;
+    bool truncated=false;
+    auto data=sourceNotes_.Save(truncated);
+    const auto section=fsyn::ui_host_root_scope::ProfileSection(loadedTreeRoot_);
+    if (!AfxGetApp()->WriteProfileBinary(section.c_str(),L"DiagnosticNotesV1",
+            reinterpret_cast<BYTE*>(data.data()),static_cast<UINT>(data.size()))) {
+        if (!notesSaveWarning_) AppendLog("WARN: failed to save Client NOTE history. Check Registry permissions.");
+        notesSaveWarning_=true;
+        return;
+    }
+    if (truncated && !notesSaveWarning_) AppendLog("WARN: bounded Client NOTE history reached its storage limit");
+    notesSaveWarning_=truncated;
+    notesDirty_=false;
+}
+
+void CFServerDlg::ReconcileSourceNotes() {
+    std::deque<SourceNote> incoming;
+    {
+        std::lock_guard<std::mutex> lock(clientDisconnectMu_);
+        incoming.swap(pendingSourceNotes_);
+    }
+    for (const auto& n:incoming) {
+        if (!n.hostKey.empty() && hiddenHistory_->IsPaused(n.hostKey)) continue;
+        if (sourceNotes_.Accept(n)) notesDirty_=true;
+    }
+    SaveSourceNotes(false);
+    // Only an independently established session or durable binding is allowed
+    // to supply a real row. Temporary diagnostics cannot drive actions or trees.
+    std::unordered_set<std::string> trusted;
+    std::vector<std::pair<std::string,std::string>> remove;
+    for (const auto& entry:clientPresence_.Entries()) {
+        if (!source_notes::Diagnostic(entry.hostKey))
+            trusted.insert(HostKeyPolicy::CanonicalKey(entry.hostKey));
+    }
+    for (const auto& entry:clientPresence_.Entries()) {
+        if (!source_notes::Diagnostic(entry.hostKey)) continue;
+        const auto* h=sourceNotes_.Find(entry.hostKey);
+        if (!h || h->front().resolved || h->front().Advisory() || trusted.count(entry.hostKey.substr(1)) ||
+            h->front().note.watchRoot!=entry.watchRoot ||
+            hiddenHistory_->IsPaused(h->front().note.hostKey))
+            remove.emplace_back(entry.hostKey,entry.ip);
+    }
+    for (const auto& row:remove) clientPresence_.Forget(row.first,row.second);
+    for (const auto& pair:sourceNotes_.Rows()) {
+        const auto& r=pair.second.front();
+        if (r.resolved || r.Advisory() || trusted.count(pair.first) || hiddenHistory_->IsPaused(r.note.hostKey)) continue;
+        clientPresence_.RememberOffline("!"+pair.first,r.note.ip,r.note.watchRoot);
+    }
+}
+
+CStringW CFServerDlg::NoteLabel(const ClientPresence::Entry& entry) const {
+    const auto* history=sourceNotes_.Find(entry.hostKey);
+    if (history && ((!history->front().resolved && !history->front().Advisory()) ||
+        (entry.online && history->front().Advisory())))
+        return Utf8ToWide(history->front().Summary()).c_str();
+    if (!entry.online) return pausedHosts_->IsPaused(entry.hostKey) ? L"Paused by operator" : L"Offline - cause unknown";
+    if (!history && entry.syncState!=HostSyncState::Done && entry.health.known &&
+        entry.health.report.reconnectAttempts)
+        return Utf8ToWide("Last retry: "+entry.health.Reason()).c_str();
+    return L"";
+}
+
+void CFServerDlg::ShowSourceNote(const ClientPresence::Entry& entry) {
+    const auto stamp=[](uint64_t when)->CStringW {
+        if (!when || when>source_notes::MaxTime) return L"--";
+        return CTime(static_cast<__time64_t>(when)).Format(L"%Y-%m-%d %H:%M:%S");
+    };
+    const auto field=[](const std::string& text) {
+        return CStringW(Utf8ToWide(source_notes::Line(text)).c_str());
+    };
+    CStringW report=L"Client IP  ";
+    report+=field(entry.ip);
+    report+=L"\r\nWatch folder  "; report+=field(entry.watchRoot);
+    report+=L"\r\nStatus  "; report+=ClientStatusLabel(entry);
+    if (entry.offlineSince) {report+=L"\r\nOffline since  ";report+=stamp(entry.offlineSince);}
+    if (const auto* h=sourceNotes_.Find(entry.hostKey)) {
+        bool first=true;
+        for (const auto& r:*h) {
+            const auto& n=r.note;
+            if (first && !n.sourceId.empty()) {report+=L"\r\nService ID  ";report+=field(n.sourceId);}
+            report+=L"\r\n\r\nReported code  "; report+=field(n.code);
+            if (r.Advisory()) report+=L"  |  Path change reported";
+            else if (!n.action.empty()) {report+=L"  |  "; report+=field(n.action);}
+            if (n.error) report.AppendFormat(L"  |  Error %u",static_cast<unsigned>(n.error));
+            if (!n.detail.empty()) { report+=L"\r\n"; report+=field(n.detail).Left(first?500:140); }
+            report+=L"\r\nFirst  ";report+=stamp(r.first);
+            report+=L"    Last  ";report+=stamp(n.when);
+            report.AppendFormat(L"\r\nReports  %llu    Retries  %u",
+                static_cast<unsigned long long>(r.count),static_cast<unsigned>(n.attempts));
+            if (r.resolved) {report+=L"\r\nSync completed  ";report+=stamp(r.resolved);}
+            first=false;
+        }
+    } else {
+        report+=L"\r\n\r\nNo confirmed diagnostics recorded.";
+        if (entry.health.known) {
+            report+=L"\r\nPrevious reconnect  ";report+=field(entry.health.Reason());
+        }
+    }
+    MessageBox(report,L"Client folder diagnostics",MB_OK|MB_ICONINFORMATION);
+}
+
 CStringW CFServerDlg::ClientStatusLabel(const fsyn::ClientPresence::Entry& entry) const {
     const bool paused = pausedHosts_->IsPaused(entry.hostKey);
+    if (!paused && !entry.online) {
+        if (const auto* h=sourceNotes_.Find(entry.hostKey)) {
+            const auto& record=h->front();
+            const auto& action=record.note.action;
+            if (!record.resolved && (action=="BLOCKED" || action=="AUTO PAUSED" ||
+                action=="STOPPED" || action=="RETRYING")) return Utf8ToWide(action).c_str();
+        }
+    }
     switch (fsyn::HostRowStatus(entry.online, paused, entry.syncState)) {
         case fsyn::HostRowState::Syncing: return L"SYNCING";
         case fsyn::HostRowState::Done: return L"DONE";
@@ -1598,6 +1734,7 @@ void CFServerDlg::RefreshClientList() {
                 AppendLog("WARN: could not persist Client installation mode for current ServerRoot");
         }
     }
+    ReconcileSourceNotes();
     clientPresence_.SortForDisplay([&](const std::string& key){return pausedHosts_->IsPaused(key);});
     const auto& entries=clientPresence_.Entries();
     std::vector<std::string> nextKeys;
@@ -1607,6 +1744,7 @@ void CFServerDlg::RefreshClientList() {
     if(reordered) listClients_.SetRedraw(FALSE);
     bool rebuild=false;
     for(const auto& entry:entries) {
+        if(source_notes::Diagnostic(entry.hostKey))continue;
         const std::wstring host=fsyn::Utf8ToWide(entry.hostKey);
         const std::wstring root=fsyn::Utf8ToWide(entry.watchRoot);
         // An offline historical HostKey may have no WatchRoot. Never replace
@@ -1627,24 +1765,23 @@ void CFServerDlg::RefreshClientList() {
     for(size_t i=0;i<entries.size();++i) {
         const auto& entry=entries[i];
         const int row=static_cast<int>(i);
-        const CStringW ip=fsyn::Utf8ToWide(entry.ip).c_str();
+        const CStringW note=NoteLabel(entry);
         const CStringW watchRoot=fsyn::Utf8ToWide(entry.watchRoot).c_str();
-        CStringW hostLabel;
-        if(!watchRoot.IsEmpty()) hostLabel.Format(L"%s | %s",static_cast<LPCWSTR>(ip),static_cast<LPCWSTR>(watchRoot));
-        else hostLabel.Format(L"%s | (WatchRoot unavailable)",static_cast<LPCWSTR>(ip));
-        if (latestOnlyRelayPolicy_->IsEnabled(entry.ip)) hostLabel.Insert(0, L"[Latest only] ");
+        CStringW hostLabel=watchRoot.IsEmpty()?CStringW(L"(WatchRoot unavailable)"):watchRoot;
+        if (source_notes::Diagnostic(entry.hostKey)) hostLabel.Insert(0, L"[Diagnostic] ");
+        else if (latestOnlyRelayPolicy_->IsEnabled(entry.ip)) hostLabel.Insert(0, L"[Latest only] ");
         const auto status = ClientStatusLabel(entry);
         const CStringW fileProgress=fsyn::Utf8ToWide(entry.files.Label()).c_str();
         const CStringW queueInfo=fsyn::Utf8ToWide(entry.queue.Label()).c_str();
         if(row>=listClients_.GetItemCount()) {
             listClients_.InsertItem(row,hostLabel);
-            listClients_.SetItemText(row,1,ip);
+            listClients_.SetItemText(row,1,note);
             listClients_.SetItemText(row,2,status);
             listClients_.SetItemText(row,3,fileProgress);
             listClients_.SetItemText(row,4,queueInfo);
         } else {
             if(listClients_.GetItemText(row,0)!=hostLabel) listClients_.SetItemText(row,0,hostLabel);
-            if(listClients_.GetItemText(row,1)!=ip) listClients_.SetItemText(row,1,ip);
+            if(listClients_.GetItemText(row,1)!=note) listClients_.SetItemText(row,1,note);
             if(listClients_.GetItemText(row,2)!=status) listClients_.SetItemText(row,2,status);
             if(listClients_.GetItemText(row,3)!=fileProgress) listClients_.SetItemText(row,3,fileProgress);
             if(listClients_.GetItemText(row,4)!=queueInfo)listClients_.SetItemText(row,4,queueInfo);
@@ -1824,12 +1961,15 @@ void CFServerDlg::AddTreePath(const std::string& relPath) {
 }
 
 void CFServerDlg::LoadStoredHosts() {
+    SaveSourceNotes(true);
     CStringW root;
     GetDlgItem(IDC_EDIT_ROOT)->GetWindowTextW(root);
     loadedTreeRoot_=static_cast<LPCWSTR>(root);
+    LoadSourceNotes();
     {
         std::lock_guard<std::mutex> lock(clientDisconnectMu_);
         clientDisconnects_.clear();
+        pendingSourceNotes_.clear();
     }
     storedHostRoots_.clear();syncedIPs_.clear();clientPresence_.Clear();checkedClientKeys_.clear();
     displayedClientKeys_.clear();
@@ -2060,6 +2200,7 @@ void CFServerDlg::OnBnClickedHostPause() {
     const auto& entries=clientPresence_.Entries();
     if(row<0 || static_cast<size_t>(row)>=entries.size()) return;
     const auto entry=entries[static_cast<size_t>(row)];
+    if(source_notes::Diagnostic(entry.hostKey)) return;
     const bool newPaused=!pausedHosts_->IsPaused(entry.hostKey);
     CStringW question;
     question.Format(newPaused
@@ -2086,6 +2227,7 @@ void CFServerDlg::OnBnClickedHostDelete() {
     const auto& entries=clientPresence_.Entries();
     if(row<0 || static_cast<size_t>(row)>=entries.size()) return;
     const auto entry=entries[static_cast<size_t>(row)];
+    if(source_notes::Diagnostic(entry.hostKey)) return;
     if(entry.online || pausedHosts_->IsPaused(entry.hostKey)) {
         MessageBox(L"Only offline, non-paused history may be removed. Pause/Resume first as appropriate.",
                    L"Delete HostKey history",MB_ICONINFORMATION);
@@ -2111,6 +2253,7 @@ void CFServerDlg::OnBnClickedHostDelete() {
         return;
     }
     clientPresence_.Forget(entry.hostKey,entry.ip);
+    if(sourceNotes_.Forget(entry.hostKey)){notesDirty_=true;SaveSourceNotes(true);}
     AppendLog("Operator removed OFFLINE HostKey history (data kept): "+entry.hostKey);
     RefreshClientList();
 }
@@ -2155,6 +2298,7 @@ void CFServerDlg::OnRClickClients(NMHDR*,LRESULT* result) {
     if(row<0 || static_cast<size_t>(row)>=clientPresence_.Entries().size()) return;
     listClients_.SetItemState(row,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
     const auto& entry=clientPresence_.Entries()[static_cast<size_t>(row)];
+    if(source_notes::Diagnostic(entry.hostKey)){ShowSourceNote(entry);return;}
     const bool paused=pausedHosts_->IsPaused(entry.hostKey);
     const auto ip=entry.ip;
     const auto target=fsyn::ClientPresence::Identity(entry);
@@ -2346,7 +2490,12 @@ void CFServerDlg::OnNmDblClickClients(NMHDR* pNMHDR, LRESULT* pResult) {
     UINT hit = 0;
     listClients_.HitTest(activation->ptAction, &hit);
     if (hit & LVHT_ONITEMSTATEICON) return;
-    OpenClientDataFolder(entries[static_cast<size_t>(row)]);
+    const auto entry=entries[static_cast<size_t>(row)];
+    if(activation->iSubItem==1 || source_notes::Diagnostic(entry.hostKey)){
+        ShowSourceNote(entry);
+        return;
+    }
+    OpenClientDataFolder(entry);
 }
 
 void CFServerDlg::OnNmDblClickTree(NMHDR*, LRESULT* pResult) {

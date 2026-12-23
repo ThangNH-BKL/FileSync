@@ -444,7 +444,7 @@ std::vector<ClientConnectionInfo> ServerEngine::ClientListDetails() const {
     for (const auto& session : sessions_) {
         if (session->IsAlive()) {
             auto info = session->ConnectionInfo();
-            if (!info.hostKey.empty() && !info.ip.empty()) out.push_back(std::move(info));
+            if (info.health.connected && !info.hostKey.empty() && !info.ip.empty()) out.push_back(std::move(info));
         }
     }
     return out;

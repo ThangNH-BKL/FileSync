@@ -81,6 +81,7 @@ enum class MsgType : uint16_t {
     SOURCE_STATUS         = 35, // Client -> Server after TREE_END: 0 pending, 1 ready
     CLIENT_DELETE_ACK     = 36, // Server -> Client: exact Deleted FileEventMsg
     SOURCE_MISSING_NOTICE = 37, // Client -> Server: diagnostic only, source vanished before offer
+    NOTE_OPEN = 38, NOTE_CHALLENGE = 39, NOTE_REPORT = 40, NOTE_ACK = 41,
     FILE_SKIPPED        = 26,   // Server -> Client: retention policy, path + exact source identity
 };
 

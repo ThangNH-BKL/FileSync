@@ -1,6 +1,7 @@
 ﻿#include "pch.h"
 #include "ExitAuthorization.h"
 #include "ClientEngine.h"
+#include "ReportTransport.h"
 #include "Watcher.h"
 #include "Logger.h"
 #include "CompactSyncLog.h"
@@ -23,6 +24,7 @@
 #include "FastUnchangedFile.h"
 #include "AdaptiveVerification.h"
 #include "SourceBatchVerification.h"
+#include "SourceRootGuard.h"
 #include "ClientReportPolicy.h"
 #include <chrono>
 #include <algorithm>
@@ -39,7 +41,23 @@ auto CommitDeadline(uint64_t size) {
 ClientEngine::ClientEngine(const Config& cfg, IUiCallbacks* ui)
     : cfg_(cfg), ui_(ui),
       log_(std::make_unique<Logger>()),
-      queue_(std::make_unique<SyncQueue>()) {}
+      queue_(std::make_unique<SyncQueue>()) {
+    if(!cfg_.reportProblem){
+        cfg_.reportProblem=[this,reporter=std::make_shared<diagnostic::Reporter>()](
+                const std::string& code,const std::string& detail,const std::string& action,
+                uint32_t error,uint32_t attempts){
+            // No reason to add failed TCP attempts while Server is unreachable.
+            // Authentication failures cannot authorize reports.
+            if(code=="CONNECT_ERROR"||code=="AUTH_FAILED"||code=="SERVER_PAUSED"||
+               code=="HOST_BUSY"||code=="HANDSHAKE_ERROR")return;
+            SourceNote n;
+            n.sourceId=cfg_.sourceId;
+            n.watchRoot=WideToUtf8(cfg_.stableWatchRoot.empty()?cfg_.watchRootUtf16:cfg_.stableWatchRoot);
+            n.code=code;n.detail=detail;n.action=action;n.error=error;n.attempts=attempts;
+            reporter->Offer(cfg_.serverIp,cfg_.port,cfg_.token,std::move(n));
+        };
+    }
+}
 
 ClientEngine::~ClientEngine() { Stop(); }
 
@@ -90,7 +108,7 @@ bool ClientEngine::Start() {
             root=std::filesystem::path(appData)/L"FileSync"/L"event_queues";
         }
         uint64_t hash=14695981039346656037ull;
-        const std::wstring scope=cfg_.watchRootUtf16+L"|"+
+        const std::wstring scope=(cfg_.stableWatchRoot.empty()?cfg_.watchRootUtf16:cfg_.stableWatchRoot)+L"|"+
             Utf8ToWide(cfg_.serverIp)+L"|"+std::to_wstring(cfg_.port); 
         for(wchar_t c:scope) {hash^=uint16_t(c);hash*=1099511628211ull;}
         std::wstring queueRoot,watchRoot;
@@ -158,7 +176,7 @@ bool ClientEngine::Start() {
         [this]() {
             // An inventory that has yet to start already covers this gap.
             if (inventoryStarted_.load()) queue_->RequireReconciliation();
-        });
+        },cfg_.managedFolderId);
     bool watcherStarted=false;
     try {watcherStarted=watcher_->Start();}catch(...){watcherStarted=false;}
     if (!watcherStarted) {
@@ -217,6 +235,14 @@ void ClientEngine::TrackSourceIdentity(const std::string& path, const std::strin
 }
 
 void ClientEngine::OnWatcherEvent(const FileEventMsg& incoming) {
+    if(!cfg_.managedFolderId.empty() &&
+       source_retry::ProbeDirectory(cfg_.watchRootUtf16,cfg_.managedFolderId)!=ERROR_SUCCESS){
+        // Never queue a deletion from a directory that replaced this source.
+        // Reconcile the original root in full as soon as it is available.
+        if(durableQueue_)durableQueue_->RequireReconciliation();
+        queue_->RequireReconciliation();
+        return;
+    }
     FileEventMsg ev=incoming;
     if(!log_folder::NormalizeEvent(ev, skipLogFiles_.load())) return;
     if (ev.action == FileAction::Deleted) {
@@ -288,18 +314,48 @@ void ClientEngine::PublishQueueStatus(){
         log_->Log(LogLevel::Warn,"LONG_WAIT deferred="+std::to_string(q.deferred)+" oldest_s="+std::to_string(q.oldestSeconds)+" retries="+std::to_string(q.retries)+" pending="+std::to_string(q.wal)+" wal_bytes="+std::to_string(q.walBytes)+" flushes="+std::to_string(q.walFlushes)+" reclaimed="+std::to_string(q.walReclaimed)+" rejected="+std::to_string(q.walRejected));
     }
 }
+void ClientEngine::NoteDirectoryFailure(const std::wstring& path,DWORD error){
+    const bool root=path==cfg_.watchRootUtf16;
+    const char* code="SNAPSHOT_ERROR";
+    if(error==ERROR_ACCESS_DENIED)code="ACCESS_DENIED";
+    else if(root && (error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND))code="ROOT_MISSING";
+    else if(root && (error==ERROR_DIRECTORY || error==ERROR_REPARSE_POINT_ENCOUNTERED))code="ROOT_INVALID";
+    else if(root && error==ERROR_FILE_INVALID && !cfg_.managedFolderId.empty())code="ROOT_REPLACED";
+    directoryProblem_={code,WideToUtf8(path),error};
+}
+bool ClientEngine::CheckSourceRoot(){
+    const DWORD e=source_retry::ProbeDirectory(cfg_.watchRootUtf16,cfg_.managedFolderId);
+    if(e==ERROR_SUCCESS)return true;
+    NoteDirectoryFailure(cfg_.watchRootUtf16,e);
+    return false;
+}
 void ClientEngine::WorkerThreadProc() {
     using client_health::ReconnectReason;
     uint32_t backoffMs = 1000;
     uint64_t reconnectAttempts=0;bool attempted=false;
     auto lastReason=ReconnectReason::None;
     std::string err;
+    source_retry::Policy policy;
+    const auto failure=[&](const source_retry::Issue& issue){
+        if(stop_.load())return;
+        const auto decision=policy.Fail(issue);
+        if(!decision.report)return;
+        log_->Log(LogLevel::Warn,"SOURCE "+issue.code+" action="+decision.action+
+            " attempts="+std::to_string(decision.attempts)+" Win32="+std::to_string(issue.winError)+
+            " detail="+compact_log::Quote(issue.detail));
+        if(cfg_.reportProblem){
+            try{cfg_.reportProblem(issue.code,issue.detail,decision.action,issue.winError,decision.attempts);}
+            catch(...){log_->Log(LogLevel::Warn,"Source diagnostic unavailable");}
+        }
+    };
     // All reconnect paths (connect/handshake/snapshot/transfer) share one
     // bounded backoff; never spin against a permission-denied directory.
     const auto pauseAfterFailure = [&]() {
         const uint32_t jitterMs=static_cast<uint32_t>(
             (GetTickCount64()+uint64_t(GetCurrentThreadId())*7919ull)%1200ull);
-        const uint32_t pauseMs=backoffMs+jitterMs;
+        // Only the failed source's connection worker sleeps. The watcher and
+        // WAL stay active. Operator Stop still interrupts the wait promptly.
+        const uint32_t pauseMs=policy.Paused()?source_retry::Policy::RecheckMs:backoffMs+jitterMs;
         for(uint32_t elapsed=0;elapsed<pauseMs && !stop_.load();elapsed+=100)
             std::this_thread::sleep_for(std::chrono::milliseconds(
                 (std::min)(100u,pauseMs-elapsed)));
@@ -315,17 +371,39 @@ void ClientEngine::WorkerThreadProc() {
 
         connectionStop_.store(false);
         if(stop_.load())break;
+        try {
+        PublishQueueStatus();
+        const auto previous=std::move(directoryProblem_);
+        directoryProblem_={};
+        if(!CheckSourceRoot()){
+            failure(directoryProblem_);
+            SetState(ConnStateUi::ReconnectWait);
+            pauseAfterFailure();
+            continue;
+        }
+        if(cfg_.publishReady && cfg_.publishReady())cfg_.publishReady={};
+        // A persistently denied subfolder is rechecked locally before any
+        // new TCP handshake. A removed subfolder requires a fresh inventory.
+        if(policy.Paused() && previous.code=="ACCESS_DENIED"){
+            const auto path=Utf8ToWide(previous.detail);
+            if(path!=cfg_.watchRootUtf16 &&
+               source_retry::ProbeDirectory(path,{})==ERROR_ACCESS_DENIED){
+                directoryProblem_=previous;
+                failure(directoryProblem_);
+                pauseAfterFailure();
+                continue;
+            }
+        }
         if(attempted){
             if(reconnectAttempts!=UINT64_MAX)++reconnectAttempts;
             lastReason=connectionFailure_.load();
             if(lastReason==ReconnectReason::None)lastReason=ReconnectReason::TransferOrProtocol;
         }
         attempted=true;connectionFailure_.store(ReconnectReason::None);
-        try {
-        PublishQueueStatus();
         SetState(ConnStateUi::Connecting);
         if (!DoConnect(err)) {
             NoteConnectionFailure(err=="connect timeout"?ReconnectReason::ConnectTimeout:ReconnectReason::ConnectError);
+            failure({"CONNECT_ERROR",err=="connect timeout"?"Connection timeout":"TCP connection failed"});
             log_->Log(LogLevel::Warn, "Connect failed server="+cfg_.serverIp+": "+err);
             SetState(ConnStateUi::ReconnectWait);
             pauseAfterFailure();
@@ -338,6 +416,7 @@ void ClientEngine::WorkerThreadProc() {
             NoteConnectionFailure(err.find("HostKey already has an active session")!=std::string::npos?ReconnectReason::HostKeyBusy:ReconnectReason::HandshakeRejected);
             log_->Log(LogLevel::Warn, "Handshake failed server="+cfg_.serverIp+": "+err);
             CloseSocket();
+            failure(source_retry::Handshake(err));
             if(err == "auth failed") {
                 SetState(ConnStateUi::AuthFail); // Explicit server Auth error only.
             } else {
@@ -404,16 +483,22 @@ void ClientEngine::WorkerThreadProc() {
             log_->Log(LogLevel::Warn, "Snapshot send failed; reconnect after backoff");
             CancelConnection(ReconnectReason::SnapshotError);
         } else {
+            policy.Reset();
             SetState(ConnStateUi::ConnectedIdle);
             if(durableQueue_)durableQueue_->EnableDelivery();
         }
 
         const auto connectedAt=std::chrono::steady_clock::now();
+        auto nextRootCheck=connectedAt+std::chrono::seconds(5);
         activity.ReadyToRead();
 
         while (snapshotOk && !stop_.load() && !connectionStop_.load()) {
             auto now = std::chrono::steady_clock::now();
             if (heartbeatFailed.load()) break;
+            if(now>=nextRootCheck){
+                if(!CheckSourceRoot()){CancelConnection(ReconnectReason::SnapshotError);break;}
+                nextRootCheck=now+std::chrono::seconds(5);
+            }
             if(!awaitingCommit_.empty() && now>=commitDeadline_){
                 log_->Log(LogLevel::Warn,"LONG_COMMIT_WAIT: awaiting verified ACK; keep live session file="+compact_log::Quote(awaitingCommit_));
                 commitDeadline_=now+std::chrono::minutes(5);
@@ -502,15 +587,21 @@ void ClientEngine::WorkerThreadProc() {
         if(durableQueue_)durableQueue_->ResetInflight();
         if(!stop_.load())log_->Log(LogLevel::Info,"RECONNECT: previous session closed; durable intents retained");
         if (!stop_.load() && state_.load() != ConnStateUi::AuthFail) {
+            if(!directoryProblem_.code.empty())failure(directoryProblem_);
+            else if(!snapshotOk)failure({"SNAPSHOT_ERROR","Inventory transmission interrupted"});
+            else if(connectionFailure_.load()!=ReconnectReason::Reconcile)
+                failure({"TRANSFER_ERROR",client_health::ReasonLabel(connectionFailure_.load())});
             SetState(ConnStateUi::ReconnectWait);
             pauseAfterFailure();
         }
         } catch(const std::exception& e){
+            policy.Reset();
             CancelConnection(ReconnectReason::WorkerException);CloseSocket();
             if(durableQueue_)durableQueue_->ResetInflight();
             log_->Log(LogLevel::Error,std::string("Worker exception; reconnect: ")+e.what());
             if(!stop_.load()){SetState(ConnStateUi::ReconnectWait);pauseAfterFailure();}
         } catch(...){
+            policy.Reset();
             CancelConnection(ReconnectReason::WorkerException);CloseSocket();
             if(durableQueue_)durableQueue_->ResetInflight();
             log_->Log(LogLevel::Error,"Worker exception; reconnect");
@@ -584,7 +675,7 @@ bool ClientEngine::DoHandshake(FrameCodec& fc, std::string& err) {
     HelloMsg hello;
     hello.hostname  = cfg_.hostname.empty() ? GetLocalHostname() : cfg_.hostname;
     hello.ip        = kNamedExclusionsCapability;
-    hello.watchRoot = WideToUtf8(cfg_.watchRootUtf16);
+    hello.watchRoot = WideToUtf8(cfg_.stableWatchRoot.empty()?cfg_.watchRootUtf16:cfg_.stableWatchRoot);
     hello.token     = cfg_.token;
     // Legacy advisory field only. V8.6.30 Server identifies full WatchRoot.
     wchar_t modulePath[MAX_PATH] = {};
@@ -780,6 +871,7 @@ bool ClientEngine::SendSnapshot(FrameCodec& fc) {
                 continue;
             }
             log_->LogWin32(LogLevel::Warn, "Snapshot: FindFirstFileW at " + WideToUtf8(dir), e);
+            NoteDirectoryFailure(dir,e);
             report(false);
             return false;
         }
@@ -840,11 +932,12 @@ bool ClientEngine::SendSnapshot(FrameCodec& fc) {
         if (!ok) { report(false); return false; }
         if (lastError != ERROR_NO_MORE_FILES) {
             log_->LogWin32(LogLevel::Warn, "Snapshot: FindNextFileW at " + WideToUtf8(dir), lastError);
+            NoteDirectoryFailure(dir,lastError);
             report(false);
             return false;
         }
     }
-    if (stop_.load() || !flush()) { report(false); return false; }
+    if (stop_.load() || connectionStop_.load() || !CheckSourceRoot() || !flush()) { report(false); return false; }
     const auto beginEnd=perf::Clock::now();
     const uint8_t sourceStatusSupported = 1;
     const bool done=fc.SendFrame(MsgType::TREE_END, &sourceStatusSupported, 1, 10000, connectionStop_, err);
@@ -855,6 +948,10 @@ bool ClientEngine::SendSnapshot(FrameCodec& fc) {
 }
 
 bool ClientEngine::SendFileEvent(FrameCodec& fc, const FileEventMsg& ev, bool* sentOnWire, std::string* wireIdentity) {
+    if(!cfg_.managedFolderId.empty() && !CheckSourceRoot()){
+        CancelConnection(client_health::ReconnectReason::SnapshotError);
+        return false;
+    }
     if(sentOnWire) *sentOnWire=false;
     if(wireIdentity)wireIdentity->clear();
     FileEventMsg current = ev;
@@ -1025,6 +1122,13 @@ void ClientEngine::HandleExitForCopy(const std::vector<uint8_t>& payload) {
 }
 
 void ClientEngine::HandleFrame(FrameCodec& fc, MsgType type, const std::vector<uint8_t>& payload) {
+    // Incoming file requests and receipts must never be applied to a different
+    // directory that appeared at the registered path between periodic checks.
+    if(!cfg_.managedFolderId.empty() && type!=MsgType::HEARTBEAT && type!=MsgType::HEARTBEAT_ACK &&
+       !CheckSourceRoot()){
+        CancelConnection(client_health::ReconnectReason::SnapshotError);
+        return;
+    }
     switch (type) {
         case MsgType::CLIENT_EXIT_FOR_COPY:
             HandleExitForCopy(payload);
@@ -1198,6 +1302,7 @@ bool ClientEngine::SourceMissing(const std::wstring& path) const {
 
 bool ClientEngine::ReportMissingGeneration(FrameCodec& fc, const std::string& path,
                                            const std::string& id) {
+    if(!cfg_.managedFolderId.empty() && !CheckSourceRoot())return false;
     if (!IsValidFileInstanceId(id)) return false;
     FileEventMsg deleted{};
     deleted.action = FileAction::Deleted;

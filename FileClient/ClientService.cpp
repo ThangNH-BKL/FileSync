@@ -2,6 +2,7 @@
 #include "ClientService.h"
 #include "ClientCopyGuard.h"
 #include "ClientEngine.h"
+#include "SourceRootGuard.h"
 #include "ExitAuthorization.h"
 #include "UiNetworkPath.h"
 #include "Util.h"
@@ -51,6 +52,20 @@ DWORD RegistryString(HKEY key, const wchar_t* subkey, const wchar_t* name, std::
     return error;
 }
 
+bool PublishReady(const std::wstring& path,const std::wstring& id) {
+    const auto text=std::to_string(GetCurrentProcessId())+"\n"+WideToUtf8(id)+"\n"+
+        WideToUtf8(L"FileSyncManagedPathV1")+"\n";
+    Handle file(CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,
+        FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH,nullptr));
+    if(!file)return false;
+    DWORD done=0;
+    if(WriteFile(file.h,text.data(),static_cast<DWORD>(text.size()),&done,nullptr)&&
+       done==text.size() && FlushFileBuffers(file.h))return true;
+    file.reset();
+    DeleteFileW(path.c_str());
+    return false;
+}
+
 DWORD LoadConfig(HKEY key, const wchar_t* subkey, ClientEngine::Config& config) {
     std::wstring ip, token;
     DWORD port = 0, bytes = sizeof(port);
@@ -66,6 +81,34 @@ DWORD LoadConfig(HKEY key, const wchar_t* subkey, ClientEngine::Config& config) 
     if (error != ERROR_SUCCESS) return error;
     error = RegistryString(key, subkey, L"LogDirectory", config.logDirectory);
     if (error != ERROR_SUCCESS) return error;
+    if(!workerId.empty()){
+        config.sourceId=WideToUtf8(workerId);
+        DWORD enabled=0,pending=0;
+        const auto number=[&](const wchar_t* field,DWORD& v){
+            DWORD size=sizeof(v);
+            auto rc=RegGetValueW(key,subkey,field,RRF_RT_REG_DWORD,nullptr,&v,&size);
+            return rc==ERROR_FILE_NOT_FOUND || (rc==ERROR_SUCCESS&&v<=1);
+        };
+        if(!number(L"ManagerPending",pending)||pending||!number(L"ManagerEnabled",enabled))
+            return ERROR_INVALID_DATA;
+        // Keep the enrollment spelling, even after opting out. The physical
+        // path may change; the peer binding and WAL namespace must not.
+        error=RegistryString(key,subkey,L"StableWatchRoot",config.stableWatchRoot);
+        if(error!=ERROR_SUCCESS && (enabled||error!=ERROR_FILE_NOT_FOUND))return error;
+        if(!config.stableWatchRoot.empty()){
+            exe_copy::Digest digest{};
+            if(!exe_copy::RootDigest(config.stableWatchRoot,digest) ||
+               _wcsicmp(exe_copy::Hex(digest.data(),digest.size()).c_str(),workerId.c_str())!=0)
+                return ERROR_INVALID_DATA;
+        }
+        if(enabled){
+            error=RegistryString(key,subkey,L"ManagerFolderId",config.managedFolderId);
+            if(error!=ERROR_SUCCESS||config.managedFolderId.size()!=40 ||
+                config.managedFolderId.find_first_not_of(L"0123456789ABCDEF")!=std::wstring::npos)return ERROR_INVALID_DATA;
+            const auto path=JoinPath(config.logDirectory,L"manager.ready");
+            config.publishReady=[path,id=workerId]{return PublishReady(path,id);};
+        }
+    }
     error = RegistryString(key, subkey, L"Token", token);
     if (error != ERROR_SUCCESS) return error;
     config.serverIp = WideToUtf8(ip);
@@ -479,12 +522,16 @@ private:
     }
 
     DWORD StartEngine() {
-        if (!exe_copy::PlainRoot(exe_copy::NormalizeRoot(config_.watchRootUtf16))) return ERROR_PATH_NOT_FOUND;
-        Handle source(CreateFileW(config_.watchRootUtf16.c_str(), FILE_LIST_DIRECTORY,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-        if (!source) return GetLastError();
-        source.reset();
+        if(!config_.managedFolderId.empty()){
+            // Allow a missing registered drive to return. Watcher and engine
+            // verify the enrolled folder before accepting any data.
+            const auto path=JoinPath(config_.logDirectory,L"manager.ready");
+            if(!DeleteFileW(path.c_str())&&GetLastError()!=ERROR_FILE_NOT_FOUND)return GetLastError();
+        }else{
+            if(!exe_copy::PlainRoot(exe_copy::NormalizeRoot(config_.watchRootUtf16)))return ERROR_PATH_NOT_FOUND;
+            const DWORD check=source_retry::ProbeDirectory(config_.watchRootUtf16,{});
+            if(check!=ERROR_SUCCESS)return check;
+        }
         auto next = std::make_unique<ClientEngine>(config_, this);
         if (!next->Start()) return ERROR_SERVICE_NOT_ACTIVE;
         engine_ = std::move(next);
@@ -498,6 +545,7 @@ private:
             "Windows Service stop/shutdown");
         const bool healthy = engine_->LastDurableStopHealthy();
         engine_.reset();
+        if(!config_.managedFolderId.empty())DeleteFileW(JoinPath(config_.logDirectory,L"manager.ready").c_str());
         running_.store(false);
         state_.store(ConnStateUi::Idle);
         return healthy ? ERROR_SUCCESS : ERROR_WRITE_FAULT;
@@ -963,6 +1011,23 @@ DWORD RequestExit(std::wstring_view password) {
         SendExit(status.dwProcessId, password) : managed;
 }
 
+// Use the local published inventory even if the service cannot currently
+// start. Never query a running worker over IPC while holding Enrollment.
+DWORD RegisteredPaths(std::vector<SourceStatus>& sources) {
+    sources.clear();
+    std::vector<WorkerStatus> workers;
+    if (const auto error = ListWorkers(workers)) return error;
+    for (const auto& worker : workers) {
+        SourceStatus row;
+        row.id = worker.id;
+        const auto key = ServicesKey + WorkerName(worker.id) + L"\\SourceDisplay";
+        if (const auto error = RegistryString(HKEY_LOCAL_MACHINE, key.c_str(), L"WatchRoot", row.watchRoot))
+            return error;
+        sources.push_back(std::move(row));
+    }
+    return ERROR_SUCCESS;
+}
+
 DWORD ListSources(std::vector<SourceStatus>& sources) {
     sources.clear();
     std::vector<WorkerStatus> workers;
@@ -1034,6 +1099,35 @@ DWORD ListStoppedClientFolders(std::vector<SourceStatus>& sources) {
         sources.push_back(std::move(source));
     }
     return ERROR_SUCCESS;
+}
+
+// Only a previously authorized move can explain a registration whose ID
+// differs from the path digest. A copied identity file alone is insufficient.
+DWORD VerifyUpdateFolder(const std::wstring& id,const std::wstring& folder) {
+    if(!ValidSourceId(id))return ERROR_INVALID_PARAMETER;
+    const auto key=ServicesKey+WorkerName(id)+L"\\Parameters";
+    const auto matches=[&](const std::wstring& entry){
+        exe_copy::Digest digest{};
+        return exe_copy::RootDigest(entry,digest) &&
+            _wcsicmp(exe_copy::Hex(digest.data(),digest.size()).c_str(),id.c_str())==0;
+    };
+    if(matches(folder) && GetFileAttributesW(JoinPath(folder,L".FileSyncIdentity").c_str())==INVALID_FILE_ATTRIBUTES &&
+       GetLastError()==ERROR_FILE_NOT_FOUND)return ERROR_SUCCESS;
+    std::wstring stable,physical,fingerprint;
+    const auto read=[&](const wchar_t* field,std::wstring& result){
+        return RegistryString(HKEY_LOCAL_MACHINE,key.c_str(),field,result);
+    };
+    if(const auto e=read(L"StableWatchRoot",stable))return e;
+    if(const auto e=read(L"WatchRoot",physical))return e;
+    if(const auto e=read(L"ManagerFolderId",fingerprint))return e;
+    if(!matches(stable)||fingerprint.size()!=40 ||
+       _wcsicmp(exe_copy::NormalizeRoot(physical).c_str(),folder.c_str())!=0)return ERROR_BAD_PATHNAME;
+    for(const auto field:{L"ManagerPending",L"ManagerJournal"}){
+        DWORD value=0,size=sizeof(value);
+        const auto error=RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),field,RRF_RT_REG_DWORD,nullptr,&value,&size);
+        if(error!=ERROR_FILE_NOT_FOUND && (error||value))return ERROR_BUSY;
+    }
+    return source_retry::ProbeDirectory(folder,fingerprint);
 }
 
 DWORD CheckWorkerStopped(const std::wstring& id) {

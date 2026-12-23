@@ -21,7 +21,8 @@ public:
     using EventFn = std::function<void(const FileEventMsg&)>;
     using RecoveryFn = std::function<void()>;
 
-    Watcher(const std::wstring& rootUtf16, EventFn onEvent, Logger* log, RecoveryFn onRecovery = {});
+    Watcher(const std::wstring& rootUtf16, EventFn onEvent, Logger* log, RecoveryFn onRecovery = {},
+            const std::wstring& expectedFolderId = {});
     ~Watcher();
     Watcher(const Watcher&) = delete;
     Watcher& operator=(const Watcher&) = delete;
@@ -45,6 +46,7 @@ private:
 
     std::wstring    root_;
     std::wstring    rootNorm_;
+    std::wstring    expectedFolderId_;
     EventFn         onEvent_;
     RecoveryFn      onRecovery_;
     Logger*         log_;

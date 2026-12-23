@@ -3,6 +3,7 @@
 // Server engine sở hữu.
 
 #include "Protocol.h"
+#include "SourceNote.h"
 #include "ClientConnectionInfo.h"
 #include "ExtensionFilter.h"
 #include "SequentialTransferQueue.h"
@@ -104,6 +105,9 @@ private:
     void CancelSession();
     void PublishQueueStats();
     bool DoHandshake();
+    void PostNote(SourceNote note) noexcept;
+    void StatusNote(const char* code,const char* action,const std::string& detail,DWORD error=0) noexcept;
+    bool clearedNote_=false;
     void HandleFrame(MsgType type, const std::vector<uint8_t>& payload);
     void ObserveHeartbeat(const std::vector<uint8_t>& payload,bool allowReport);
     void HandleTreeSnapshot(const std::vector<uint8_t>& payload);

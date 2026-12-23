@@ -123,6 +123,7 @@ TEST(loopback_staging_name_preserves_committed_data) {
     scfg.port = FreeLoopbackPort();
     REQUIRE_TRUE(scfg.port != 0);
     scfg.token = "staging-name-fixture";
+    scfg.noResyncDeleted = false;
     scfg.serverRootUtf16 = storage.wstring();
     scfg.extFilterSpec = "*";
     scfg.sched.mode = SchedMode::Window;
@@ -143,10 +144,19 @@ TEST(loopback_staging_name_preserves_committed_data) {
     const auto destination = storage / relative;
     const auto preserved = destination / nested / original.filename();
     REQUIRE_TRUE(WaitFor([&] { return get(preserved) == "first file, preserved after source deletion"; }, 30000));
+    // Seeing the destination on disk can precede the metadata commit and
+    // watcher reconciliation. Exercise deletion of a committed generation.
+    REQUIRE_TRUE(WaitFor([&] {
+        const auto rows=server.ClientListDetails();
+        return rows.size()==1 && rows[0].syncState==HostSyncState::Done;
+    },30000));
     REQUIRE_TRUE(fs::remove(original));
     REQUIRE_TRUE(put(watch / nested / L"report.bin", "independent second file"));
     REQUIRE_TRUE(WaitFor([&] { return get(destination / nested / L"report.bin") == "independent second file"; }, 30000));
-    EXPECT_EQ(get(preserved), std::string("first file, preserved after source deletion"));
+    const auto archived=destination / nested / L"report.bin.fsync.v5 (Client_DL(1)).tmp";
+    REQUIRE_TRUE(WaitFor([&] { return get(archived) == "first file, preserved after source deletion"; },30000));
+    EXPECT_FALSE(fs::exists(preserved));
+    EXPECT_EQ(get(destination / nested / L"report.bin"), std::string("independent second file"));
     EXPECT_FALSE(fs::exists(original));
 }
 

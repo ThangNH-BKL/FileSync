@@ -7,6 +7,7 @@
 #include <cstdint>
 #include "Logger.h"
 #include "ExeCopyPolicy.h"
+#include "SourceNote.h"
 
 namespace fsyn {
 
@@ -44,6 +45,7 @@ public:
     // Server: danh sách client thay đổi (chỉ gọi khi có client connect/disconnect).
     virtual void OnClientListChanged() {}
     virtual void OnClientDisconnected(const ClientDisconnectInfo&) {}
+    virtual void OnSourceNote(const SourceNote&) {}
 
     // Server: cây thư mục cập nhật (thêm 1 relPath).
     virtual void OnTreeUpdate(const std::string&) {}

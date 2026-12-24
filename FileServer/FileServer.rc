@@ -73,7 +73,7 @@ BEGIN
     CONTROL         "", IDC_TREE_FILES, "SysTreeView32", TVS_HASLINES | TVS_HASBUTTONS | TVS_LINESATROOT | WS_BORDER | WS_TABSTOP, 282, 153, 264, 102
     LTEXT           "Processed: 0 / 0 files (0%)", IDC_STATIC_PROGRESS, 12, 261, 534, 12
     CONTROL         "", IDC_PROGRESS_FILES, "msctls_progress32", PBS_SMOOTH | WS_BORDER, 12, 274, 534, 8
-    LTEXT           "Updated: 0  Unchanged: 0  Skipped: 0  Active: 0  Pending: 0  Failed: 0", IDC_STATIC_PROGRESS_DETAIL, 12, 284, 534, 11, SS_ENDELLIPSIS
+    LTEXT           "Updated: 0  Unchanged: 0  Skipped: 0 (client deleted pre-transfer: 0, during transfer: 0; policy: 0)  Active: 0  Pending: 0  Failed: 0", IDC_STATIC_PROGRESS_DETAIL, 12, 284, 534, 11, SS_ENDELLIPSIS
     LTEXT           "Activity log", IDC_STATIC_LOG_HEADER, 12, 300, 235, 13
     PUSHBUTTON      "Copy Client EXE...", IDC_BTN_EXE_COPY, 429, 299, 117, 16
     LISTBOX         IDC_LIST_LOG, 12, 317, 534, 24, LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_HSCROLL | WS_BORDER | WS_TABSTOP

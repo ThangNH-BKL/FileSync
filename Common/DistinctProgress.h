@@ -1,8 +1,8 @@
 #pragma once
 // UI statistics only. One owner (the session thread), one tree per authenticated
 // HostKey. Nothing in this index is evidence for a transfer, ACK or deletion.
-// Each connection builds from the mandatory inventory, so there is no persistent
-// per-file state to trust, migrate or replay after a crash.
+// Each connection, including one after source relocation, builds from the
+// mandatory inventory; no per-file state is reused across roots or crashes.
 #include "ClientConnectionInfo.h"
 #include "Crypto.h"
 #include "Util.h"

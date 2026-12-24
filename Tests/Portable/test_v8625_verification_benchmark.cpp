@@ -13,7 +13,9 @@ int main() {
         }
     using namespace std::chrono;
     const auto t=SessionReport::Clock::time_point{};
-    TransferProgress p; p.completed=100;p.unchanged=95;p.updated=5;p.skipped=2;
+    TransferProgress p; p.completed=100;p.unchanged=95;p.updated=5;
+    p.RecordSkip(TransferProgress::SkipReason::ClientDeletedBeforeTransfer);
+    p.RecordSkip(TransferProgress::SkipReason::RetentionPolicy);
     BatchCounts b{95,0,5,2,123456};
     SessionReport r;
     assert(r.Maybe(HostSyncState::Done,true,true,p,b,t).empty()); // handshake rejected
@@ -23,7 +25,7 @@ int main() {
     r.Begin(true,true,false,t);
     assert(r.Maybe(HostSyncState::Syncing,false,true,p,b,t).empty());
     auto line=r.Maybe(HostSyncState::Done,false,true,p,b,t+milliseconds(1234));
-    assert(line=="PERF_COMPARE mode=FAST result=DONE cache=OFF elapsed_ms=1234 inventory=complete total=102 copied=100 unchanged=95 updated=5 skipped=2 failed=0 pending=0 active=0 fast_unchanged=95 fallback=5 batches=2 cache_hits=0 batch_wall_us=123456");
+    assert(line=="PERF_COMPARE mode=FAST result=DONE cache=OFF elapsed_ms=1234 inventory=complete total=102 copied=100 unchanged=95 updated=5 skipped=2 skipped_client_pre=1 skipped_client_during=0 skipped_policy=1 failed=0 pending=0 active=0 fast_unchanged=95 fallback=5 batches=2 cache_hits=0 batch_wall_us=123456");
     assert(r.Maybe(HostSyncState::Done,true,true,p,b,t+seconds(10)).empty());
     r.Begin(true,false,false,t);p.pending=7;p.active=1;
     line=r.Maybe(HostSyncState::Syncing,true,false,p,{},t+seconds(3));

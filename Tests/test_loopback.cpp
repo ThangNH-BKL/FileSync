@@ -360,7 +360,7 @@ TEST(v8620_loopback_skip_deleted_then_allow_restore) {
     {
         ServerEngine server(cfg,&ui);REQUIRE_TRUE(server.Start());
         ClientEngine client(cc,&ui);REQUIRE_TRUE(client.Start());
-        REQUIRE_TRUE(WaitFor([&]{return server.GetProgress().skipped>0;},30000));
+        REQUIRE_TRUE(WaitFor([&]{return server.GetProgress().skippedByRetentionPolicy>0;},30000));
         EXPECT_TRUE(WaitFor([&]{const auto hosts=server.ClientListDetails();
             return hosts.size()==1 && hosts.front().syncState==HostSyncState::Done &&
                 hosts.front().files.Label()=="1/0";},30000));
@@ -1186,12 +1186,13 @@ TEST(source_deleted_skips_pending_and_partial_transfer_on_same_session) {
     EXPECT_FALSE(fs::exists(destination / Utf8ToWide(names[1])));
     std::ifstream committed(destination / Utf8ToWide(names[2]), std::ios::binary);
     EXPECT_EQ(std::string(std::istreambuf_iterator<char>(committed), {}), data[2]);
-    EXPECT_EQ(ui.CountMatching("SOURCE_DELETED_SKIP", "before.txt", "phase=before_transfer"), size_t(1));
-    EXPECT_EQ(ui.CountMatching("SOURCE_DELETED_SKIP", names[1], "phase=partial_transfer"), size_t(1));
+    EXPECT_EQ(ui.CountMatching("SOURCE_DELETED_SKIP", "", ""), size_t(0));
     EXPECT_EQ(ui.CountMatching("WAITING_STABLE", "", ""), size_t(0));
     REQUIRE_TRUE(WaitFor([&] {
         const auto progress = server.GetProgress();
-        return progress.skipped == 2 && progress.updated == 1 && progress.failed == 0 && progress.pending == 0;
+        return progress.skipped == 2 && progress.skippedClientBeforeTransfer == 1 &&
+            progress.skippedClientDuringTransfer == 1 && progress.updated == 1 &&
+            progress.failed == 0 && progress.pending == 0;
     }, 5000));
     EXPECT_EQ(server.ClientListDetails().size(), size_t(1));
 }
@@ -1500,7 +1501,8 @@ TEST(source_deleted_live_client_continues_after_delete_pending) {
     const auto destination = storage / relative;
     const bool finished = WaitFor([&] {
         const auto progress = server.GetProgress();
-        return progress.skipped == 1 && progress.updated == 1 && progress.failed == 0 &&
+        return progress.skipped == 1 && progress.skippedClientBeforeTransfer == 0 &&
+            progress.skippedClientDuringTransfer == 1 && progress.updated == 1 && progress.failed == 0 &&
             progress.pending == 0 && client.GetQueueStatus().wal == 0;
     }, 15000);
     if (!finished) ui.DumpLogTail();
@@ -1510,7 +1512,7 @@ TEST(source_deleted_live_client_continues_after_delete_pending) {
     EXPECT_FALSE(fs::exists(destination / removed.filename()));
     std::ifstream committed(destination / following.filename(), std::ios::binary);
     EXPECT_EQ(std::string(std::istreambuf_iterator<char>(committed), {}), std::string("continue after deletion"));
-    EXPECT_EQ(ui.CountMatching("SOURCE_DELETED_SKIP", "remove-while-sending.txt", "phase=partial_transfer"), size_t(1));
+    EXPECT_EQ(ui.CountMatching("SOURCE_DELETED_SKIP", "", ""), size_t(0));
     EXPECT_EQ(ui.CountMatching("WAITING_STABLE", "remove-while-sending.txt", ""), size_t(0));
     EXPECT_EQ(ui.CountMatching("RECONNECT:", "", ""), size_t(0));
     EXPECT_EQ(server.ClientListDetails().size(), size_t(1));

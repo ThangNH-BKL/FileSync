@@ -99,7 +99,7 @@ inline bool Observe(const std::wstring& root,const std::string& key,const std::s
         return false;
     }
     if(!FlushFileBuffers(file.h))return false;
-    change=prior+" -> "+actual;
+    change="Folder change [OLD] "+prior+" -> [NEW FOLDER] "+actual;
     return true;
 }
 }

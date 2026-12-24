@@ -172,6 +172,15 @@ int main(){
             ClientEngine moved(ca,&ui);Require(moved.Start(),"restart relocated worker");
             Until([&]{return EqualBytes(dest/"report.txt","WXYZ")&&EqualBytes(dest/"new.txt","after");},"missing relocated data");
             Until([&]{
+                for(const auto& info:server.ClientListDetails()){
+                    if(info.relocatedRoot!=firstMove)continue;
+                    binding=info.hostKey;
+                    return info.files.known && !info.files.partial &&
+                        info.files.total==7 && info.files.copied==7;
+                }
+                return false;
+            },"relocated folder retained stale per-client file counts");
+            Until([&]{
                 for(int i=0;i<5;++i)if(!EqualBytes(dest/("pending-"+std::to_string(i)+".txt"),"buffered-"+std::to_string(i)))return false;
                 const auto s=moved.GetQueueStatus();
                 return s.wal==0 && s.walHealthy && !s.walRejected;

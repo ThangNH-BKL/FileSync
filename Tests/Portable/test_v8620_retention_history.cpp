@@ -67,7 +67,9 @@ int main(){
         q.BindSentGeneration(ev.relPath,fresh);assert(q.AckSkippedGeneration(ev.relPath,old)&&q.Size()==1);
     }
     {DurableEventLog q(wal);assert(q.Open()&&q.Size()==1);auto a=q.UnsentBatch(10);assert(a.size()==1);q.MarkSent(a[0].seq,fresh);assert(q.AckSkippedGeneration(ev.relPath,fresh)&&q.Size()==0);}
-    TransferProgress progress;progress.completed=1;progress.updated=1;progress.skipped=2;progress.pending=1;
+    TransferProgress progress;progress.completed=1;progress.updated=1;progress.pending=1;
+    progress.RecordSkip(TransferProgress::SkipReason::RetentionPolicy);
+    progress.RecordSkip(TransferProgress::SkipReason::RetentionPolicy);
     assert(progress.Processed()==3&&progress.Total()==4&&progress.Percent()==75);
     TransferProgress totals;totals.Accumulate(progress);assert(totals==progress);
     static_assert(kVersion==14&&static_cast<int>(MsgType::FILE_SKIPPED)==26,"new policy ACK requires updated peers");

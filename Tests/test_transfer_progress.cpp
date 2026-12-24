@@ -60,12 +60,29 @@ TEST(file_progress_deferred_does_not_advance_completion) {
 TEST(file_progress_multi_client_aggregates) {
     fsyn::TransferProgress left, right;
     left.completed=8; left.updated=2; left.unchanged=6; left.pending=2;
+    left.RecordSkip(fsyn::TransferProgress::SkipReason::ClientDeletedBeforeTransfer);
     right.completed=1; right.updated=1; right.active=1; right.pending=3;
+    right.RecordSkip(fsyn::TransferProgress::SkipReason::ClientDeletedDuringTransfer);
+    right.RecordSkip(fsyn::TransferProgress::SkipReason::RetentionPolicy);
     left.Accumulate(right);
-    EXPECT_EQ(left.Total(), uint64_t(15));
+    EXPECT_EQ(left.Total(), uint64_t(18));
     EXPECT_EQ(left.completed, uint64_t(9));
-    EXPECT_EQ(left.Percent(), 60u);
+    EXPECT_EQ(left.Percent(), 66u);
     EXPECT_EQ(left.active, uint64_t(1));
     EXPECT_EQ(left.updated, uint64_t(3));
     EXPECT_EQ(left.unchanged, uint64_t(6));
+    EXPECT_EQ(left.skipped, uint64_t(3));
+    EXPECT_EQ(left.skippedClientBeforeTransfer, uint64_t(1));
+    EXPECT_EQ(left.skippedClientDuringTransfer, uint64_t(1));
+    EXPECT_EQ(left.skippedByRetentionPolicy, uint64_t(1));
+}
+
+TEST(file_progress_records_skip_reasons) {
+    fsyn::TransferProgress progress;
+    progress.RecordSkip(fsyn::TransferProgress::SkipReason::ClientDeletedBeforeTransfer);
+    progress.RecordSkip(fsyn::TransferProgress::SkipReason::ClientDeletedDuringTransfer);
+    progress.RecordSkip(fsyn::TransferProgress::SkipReason::RetentionPolicy);
+    EXPECT_EQ(progress.skipped, uint64_t(3));
+    EXPECT_EQ(progress.Processed(), uint64_t(3));
+    EXPECT_EQ(progress.Total(), uint64_t(3));
 }

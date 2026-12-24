@@ -1,5 +1,6 @@
 #include "../../Common/ClientPresence.h"
 #include "../../Common/CompactSyncLog.h"
+#include "../../FileServer/HostReport.h"
 #include <cassert>
 #include <iostream>
 using namespace fsyn;
@@ -16,6 +17,28 @@ int main(){
  p.ReconcileDetailed({{"a","10.0.0.1","D:\\Source",HostSyncState::Done},{"a","10.0.0.1","D:\\Source",HostSyncState::Syncing}});
  c=p.CountSync(paused);assert(c.done==0 && c.syncing==1 && c.NotDone()==5);
  p.Clear();assert(p.CountSync(paused).Total()==0);
+ ClientPresence relocated;
+ ClientConnectionInfo previous{"192.168.0.97\\ABC","192.168.0.97","D:\\Source"};
+ previous.relocatedRoot="D:\\Source";
+ previous.files={120,120,true,false,120};
+ relocated.ReconcileDetailed({previous});
+ relocated.ReconcileDetailed({},{{previous,1796960000}});
+ auto current=previous;
+ current.relocatedRoot="D:\\Source\\TEST";
+ current.files={7,2,true,true,2};
+ relocated.ReconcileDetailed({current});
+ const auto& entry=relocated.Entries().front();
+ assert(entry.files.total==7&&entry.files.copied==2&&entry.files.partial);
+ assert(!entry.lastOffline.known&&entry.relocatedRoot=="D:\\Source\\TEST");
+ host_report::Counts processed;processed.Add(entry.files);
+ assert(processed.copied==2&&processed.total==7);
+ TransferProgress skips,otherSkips;
+ skips.RecordSkip(TransferProgress::SkipReason::ClientDeletedBeforeTransfer);
+ otherSkips.RecordSkip(TransferProgress::SkipReason::ClientDeletedDuringTransfer);
+ otherSkips.RecordSkip(TransferProgress::SkipReason::RetentionPolicy);
+ skips.Accumulate(otherSkips);
+ assert(skips.skipped==3&&skips.skippedClientBeforeTransfer==1);
+ assert(skips.skippedClientDuringTransfer==1&&skips.skippedByRetentionPolicy==1);
  using namespace compact_log;
  auto ctx=Context("192.168.0.97","D:\\Project Name");
  assert(ctx=="ip=192.168.0.97 root=\"D:\\Project Name\" | ");

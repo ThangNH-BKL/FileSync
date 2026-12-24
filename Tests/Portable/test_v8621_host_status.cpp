@@ -31,7 +31,9 @@ static void lifecycle() {
     assert(queue.BeginNext(item));assert(queue.Commit(item.path));
     assert(state()==State::Error); // failed file cannot be hidden by later success
     // Policy-skipped files are processed, never counted as SHA-verified.
-    TransferProgress p;p.skipped=1;assert(p.Processed()==1 && p.completed==0);
+    TransferProgress p;
+    p.RecordSkip(TransferProgress::SkipReason::RetentionPolicy);
+    assert(p.Processed()==1 && p.completed==0 && p.skippedByRetentionPolicy==1);
     assert(ClassifyHostSync(true,true,false,false)==State::Done);
 }
 static void sorting() {

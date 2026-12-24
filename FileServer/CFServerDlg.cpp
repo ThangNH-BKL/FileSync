@@ -104,6 +104,7 @@ public:
 };
 
 constexpr int kIpColumn=15, kHealthColumn=5;
+constexpr int kClientNoteColumn=1;
 constexpr int LogicalColumn(size_t visible) {return visible?static_cast<int>(visible)-1:kIpColumn;}
 constexpr wchar_t kLatestOnlyRelayIps[] = L"LatestOnlyRelayIpsV1";
 constexpr UINT kLatestOnlyRelayMenu = 5003;
@@ -1367,10 +1368,15 @@ void CFServerDlg::RefreshTransferProgress() {
     progressInitialized_ = true;
     lastProgress_ = current;
     CStringW breakdown;
-    breakdown.Format(L"Live ops | Updated: %llu  Unchanged: %llu  Skipped: %llu  Active: %llu  Pending: %llu  Failed: %llu",
+    breakdown.Format(L"Live ops | Updated: %llu  Unchanged: %llu  Skipped: %llu "
+                     L"(client deleted pre-transfer: %llu, during transfer: %llu; policy: %llu)  "
+                     L"Active: %llu  Pending: %llu  Failed: %llu",
         static_cast<unsigned long long>(current.updated),
         static_cast<unsigned long long>(current.unchanged),
         static_cast<unsigned long long>(current.skipped),
+        static_cast<unsigned long long>(current.skippedClientBeforeTransfer),
+        static_cast<unsigned long long>(current.skippedClientDuringTransfer),
+        static_cast<unsigned long long>(current.skippedByRetentionPolicy),
         static_cast<unsigned long long>(current.active),
         static_cast<unsigned long long>(current.pending),
         static_cast<unsigned long long>(current.failed));
@@ -2703,12 +2709,12 @@ void CFServerDlg::OnNmDblClickClients(NMHDR* pNMHDR, LRESULT* pResult) {
     if (activation->iSubItem==kIpColumn ||
         (activation->iSubItem==0 && (hit & LVHT_ONITEMSTATEICON))) return;
     const auto entry=entries[static_cast<size_t>(row)];
-    if(activation->iSubItem==1 && !entry.relocatedRoot.empty()){
+    if(activation->iSubItem==kClientNoteColumn && !entry.relocatedRoot.empty()){
         PathHistoryDialog history(this,loadedTreeRoot_,entry.hostKey);
         if(history.DoModal()==IDC_PATH_DETAILS)ShowSourceNote(entry);
         return;
     }
-    if(activation->iSubItem==1 || source_notes::Diagnostic(entry.hostKey)){
+    if(activation->iSubItem==kClientNoteColumn || source_notes::Diagnostic(entry.hostKey)){
         ShowSourceNote(entry);
         return;
     }

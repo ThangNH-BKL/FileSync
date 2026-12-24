@@ -653,7 +653,7 @@ void ClientSession::HandleFrame(MsgType type, const std::vector<uint8_t>& payloa
         case MsgType::FILE_CHUNK:     HandleFileChunk(payload); break;
         case MsgType::FILE_DONE:      HandleFileDone(payload); break;
         case MsgType::FILE_DEFERRED:  HandleFileDeferred(payload); break;
-        case MsgType::SOURCE_MISSING_NOTICE: HandleSourceMissingNotice(payload); break;
+        case MsgType::SOURCE_MISSING_NOTICE: break; // Avoid per-file deletion notices in the sync log.
         case MsgType::V5_BEGIN:      HandleV5Begin(payload); break;
         case MsgType::V5_COPY:       HandleV5Copy(payload); break;
         case MsgType::V5_CHECK:      HandleV5Check(payload); break;
@@ -1192,7 +1192,7 @@ bool ClientSession::ProcessClientDeletion() {
     const auto queued = fileInstances_.find(event.relPath);
     if (queued != fileInstances_.end() && queued->second == event.instanceId) {
         if (transferQueue_.HasPending(event.relPath))
-            LogSourceSkipped(event.relPath, 0, 0);
+            progressCounters_.RecordSkip(TransferProgress::SkipReason::ClientDeletedBeforeTransfer);
         transferQueue_.RemovePending(event.relPath);
         fileInstances_.erase(queued);
         retryDelays_.Succeeded(event.relPath);
@@ -1208,28 +1208,6 @@ bool ClientSession::ProcessClientDeletion() {
     clientDeletions_.pop_front();
     PublishProgress();
     return true;
-}
-
-void ClientSession::LogSourceSkipped(const std::string& path, uint64_t stagedBytes, uint64_t receivedBytes) {
-    ++progressCounters_.skipped;
-    LogSession(LogLevel::Info, "SOURCE_DELETED_SKIP " + compact_log::Quote(path) +
-        " phase=" + (stagedBytes ? "partial_transfer" : "before_transfer") +
-        " staged_bytes=" + std::to_string(stagedBytes) +
-        " received_bytes=" + std::to_string(receivedBytes));
-}
-
-void ClientSession::HandleSourceMissingNotice(const std::vector<uint8_t>& payload) {
-    ResyncMsg notice;
-    std::wstring full;
-    if (snapshotComplete_ &&
-        Unmarshal(payload.data(), static_cast<uint32_t>(payload.size()), notice) &&
-        params_.filter.Accept(notice.relPath) &&
-        PathSanitizer::Validate(clientRoot_, notice.relPath, full)) {
-        // This path was never offered by this event. Log only; a path without
-        // a source generation cannot invalidate any queued or committed data.
-        LogSession(LogLevel::Info, "SOURCE_DELETED_SKIP " + compact_log::Quote(notice.relPath) +
-            " phase=before_offer");
-    }
 }
 
 void ClientSession::TryStartNextFile() {
@@ -1339,11 +1317,8 @@ void ClientSession::HandleFileDeferred(const std::vector<uint8_t>& payload) {
             syncState_.erase(it);
         }
     }
-    uint64_t stagedBytes = 0, receivedBytes = 0;
     std::wstring discardedStage;
     if (v5_.active && v5_.path == msg.relPath) {
-        stagedBytes = v5_.cursor;
-        receivedBytes = v5_.transferredBytes;
         if (v5_.stage) v5_.stage->Close();
         if (sourceDeleted) discardedStage = std::move(v5_.stagePath);
         v5_ = V5SessionState{}; // transient deferrals retain private resume bytes
@@ -1359,12 +1334,8 @@ void ClientSession::HandleFileDeferred(const std::vector<uint8_t>& payload) {
         if (!discardedStage.empty() &&
             server_layout_binding::IsSafeExistingParent(discardedStage, params_.serverRootUtf16)) {
             WIN32_FILE_ATTRIBUTE_DATA stage{};
-            if (GetFileAttributesExW(discardedStage.c_str(), GetFileExInfoStandard, &stage)) {
-                if (!stagedBytes)
-                    stagedBytes = (static_cast<uint64_t>(stage.nFileSizeHigh) << 32) | stage.nFileSizeLow;
-                if (!DeleteFileW(discardedStage.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
-                    LogSession(LogLevel::Warn, "SOURCE_DELETED_STAGE_CLEANUP_FAILED " + compact_log::Quote(msg.relPath));
-            }
+            if (GetFileAttributesExW(discardedStage.c_str(), GetFileExInfoStandard, &stage))
+                DeleteFileW(discardedStage.c_str());
         }
         transferQueue_.Commit(msg.relPath);
         const auto queued = fileInstances_.find(msg.relPath);
@@ -1376,7 +1347,7 @@ void ClientSession::HandleFileDeferred(const std::vector<uint8_t>& payload) {
         deletedGenerations_[msg.relPath] = v5AdvertisedInstanceId_;
         retryDelays_.Succeeded(msg.relPath);
         ReleaseTransferSlot();
-        LogSourceSkipped(msg.relPath, stagedBytes, receivedBytes);
+        progressCounters_.RecordSkip(TransferProgress::SkipReason::ClientDeletedDuringTransfer);
         PublishProgress();
         TryStartNextFile();
         return;
@@ -2043,7 +2014,7 @@ bool ClientSession::SendRetentionSkip(const std::string& path,const std::string&
     ReleaseTransferSlot();perfActive_=false;retryDelays_.Succeeded(path);
     distinct_.PolicySkip(path,id,activeTicket_);
     if(!transferQueue_.HasPending(path))fileInstances_.erase(path);
-    ++progressCounters_.skipped;
+    progressCounters_.RecordSkip(TransferProgress::SkipReason::RetentionPolicy);
     // Rate-limit per-file logging on reconnect with millions of old files.
     if(progressCounters_.skipped<=5 || progressCounters_.skipped%1000==0)
         LogSession(LogLevel::Info,"RETENTION_SKIP HostKey="+HostKey()+" count="+

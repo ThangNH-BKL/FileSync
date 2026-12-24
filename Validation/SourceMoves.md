@@ -27,7 +27,7 @@
 Release x64, Visual Studio 2022, MFC. Dùng dữ liệu thử cách ly, kết nối loopback và hộp thoại MFC ẩn. Không thay dịch vụ hay kho đang vận hành. Chưa thử trên Windows 7, máy dây chuyền thực, mất điện đột ngột hoặc thao tác đổi thư mục bằng Windows Service đang cài tại máy người dùng.
 
 - 135 bài hồi quy, 90.986 phép kiểm tra. 30 ca khởi động lại và ngắt giữa phiên. Hai chiều nâng cấp xen kẽ phiên bản ClientHost và bản mới với nguồn thường.
-- 11 nhóm MoveLab. Gồm đổi thư mục hai lần với NTFS File ID, tên Unicode, khôi phục 5 mục WAL, khôi phục tệp đích từng được ACK bị mất, đọc lại nhật ký sau restart và kiểm tra nội dung không sinh bản trùng.
+- 11 nhóm MoveLab. Gồm đổi thư mục hai lần với NTFS File ID, tên Unicode, xác nhận inventory mới của HostKey sau lần chuyển đầu là TOTAL/COPIED 7/7, khôi phục 5 mục WAL, khôi phục tệp đích từng được ACK bị mất, đọc lại nhật ký sau restart và kiểm tra nội dung không sinh bản trùng.
 - 7 nhóm TimeLab gồm ngày tạo, ngày sửa, Fast unchanged, hai Server và Retention. 6 lượt 12 nguồn đồng thời, mỗi lượt kiểm tra 3.000 tệp.
 - HostUi kiểm tra cách tính OFF, thay đổi đường dẫn, giữ lựa chọn, nhấp đúp NOTE và duyệt 1.700 dòng qua nhiều trang. Đọc lại 3 cặp Excel và CSV.
 

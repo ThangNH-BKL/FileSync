@@ -11,7 +11,8 @@ int main() {
     assert(HostFileProgress::From(p,false).Label()=="100+/50");
     p.active=0;++p.pending; // defer: no additional completion
     assert(HostFileProgress::From(p,true).Label()=="100/50");
-    --p.pending;++p.skipped; // retention is not a copy
+    --p.pending;p.RecordSkip(TransferProgress::SkipReason::RetentionPolicy);
+    assert(p.skippedByRetentionPolicy==1); // retention is not a copy
     assert(HostFileProgress::From(p,true).Label()=="100/50");
     --p.pending;++p.failed;
     assert(HostFileProgress::From(p,true).Label()=="100/50");

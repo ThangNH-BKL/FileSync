@@ -45,6 +45,9 @@ public:
             " unchanged="+std::to_string(p.unchanged)+
             " updated="+std::to_string(p.updated)+
             " skipped="+std::to_string(p.skipped)+
+            " skipped_client_pre="+std::to_string(p.skippedClientBeforeTransfer)+
+            " skipped_client_during="+std::to_string(p.skippedClientDuringTransfer)+
+            " skipped_policy="+std::to_string(p.skippedByRetentionPolicy)+
             " failed="+std::to_string(p.failed)+
             " pending="+std::to_string(p.pending)+
             " active="+std::to_string(p.active)+

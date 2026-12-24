@@ -135,8 +135,6 @@ private:
     void HandleFileChunk(const std::vector<uint8_t>& payload);
     void HandleFileDone(const std::vector<uint8_t>& payload);
     void HandleFileDeferred(const std::vector<uint8_t>& payload);
-    void HandleSourceMissingNotice(const std::vector<uint8_t>& payload);
-    void LogSourceSkipped(const std::string& path, uint64_t stagedBytes, uint64_t receivedBytes);
     bool ProcessClientDeletion();
     bool ResolveDestination(const std::wstring& logical, const std::string& id, VersionPlan& plan) const;
     std::deque<FileEventMsg> clientDeletions_;

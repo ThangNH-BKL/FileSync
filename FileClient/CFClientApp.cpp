@@ -23,6 +23,7 @@ END_MESSAGE_MAP()
 
 namespace {
 using fsyn::client_service::SourceStatus;
+using fsyn::service_installer::ManagerAction;
 constexpr UINT ServiceTrayMessage = WM_APP + 510;
 constexpr UINT TrayOpen = 1, TrayExit = 2;
 UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
@@ -76,11 +77,44 @@ private:
 struct ControllerSnapshot {
     DWORD listError = ERROR_SUCCESS;
     std::vector<SourceStatus> sources;
+    std::vector<std::wstring> managerLabels;
 };
+
+// Query the shared service only once per refresh. A registered source can
+// have a stopped Manager even while its own Client continues to synchronize.
+std::wstring ManagerServiceLabel() {
+    using ScHandle = std::unique_ptr<SC_HANDLE__, decltype(&CloseServiceHandle)>;
+    const ScHandle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT), CloseServiceHandle);
+    if (!scm) return L"Unknown (" + std::to_wstring(GetLastError()) + L")";
+    const ScHandle manager(OpenServiceW(scm.get(), L"FileSyncManager", SERVICE_QUERY_STATUS), CloseServiceHandle);
+    if (!manager) {
+        const auto error = GetLastError();
+        if (error == ERROR_SERVICE_DOES_NOT_EXIST) return L"Service missing";
+        return L"Unknown (" + std::to_wstring(error) + L")";
+    }
+    SERVICE_STATUS status{};
+    if (!QueryServiceStatus(manager.get(), &status)) return L"Unknown (" + std::to_wstring(GetLastError()) + L")";
+    switch (status.dwCurrentState) {
+    case SERVICE_RUNNING: return L"Enabled / Running";
+    case SERVICE_STOPPED: return L"Enabled / Stopped";
+    case SERVICE_START_PENDING: return L"Starting...";
+    case SERVICE_STOP_PENDING: return L"Stopping...";
+    case SERVICE_PAUSED: return L"Paused";
+    default: return L"Changing...";
+    }
+}
 
 ControllerSnapshot QueryControllerSnapshot() {
     ControllerSnapshot snapshot;
     snapshot.listError = fsyn::client_service::ListSources(snapshot.sources);
+    if (snapshot.listError != ERROR_SUCCESS || snapshot.sources.empty()) return snapshot;
+    const auto manager = ManagerServiceLabel();
+    for (const auto& source : snapshot.sources) {
+        bool enabled = false;
+        const auto error = fsyn::service_installer::ReadManagerRegistration(source.id, enabled);
+        if (error) snapshot.managerLabels.push_back(L"Unknown (" + std::to_wstring(error) + L")");
+        else snapshot.managerLabels.push_back(enabled ? manager : L"Not enabled");
+    }
     return snapshot;
 }
 
@@ -124,12 +158,14 @@ private:
             LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
         CRect area;
         sources_.GetClientRect(&area);
-        const int stateWidth = area.Width() / 5;
+        const int stateWidth = area.Width() / 6;
         const int serverWidth = area.Width() / 5;
+        const int managerWidth = area.Width() / 6;
         sources_.InsertColumn(0, L"Watch folder", LVCFMT_LEFT,
-            area.Width() - stateWidth - serverWidth - GetSystemMetrics(SM_CXVSCROLL));
+            area.Width() - stateWidth - serverWidth - managerWidth - GetSystemMetrics(SM_CXVSCROLL));
         sources_.InsertColumn(1, L"Server", LVCFMT_LEFT, serverWidth);
-        sources_.InsertColumn(2, L"Source status", LVCFMT_LEFT, stateWidth);
+        sources_.InsertColumn(2, L"Client status", LVCFMT_LEFT, stateWidth);
+        sources_.InsertColumn(3, L"Manager", LVCFMT_LEFT, managerWidth);
         UpdateActions();
         InstallTray();
         BeginRefresh();
@@ -194,6 +230,7 @@ private:
 
     afx_msg void OnDestroy() {
         KillTimer(1);
+        if (managerJob_) CloseHandle(managerJob_);
         if (trayInstalled_) Shell_NotifyIconW(NIM_DELETE, &tray_);
         guard_.DetachWindow(GetSafeHwnd());
         CDialogEx::OnDestroy();
@@ -219,7 +256,7 @@ private:
         }
     }
 
-    void ApplySources(std::vector<SourceStatus> next) {
+    void ApplySources(std::vector<SourceStatus> next, const std::vector<std::wstring>& managerLabels) {
         const bool rebuild = !std::equal(rows_.begin(), rows_.end(), next.begin(), next.end(),
             [](const SourceStatus& a, const SourceStatus& b) { return a.id == b.id; });
         updatingRows_ = true;
@@ -251,6 +288,8 @@ private:
                 sources_.SetItemText(row, 0, item.watchRoot.c_str());
             if (sources_.GetItemText(row, 1) != server) sources_.SetItemText(row, 1, server);
             if (sources_.GetItemText(row, 2) != state) sources_.SetItemText(row, 2, state);
+            if (sources_.GetItemText(row, 3) != managerLabels[row].c_str())
+                sources_.SetItemText(row, 3, managerLabels[row].c_str());
         }
         if (rebuild) {
             sources_.SetRedraw(TRUE);
@@ -280,21 +319,30 @@ private:
         CheckDlgButton(IDC_SERVICE_SELECT_ALL, selected == 0 ? BST_UNCHECKED :
             selected == sources_.GetItemCount() ? BST_CHECKED : BST_INDETERMINATE);
         GetDlgItem(IDC_SERVICE_SELECT_ALL)->EnableWindow(!rows_.empty());
-        GetDlgItem(IDC_SERVICE_MANAGER)->EnableWindow(listAvailable_ && selected>0);
-        GetDlgItem(IDC_SERVICE_START_SELECTED)->EnableWindow(listAvailable_ && startSelected);
-        GetDlgItem(IDC_SERVICE_STOP_SELECTED)->EnableWindow(listAvailable_ && stopSelected);
-        GetDlgItem(IDC_BTN_START)->EnableWindow(listAvailable_ && stopAll);
+        const bool ready = listAvailable_ && !managerJob_;
+        GetDlgItem(IDC_SERVICE_CHECK_MANAGER)->EnableWindow(ready && selected > 0);
+        GetDlgItem(IDC_SERVICE_MANAGER)->EnableWindow(ready && selected > 0);
+        GetDlgItem(IDC_SERVICE_START_SELECTED)->EnableWindow(ready && startSelected);
+        GetDlgItem(IDC_SERVICE_STOP_SELECTED)->EnableWindow(ready && stopSelected);
+        GetDlgItem(IDC_BTN_START)->EnableWindow(ready && stopAll);
+        GetDlgItem(IDC_SERVICE_COPY_EXE)->EnableWindow(!managerJob_);
+        GetDlgItem(IDC_SERVICE_COPY_FOLDERS)->EnableWindow(!managerJob_);
     }
 
-    void OnEnableManager(){
+    void RunManager(ManagerAction action) {
+        if (!listAvailable_ || closing_ || managerJob_ || passwordDialog_ || detailsDialog_) return;
         std::wstring ids;
-        for (int i=0;i<sources_.GetItemCount() && size_t(i)<rows_.size();++i){
-            if(!sources_.GetCheck(i))continue;
-            if(!ids.empty())ids+=L",";
-            ids+=rows_[i].id;
+        for (int i = 0; i < sources_.GetItemCount(); ++i) {
+            if (!sources_.GetCheck(i)) continue;
+            if (!ids.empty()) ids += L",";
+            ids += rows_[i].id;
         }
-        if(!ids.empty())fsyn::service_installer::ManageSelected(GetSafeHwnd(),ids);
+        if (ids.empty()) return;
+        managerJob_ = fsyn::service_installer::ManageSelected(GetSafeHwnd(), ids, action);
+        UpdateActions();
     }
+    afx_msg void OnEnableManager() { RunManager(ManagerAction::Enable); }
+    afx_msg void OnCheckManager() { RunManager(ManagerAction::CheckOnly); }
     void ApplySnapshot(ControllerSnapshot snapshot) {
         if (closing_) return;
         if (fsyn::client_service::CopyBlocksController(directory_)) {
@@ -309,9 +357,10 @@ private:
         } else copyGuardSeen_ = false;
 
         listAvailable_ = snapshot.listError == ERROR_SUCCESS;
-        if (listAvailable_) ApplySources(std::move(snapshot.sources));
+        if (listAvailable_) ApplySources(std::move(snapshot.sources), snapshot.managerLabels);
         CStringW label;
         if (!listAvailable_) label.Format(L"Cannot read source services (Windows error %lu).", snapshot.listError);
+        else if (managerJob_) label = L"Manager dialog open...";
         else if (rows_.empty()) label = L"Open FileClient.exe in a data folder to add a source.";
         else {
             const auto running = std::count_if(rows_.begin(), rows_.end(), [](const auto& source) {
@@ -325,6 +374,11 @@ private:
     }
 
     afx_msg void OnTimer(UINT_PTR) {
+        if (managerJob_ && WaitForSingleObject(managerJob_, 0) != WAIT_TIMEOUT) {
+            CloseHandle(managerJob_);
+            managerJob_ = nullptr;
+            UpdateActions();
+        }
         if (snapshot_.valid() && snapshot_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
             try { ApplySnapshot(snapshot_.get()); }
             catch (...) { SetDlgItemTextW(IDC_STATIC_STATUS, L"Cannot read service status."); }
@@ -333,7 +387,7 @@ private:
     }
     afx_msg void OnStopAll() { RunAction(ServiceAction::Stop, true); }
     void RunAction(ServiceAction action, bool all = false) {
-        if (passwordDialog_ || closing_ || !listAvailable_) return;
+        if (passwordDialog_ || closing_ || !listAvailable_ || managerJob_) return;
         std::vector<std::wstring> ids;
         for (int row = 0; row < sources_.GetItemCount(); ++row) {
             const auto& item = rows_[row];
@@ -355,7 +409,7 @@ private:
     afx_msg void OnStartSelected() { RunAction(ServiceAction::Start); }
     afx_msg void OnStopSelected() { RunAction(ServiceAction::Stop); }
     void ChooseRelease(bool folders) {
-        if (passwordDialog_ || closing_) return;
+        if (passwordDialog_ || closing_ || managerJob_) return;
         CFileDialog picker(TRUE, L"exe", L"FileClient.exe",
             OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST, L"Executable (*.exe)|*.exe||", this);
         if (picker.DoModal() != IDOK) return;
@@ -381,7 +435,7 @@ private:
     afx_msg void OnSourceClicked(NMHDR* header, LRESULT* result) {
         *result = 0;
         const auto& click = *reinterpret_cast<const NMITEMACTIVATE*>(header);
-        if (click.iSubItem != 0 || !listAvailable_ || closing_ || detailsDialog_ || passwordDialog_) return;
+        if (click.iSubItem != 0 || !listAvailable_ || closing_ || detailsDialog_ || passwordDialog_ || managerJob_) return;
         UINT hit = 0;
         const int row = sources_.HitTest(click.ptAction, &hit);
         if (row < 0 || static_cast<size_t>(row) >= rows_.size() ||
@@ -426,6 +480,7 @@ private:
     CListCtrl sources_;
     std::vector<SourceStatus> rows_;
     std::future<ControllerSnapshot> snapshot_;
+    HANDLE managerJob_ = nullptr;
     NOTIFYICONDATAW tray_{};
     bool trayInstalled_ = false;
     bool copyGuardSeen_ = false;
@@ -447,6 +502,7 @@ BEGIN_MESSAGE_MAP(ServiceControlDialog, CDialogEx)
     ON_BN_CLICKED(IDC_SERVICE_COPY_EXE, &ServiceControlDialog::OnCopyClientExe)
     ON_BN_CLICKED(IDC_SERVICE_COPY_FOLDERS, &ServiceControlDialog::OnCopyClientFolders)
     ON_BN_CLICKED(IDC_SERVICE_MANAGER, &ServiceControlDialog::OnEnableManager)
+    ON_BN_CLICKED(IDC_SERVICE_CHECK_MANAGER, &ServiceControlDialog::OnCheckManager)
     ON_BN_CLICKED(IDC_SERVICE_SELECT_ALL, &ServiceControlDialog::OnSelectAll)
     ON_NOTIFY(LVN_ITEMCHANGED, IDC_SERVICE_SOURCES, &ServiceControlDialog::OnSelectionChanged)
     ON_NOTIFY(NM_CLICK, IDC_SERVICE_SOURCES, &ServiceControlDialog::OnSourceClicked)

@@ -2,6 +2,7 @@
 // Server-local retention. Never enumerate arbitrary ServerRoot content as data.
 // A valid durable V8614 binding is the sole authority for a managed data root.
 #include "RetentionPolicy.h"
+#include "ServerFileTimes.h"
 #include "VersionedFileNames.h"
 #include "ServerLayoutBinding.h"
 #include "FileIo.h"
@@ -15,26 +16,6 @@
 #include <functional>
 
 namespace fsyn { namespace retention {
-inline std::uint64_t Ticks(const FILETIME& t) noexcept {
-    return (static_cast<std::uint64_t>(t.dwHighDateTime)<<32) | t.dwLowDateTime;
-}
-inline std::uint64_t Now() noexcept {
-    FILETIME t{}; ::GetSystemTimeAsFileTime(&t); return Ticks(t);
-}
-inline bool StampStage(const std::wstring& stage) {
-    // CopyFile / resumed staging can carry an old local last-write time.
-    // Stamp a fully verified stage BEFORE publishing it as the new generation.
-    UniqueHandle h(::CreateFileW(stage.c_str(), FILE_WRITE_ATTRIBUTES|FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    if (!h || h.get()==INVALID_HANDLE_VALUE) return false;
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!::GetFileInformationByHandle(h.get(), &info) ||
-        (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) ||
-        info.nNumberOfLinks!=1) return false;
-    FILETIME now{}; ::GetSystemTimeAsFileTime(&now);
-    return ::SetFileTime(h.get(), &now, nullptr, &now)!=FALSE;
-}
 inline bool RealDirectory(DWORD attrs) noexcept {
     return attrs!=INVALID_FILE_ATTRIBUTES && (attrs&FILE_ATTRIBUTE_DIRECTORY) &&
         !(attrs&FILE_ATTRIBUTE_REPARSE_POINT);
@@ -76,7 +57,7 @@ inline DeleteResult DeleteExpired(const std::filesystem::path& path,
     BY_HANDLE_FILE_INFORMATION info{};
     if(!::GetFileInformationByHandle(h.get(),&info)) return DeleteResult::Failed;
     if(!CandidateAttributes(info.dwFileAttributes) || info.nNumberOfLinks!=1 ||
-       !Expired(Ticks(info.ftCreationTime),Ticks(info.ftLastWriteTime),now)) return DeleteResult::NotEligible;
+       !Eligible(path.wstring(),Ticks(info.ftCreationTime),Ticks(info.ftLastWriteTime),now)) return DeleteResult::NotEligible;
     if(stop.load()) return DeleteResult::Stopped;
     // A durable positive history record MUST precede deletion. If recording
     // fails, preserve Data. A crash/failed disposition leaves the file present,
@@ -206,7 +187,7 @@ private:
                 continue;
             }
             if(IsClientDeletedFileName(name) || !CandidateAttributes(fd.dwFileAttributes) ||
-               !Expired(Ticks(fd.ftCreationTime),Ticks(fd.ftLastWriteTime),now_)) continue;
+               !Eligible(path.wstring(),Ticks(fd.ftCreationTime),Ticks(fd.ftLastWriteTime),now_)) continue;
             std::uint64_t bytes=0;
             switch(DeleteExpired(path,ip,now_,stop_,bytes,[&]{
                 return !beforeDelete_ || beforeDelete_(sourceRoot,path.wstring());

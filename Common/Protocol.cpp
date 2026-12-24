@@ -83,7 +83,7 @@ bool Marshal(const HelloAckMsg& m, std::vector<uint8_t>& out) {
     if (m.skipLogFiles > 1) return false;
     WU8(out, m.ok);
     WI64(out, m.serverTimeMs);
-    WU8(out, m.skipLogFiles);
+    WU8(out, uint8_t(m.skipLogFiles | (m.sourceTimes?0x40:0)));
     if (!WStr(out,m.extensionSpec,4096)) return false;
     const bool exclusions = !m.excludedFolders.empty() || !m.excludedFiles.empty();
     if (!exclusions && m.folderSpec.empty()) return true;
@@ -95,7 +95,9 @@ bool Unmarshal(const uint8_t* p, uint32_t n, HelloAckMsg& out) {
     R r{ p, n };
     out.ok           = r.U8();
     out.serverTimeMs = r.I64();
-    out.skipLogFiles = r.U8();
+    const auto policies=r.U8();
+    out.sourceTimes=(policies&0x40)!=0;
+    out.skipLogFiles = uint8_t(policies&~0x40);
     out.extensionSpec = r.Str(4096);
     out.folderSpec.clear();
     out.excludedFolders.clear();
@@ -276,6 +278,27 @@ bool Unmarshal(const uint8_t* p, uint32_t n, FileChunkMsg& out) {
 }
 
 // ============================ FILE_DONE ============================
+// Only source -> destination completion messages carry timestamps.
+// FILE_COMMITTED keeps the old format, even between two upgraded peers.
+bool MarshalCompletion(const FileDoneMsg& m,bool negotiated,std::vector<uint8_t>& out){
+    if(!Marshal(m,out))return false;
+    if(negotiated){
+        if(!m.times.Valid())return false;
+        m.times.Append(out);
+    }
+    return true;
+}
+bool ReadCompletion(const std::vector<uint8_t>& in,bool negotiated,FileDoneMsg& m){
+    const size_t extra=negotiated?16u:0u;
+    if(in.size()<extra||in.size()>kMaxPayload)return false;
+    const auto n=uint32_t(in.size()-extra);
+    if(!Unmarshal(in.data(),n,m))return false;
+    if(negotiated){
+        m.times=SourceFileTimes::Read(in.data()+n);
+        if(!m.times.Valid())return false;
+    }
+    return true;
+}
 bool Marshal(const FileDoneMsg& m, std::vector<uint8_t>& out) {
     out.clear();
     if (!WStr(out, m.relPath, kMaxRelPathLen)) return false;
@@ -287,6 +310,7 @@ bool Unmarshal(const uint8_t* p, uint32_t n, FileDoneMsg& out) {
     R r{ p, n };
     out.relPath   = r.Str(kMaxRelPathLen);
     out.finalSize = r.U64();
+    out.times={};
     if (!r.Need(32)) return false;
     std::memcpy(out.sha256, p + r.pos, 32);
     r.pos += 32;

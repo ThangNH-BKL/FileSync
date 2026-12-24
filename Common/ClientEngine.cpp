@@ -674,6 +674,7 @@ bool ClientEngine::DoConnect(std::string& err) {
 bool ClientEngine::DoHandshake(FrameCodec& fc, std::string& err) {
     HelloMsg hello;
     hello.hostname  = cfg_.hostname.empty() ? GetLocalHostname() : cfg_.hostname;
+    hello.hostname=std::string(kTimeOffer)+hello.hostname.substr(0,kMaxHostnameLen-(sizeof(kTimeOffer)-1));
     hello.ip        = kNamedExclusionsCapability;
     hello.watchRoot = WideToUtf8(cfg_.stableWatchRoot.empty()?cfg_.watchRootUtf16:cfg_.stableWatchRoot);
     hello.token     = cfg_.token;
@@ -718,6 +719,8 @@ bool ClientEngine::DoHandshake(FrameCodec& fc, std::string& err) {
         err = "bad HELLO_ACK";
         return false;
     }
+    sourceTimes_=ack.sourceTimes;
+    if(!sourceTimes_)log_->Log(LogLevel::Warn,"Legacy Server: source timestamps are not preserved");
     if (!serverFilter_.SetFolderSpec(ack.folderSpec) ||
         !serverFilter_.SetExclusionSpecs(ack.excludedFolders, ack.excludedFiles)) {
         err = "invalid server folder filter";
@@ -1059,7 +1062,7 @@ void ClientEngine::HandleVerifyRequest(FrameCodec& fc,const std::vector<uint8_t>
     if (stop_.load() || connectionStop_.load()) return;
     verifyAckCount_ = hashes.size();
     if (!PublishSourceStatus(fc)) return;
-    auto wire=Encode(hashes);std::string error;
+    auto wire=Encode(hashes,sourceTimes_);std::string error;
     if(wire.empty()||!fc.SendFrame(MsgType::VERIFY_BATCH_HASHES,wire.data(),static_cast<uint32_t>(wire.size()),10000,connectionStop_,error)){
         log_->Log(LogLevel::Warn,"VERIFY_BATCH send failed: "+error);CancelConnection();return;
     }
@@ -1408,6 +1411,10 @@ void ClientEngine::HandleSyncRequestBlocks(FrameCodec& fc,
         DeferFile(fc, m.relPath, "source unavailable for transfer");
         return;
     }
+    SourceFileTimes beforeTimes{};
+    if(sourceTimes_&&!sourceMeta.GetSourceTimes(beforeTimes)){
+        DeferFile(fc,m.relPath,"cannot sample source timestamps");return;
+    }
     uint8_t beforeSha[32];
     if (!ComputeFileSha256(reader, beforeSha) || sourceMeta.Size() != size) {
         DeferFile(fc, m.relPath, "source changed before transfer");
@@ -1456,7 +1463,10 @@ void ClientEngine::HandleSyncRequestBlocks(FrameCodec& fc,
     done.finalSize = size;
     std::memcpy(done.sha256, sha, 32);
     std::vector<uint8_t> payload;
-    if (!Marshal(done, payload)) return;
+    if(sourceTimes_&&(!sourceMeta.GetSourceTimes(done.times)||!(done.times==beforeTimes))){
+        DeferFile(fc,m.relPath,"source timestamps changed or unreadable");return;
+    }
+    if (!MarshalCompletion(done,sourceTimes_,payload)){CancelConnection();return;}
     std::string err;
     if (!fc.SendFrame(MsgType::FILE_DONE, payload.data(), (uint32_t)payload.size(),
                       5000, connectionStop_, err)) {
@@ -1573,6 +1583,10 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
     if (!sourceMeta.OpenForRead(source) || !sourceMeta.GetMtimeNs(mtime)) {
         deferUnavailable("source unavailable");return;
     }
+    SourceFileTimes beforeTimes{};
+    if(sourceTimes_&&!sourceMeta.GetSourceTimes(beforeTimes)){
+        deferUnavailable("cannot sample source timestamps");return;
+    }
     const uint64_t size = sourceMeta.Size();
     if (!IsSourceStable(mtime)) {
         DeferFile(fc, path, "source modified in last 5 seconds");return;
@@ -1598,7 +1612,10 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
         confirmed.relPath=path;confirmed.finalSize=size;
         std::memcpy(confirmed.sha256,initialSha,32);
         std::vector<uint8_t> message; std::string sendError;
-        if (!Marshal(confirmed,message) ||
+        if(sourceTimes_&&(!sourceMeta.GetSourceTimes(confirmed.times)||!(confirmed.times==beforeTimes))){
+            deferUnavailable("source timestamps changed or unreadable");return;
+        }
+        if (!MarshalCompletion(confirmed,sourceTimes_,message) ||
             !fc.SendFrame(MsgType::V5_UNCHANGED,message.data(),
                  (uint32_t)message.size(),30000,connectionStop_,sendError)) {
             log_->Log(LogLevel::Warn,"SEMV: unchanged ACK send failed: "+sendError+" file="+compact_log::Quote(path));
@@ -1735,7 +1752,10 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
     if (retireIfDeleted()) return;
     FileDoneMsg done{};done.relPath=path;done.finalSize=size;
     std::memcpy(done.sha256,finalSha,32);
-    if (!Marshal(done,payload) || !fc.SendFrame(MsgType::V5_FINISH,payload.data(),
+    if(sourceTimes_&&(!sourceMeta.GetSourceTimes(done.times)||!(done.times==beforeTimes))){
+        deferUnavailable("source timestamps changed or unreadable");return;
+    }
+    if (!MarshalCompletion(done,sourceTimes_,payload) || !fc.SendFrame(MsgType::V5_FINISH,payload.data(),
           (uint32_t)payload.size(),30000,connectionStop_,err)) {
         log_->Log(LogLevel::Warn,"SEMV: FINISH failed: "+err+" file="+compact_log::Quote(path));
         CancelConnection();return;

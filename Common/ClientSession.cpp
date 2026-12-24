@@ -574,6 +574,9 @@ bool ClientSession::DoHandshake() {
 
     HelloAckMsg ack;
     ack.ok = 1;
+    sourceTimes_=hello.hostname.rfind(kTimeOffer,0)==0;
+    ack.sourceTimes=sourceTimes_;
+    if(!sourceTimes_)LogSession(LogLevel::Warn,"Legacy Client: no original timestamps supplied");
     ack.skipLogFiles = params_.filter.SkipLog() ? 1 : 0;
     ack.extensionSpec=params_.filter.Spec();
     ack.folderSpec=params_.filter.FolderSpec();
@@ -891,7 +894,7 @@ bool ClientSession::LoadSnapshotBatch() {
 void ClientSession::HandleVerifyBatch(const std::vector<uint8_t>& payload){
     using namespace fast_unchanged;
     if(!verifyHashes_.empty() || transferQueue_.Active() || verifyPaths_.size()!=verifyBatch_.size() ||
-       !Decode(payload,verifyBatch_.size(),verifyHashes_)){
+       !Decode(payload,verifyBatch_.size(),verifyHashes_,sourceTimes_)){
         LogSession(LogLevel::Warn,"VERIFY_BATCH invalid hashes");CancelSession();return;
     }
     hashesReceived_=perf::Clock::now();
@@ -935,7 +938,8 @@ void ClientSession::TryFinishVerification(){
             if(resolved){
                 if(params_.latestOnlyRelay)plan.destination=full;
                 ReadLease file;
-                if(file.Open(plan.destination)&&file.Size()==item.size){
+                if(file.Open(plan.destination)&&file.Size()==item.size&&
+                   (!sourceTimes_||file.Times()==hashes[i].times)){
                     std::string token,after;std::wstring key;
                     if(params_.verifiedIndex&&file.Token(token))key=EvidenceKey(plan.destination,item.instanceId,token,hashes[i]);
                     if(!key.empty()&&params_.verifiedIndex->Known(key,item.instanceId)&&file.Token(after)&&after==token&&file.StillAtPath()){
@@ -1418,8 +1422,15 @@ bool ClientSession::PrepareTransferStage(const std::wstring& destination,
            !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
 }
 
+bool ClientSession::RestoreTimes(const std::wstring& path,const FileDoneMsg& done){
+    if(!sourceTimes_||retention::SetOriginalTimes(path,done.times,false))return true;
+    LogSession(LogLevel::Error,"TIMESTAMP_REPAIR failed "+compact_log::Quote(done.relPath)+
+        " win32="+std::to_string(GetLastError()));
+    SendError(ErrorCode::Io,"timestamp repair failed");CancelSession();return false;
+}
+
 bool ClientSession::PublishTransferStage(const std::wstring& stage, const std::wstring& destination,
-                                        bool replace, const uint8_t expectedSha[32]) {
+                                        bool replace, const uint8_t expectedSha[32], SourceFileTimes times) {
     const auto parent = std::filesystem::path(destination).parent_path().wstring();
     AdjacentPublication adjacent;
     const std::wstring* publish = &stage;
@@ -1428,7 +1439,12 @@ bool ClientSession::PublishTransferStage(const std::wstring& stage, const std::w
         publish = &adjacent.path;
     }
     if (stop_.load() || (params_.hostKeyPolicy && params_.hostKeyPolicy->IsPaused(HostKey()))) return false;
-    if (params_.retentionEnabled && !retention::StampStage(*publish)) return false;
+    if ((sourceTimes_||params_.retentionEnabled)&&!retention::StampStage(*publish,times)){
+        const auto error=GetLastError();
+        LogSession(LogLevel::Error,"TIMESTAMP_STAGE failed win32="+std::to_string(error)+
+            " (check NTFS streams and attribute permissions) "+compact_log::Quote(WideToUtf8(destination)));
+        return false;
+    }
     if (params_.latestOnlyRelay &&
         !FileVersionStore::ForgetVersionedPrimaryForRelay(params_.serverRootUtf16, clientRoot_,
             destination, metadataRoot_)) {
@@ -1444,7 +1460,7 @@ bool ClientSession::PublishTransferStage(const std::wstring& stage, const std::w
         adjacent.committed = true;
         FileIo::DeleteFileQuiet(stage);
     }
-    return true;
+    return retention::CheckPublished(destination,times);
 }
 
 void ClientSession::HandleBlockHashes(const std::vector<uint8_t>& payload) {
@@ -1645,7 +1661,9 @@ void ClientSession::HandleFileChunk(const std::vector<uint8_t>& payload) {
 
 void ClientSession::HandleFileDone(const std::vector<uint8_t>& payload) {
     FileDoneMsg m;
-    if (!Unmarshal(payload.data(), (uint32_t)payload.size(), m)) return;
+    if(!ReadCompletion(payload,sourceTimes_,m)){
+        SendError(ErrorCode::Proto,"invalid FILE_DONE metadata");CancelSession();return;
+    }
     if (!transferQueue_.Active() || transferQueue_.Active()->path != m.relPath) {
         SendError(ErrorCode::Proto, "FILE_DONE for inactive file");
         CancelSession();
@@ -1695,6 +1713,7 @@ void ClientSession::HandleFileDone(const std::vector<uint8_t>& payload) {
                     uint8_t sha[32];
                     if (ComputeFileSha256(r, sha) &&
                         std::memcmp(sha, m.sha256, 32) == 0) {
+                        if(!RestoreTimes(full,m))return;
                         NotifyTreeUpdate(m.relPath);
                         SendCommitted(m,false);
                         return;
@@ -1752,6 +1771,7 @@ void ClientSession::HandleFileDone(const std::vector<uint8_t>& payload) {
                 std::wstring journal;
                 if (FileVersionStore::JournalPath(params_.serverRootUtf16,clientRoot_,full,journal,metadataRoot_))
                     FileIo::DeleteFileQuiet(journal);
+                if(!RestoreTimes(full,m))return;
                 NotifyTreeUpdate(m.relPath);
                 SendCommitted(m,false);
                 return;
@@ -1762,7 +1782,7 @@ void ClientSession::HandleFileDone(const std::vector<uint8_t>& payload) {
     // paused this HostKey while SHA-256 was being computed, leave staging
     // uncommitted. CloseSession will clean handles, preserving last commit.
     if (params_.hostKeyPolicy && params_.hostKeyPolicy->IsPaused(HostKey())) return;
-    if (!PublishTransferStage(tmpPath, full, true, m.sha256)) {
+    if (!PublishTransferStage(tmpPath, full, true, m.sha256,m.times)) {
         LogSessionWin32(LogLevel::Error, "session: AtomicReplace", GetLastError());
         SendError(ErrorCode::Io, "replace failed");
         CancelSession();
@@ -1772,7 +1792,7 @@ void ClientSession::HandleFileDone(const std::vector<uint8_t>& payload) {
     std::wstring journal;
     if (FileVersionStore::JournalPath(params_.serverRootUtf16,clientRoot_,full,journal,metadataRoot_))
         FileIo::DeleteFileQuiet(journal);
-    LogSession(LogLevel::Info, compact_log::Done(m.relPath,m.finalSize,transferredBytes)+
+    LogSession(LogLevel::Info, compact_log::Done(m.relPath,m.finalSize,transferredBytes)+retention::CompletionUtc()+
         (perf::Enabled()?" ReusedBytes="+std::to_string(reusedBytes):std::string{}));
     NotifyTreeUpdate(m.relPath);
     SendCommitted(m);
@@ -2150,7 +2170,7 @@ void ClientSession::HandleV5Bytes(const std::vector<uint8_t>& payload) {
 
 void ClientSession::HandleV5Finish(const std::vector<uint8_t>& payload) {
     FileDoneMsg done;
-    if (!Unmarshal(payload.data(), (uint32_t)payload.size(), done) || !v5_.active ||
+    if (!ReadCompletion(payload,sourceTimes_,done) || !v5_.active ||
         v5_.awaitingLiteral || done.relPath != v5_.path ||
         done.finalSize != v5_.finalSize || v5_.cursor != v5_.finalSize ||
         std::memcmp(done.sha256, v5_.finalSha.data(), 32) != 0) {
@@ -2204,9 +2224,10 @@ void ClientSession::HandleV5Finish(const std::vector<uint8_t>& payload) {
     const bool sameRelayContent = params_.latestOnlyRelay && v5_.destinationExistedAtStart &&
         std::memcmp(finalSha, v5_.baseSha.data(), 32) == 0;
     const auto beforeCommit=perf::Clock::now();
+    if(sameRelayContent&&!RestoreTimes(v5_.destination,done))return;
     if (sameRelayContent) FileIo::DeleteFileQuiet(v5_.stagePath);
     const bool committed = sameRelayContent || PublishTransferStage(v5_.stagePath, v5_.destination,
-                                                 v5_.destinationExistedAtStart, done.sha256);
+                                                 v5_.destinationExistedAtStart, done.sha256,done.times);
     if(perf::Enabled()) perfCommitUs_+=perf::Us(beforeCommit,perf::Clock::now());
     if (!committed) {
         FailV5("atomic version commit failed");return;
@@ -2218,7 +2239,7 @@ void ClientSession::HandleV5Finish(const std::vector<uint8_t>& payload) {
         ? WideToUtf8(savedPath.substr(clientRoot_.size()+1)) : v5_.path;
     if(!RememberVerified(v5_.destination,v5AdvertisedInstanceId_))return;
     if(!sameRelayContent && !perf::QuietSuccess()) {
-        auto line=compact_log::Done(v5_.path,v5_.finalSize,v5_.transferredBytes);
+        auto line=compact_log::Done(v5_.path,v5_.finalSize,v5_.transferredBytes)+retention::CompletionUtc();
         if(savedRel!=v5_.path)line+=" saved="+compact_log::Quote(savedRel);
         if(perf::Enabled())line+=" ReusedBytes="+std::to_string(copied+stagedReuse)+
             " CopiedBytes="+std::to_string(copied)+" StagedReusedBytes="+std::to_string(stagedReuse);
@@ -2235,7 +2256,7 @@ void ClientSession::HandleV5Finish(const std::vector<uint8_t>& payload) {
 
 void ClientSession::HandleV5Unchanged(const std::vector<uint8_t>& payload) {
     FileDoneMsg done;
-    if (!Unmarshal(payload.data(), (uint32_t)payload.size(), done) ||
+    if (!ReadCompletion(payload,sourceTimes_,done) ||
         !transferQueue_.Active() || transferQueue_.Active()->path != done.relPath ||
         v5AdvertisedPath_ != done.relPath || v5_.active ||
         done.finalSize != v5AdvertisedSize_ ||
@@ -2264,6 +2285,7 @@ void ClientSession::HandleV5Unchanged(const std::vector<uint8_t>& payload) {
             !FileVersionStore::AdoptIdenticalLegacy(params_.serverRootUtf16,clientRoot_,logical,v5AdvertisedInstanceId_,metadataRoot_)) {
             FailV5("cannot adopt identical legacy generation"); return;
         }
+        if(!RestoreTimes(logical,done))return;
         if(!RememberVerified(logical,v5AdvertisedInstanceId_))return;
         NotifyTreeUpdate(done.relPath);
         SendCommitted(done,false);
@@ -2284,17 +2306,18 @@ void ClientSession::HandleV5Unchanged(const std::vector<uint8_t>& payload) {
         if (!ComputeFileSha256(staged,stagedSha) ||
             std::memcmp(stagedSha,done.sha256,32) != 0 ||
             !PublishTransferStage(tmp, v5AdvertisedDestination_,
-                                  v5AdvertisedDestinationExisted_, done.sha256)) {
+                                  v5AdvertisedDestinationExisted_, done.sha256,done.times)) {
             FailV5("cannot verify/commit identical new version");return;
         }
         const std::wstring relative =
             v5AdvertisedDestination_.substr(clientRoot_.size() + 1);
         NotifyTreeUpdate(WideToUtf8(relative));
     } else {
+        if(!RestoreTimes(v5AdvertisedDestination_,done))return;
         NotifyTreeUpdate(done.relPath); // unchanged: deliberately no success log
     }
     if(!RememberVerified(v5AdvertisedDestination_,v5AdvertisedInstanceId_))return;
-    if(newVersion) LogSession(LogLevel::Info, compact_log::Done(done.relPath,done.finalSize,0)+" saved="+
+    if(newVersion) LogSession(LogLevel::Info, compact_log::Done(done.relPath,done.finalSize,0)+retention::CompletionUtc()+" saved="+
         compact_log::Quote(WideToUtf8(v5AdvertisedDestination_.substr(clientRoot_.size()+1))));
     SendCommitted(done,newVersion);
 }

@@ -5,6 +5,8 @@
 #include <string>
 #include <cstdio>
 #include <stdexcept>
+#include <map>
+#include <vector>
 namespace fake {
 using Text=std::wstring;
 struct State{
@@ -55,7 +57,36 @@ BOOL Change(SC_HANDLE h,DWORD type,DWORD start,DWORD,LPCWSTR line,LPCWSTR,LPDWOR
 }
 BOOL Delete(SC_HANDLE h){TEST(h==service);++s.deleted;s.cmd.clear();return TRUE;}
 struct Pin{void TrustedImage(const Text&,bool){}};
+struct Value{
+    DWORD type;
+    std::vector<BYTE> data;
+    bool operator==(const Value& rhs)const{return type==rhs.type&&data==rhs.data;}
+};
+using Values=std::map<std::pair<HKEY,Text>,Value>;
+Values values;
+int failWrite=-1;
+LONG Put(HKEY k,LPCWSTR name,DWORD,DWORD type,const BYTE* data,DWORD bytes){
+    if(failWrite>=0&&failWrite--==0)return ERROR_WRITE_FAULT;
+    values[{k,name}]={type,{data,data+bytes}};return ERROR_SUCCESS;
 }
+LONG Query(HKEY k,LPCWSTR name,DWORD*,DWORD* type,BYTE* data,DWORD* bytes){
+    auto it=values.find({k,name});if(it==values.end())return ERROR_FILE_NOT_FOUND;
+    const auto& v=it->second;if(type)*type=v.type;
+    if(data&&*bytes<v.data.size())return ERROR_MORE_DATA;
+    *bytes=DWORD(v.data.size());if(data)memcpy(data,v.data.data(),*bytes);
+    return ERROR_SUCCESS;
+}
+LONG Read(HKEY k,LPCWSTR,LPCWSTR name,DWORD,DWORD* type,void* data,DWORD* bytes){
+    return Query(k,name,nullptr,type,static_cast<BYTE*>(data),bytes);
+}
+LONG Erase(HKEY k,LPCWSTR name){return values.erase({k,name})?ERROR_SUCCESS:ERROR_FILE_NOT_FOUND;}
+LONG FlushKey(HKEY){return ERROR_SUCCESS;}
+}
+#define RegSetValueExW fake::Put
+#define RegQueryValueExW fake::Query
+#define RegGetValueW fake::Read
+#define RegDeleteValueW fake::Erase
+#define RegFlushKey fake::FlushKey
 #define OpenSCManagerW fake::Open
 #define OpenServiceW fake::Find
 #define CloseServiceHandle fake::Close
@@ -68,6 +99,8 @@ struct Pin{void TrustedImage(const Text&,bool){}};
 #define DeleteService fake::Delete
 #define FILESYNC_EMBEDDED_MANAGER
 #include "Manager.cpp"
+#include "EnableTests.inl"
+#include "ActivationTests.inl"
 int wmain(int argc,wchar_t** argv){
     using namespace filesync_manager;
     using fake::s;
@@ -77,10 +110,23 @@ int wmain(int argc,wchar_t** argv){
         auto expect=[](auto fn,DWORD code){try{fn();}catch(const Problem& e){TEST(e.code==code);return;}TEST(false);};
         TEST(HostCommand(InstalledControl()).find(L"\\FileSyncClient\\FileClientControl.exe\" --filesync-manager-service")!=Text::npos);
         TEST(!IsControllerV2(argv[3]));
+        TEST(!SupportsSourceCheck(argv[3]));
+        ExerciseEnable();
+        activation::Test();
         for(int i=1;i<=2;++i){
             const Text image=argv[i];
             auto run=[&]{EnsureHostAt<fake::Pin>(image);};
             TEST(IsControllerV2(image));
+            TEST(SupportsSourceCheck(image));
+            fake::Pin probe;
+            s={};TEST(ProbeHost(probe,image)==L"not installed");
+            TEST(!s.started&&!s.created&&!s.changed&&!s.deleted);
+            s.cmd=HostCommand(image);TEST(ProbeHost(probe,image)==L"Stopped");
+            s.status=SERVICE_RUNNING;TEST(ProbeHost(probe,image)==L"Running");
+            s.start=SERVICE_DISABLED;expect([&]{ProbeHost(probe,image);},ERROR_SERVICE_DISABLED);
+            s={};s.cmd=old;TEST(ProbeHost(probe,image)==L"legacy, stopped");
+            s.status=SERVICE_RUNNING;expect([&]{ProbeHost(probe,image);},ERROR_BUSY);
+            TEST(!s.started&&!s.created&&!s.changed&&!s.deleted);
             s={};run();run();
             TEST(s.created==1 && s.started==1 && s.changed==0 && s.cmd==HostCommand(image));
             s.status=SERVICE_STOPPED;run();TEST(s.started==2 && s.created==1);
@@ -93,7 +139,7 @@ int wmain(int argc,wchar_t** argv){
             s={};s.cmd=L"\"D:\\Other.exe\" --service";expect(run,ERROR_SERVICE_EXISTS);TEST(!s.started&&!s.changed);
             s={};s.cmd=old;s.account=L"LocalService";expect(run,ERROR_SERVICE_EXISTS);TEST(!s.changed);
         }
-        std::printf("PASS %d checks: embedded EXE, mock SCM install once, rediscovery, stopped migration, rollback, ACL denial, conflicting service, disabled state\n",fake::tests);
+        std::printf("PASS %d checks: embedded EXE, read-only checks, mock SCM, activation, rollback, registry fault injection, migration, ACL, disabled state\n",fake::tests);
         return 0;
     }catch(const Problem& e){std::fwprintf(stderr,L"%ls (%lu)\n",e.message.c_str(),e.code);}
     catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());}

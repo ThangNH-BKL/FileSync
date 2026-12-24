@@ -125,7 +125,9 @@ private:
     void HandleFileEvent(const std::vector<uint8_t>& payload);
     bool PrepareTransferStage(const std::wstring& destination, bool delta, std::wstring& stage) const;
     bool PublishTransferStage(const std::wstring& stage, const std::wstring& destination,
-                              bool replace, const uint8_t expectedSha[32]);
+                              bool replace, const uint8_t expectedSha[32], SourceFileTimes times);
+    bool sourceTimes_=false;
+    bool RestoreTimes(const std::wstring& path,const FileDoneMsg& done);
     void HandleBlockHashes(const std::vector<uint8_t>& payload);
     void HandleFileChunk(const std::vector<uint8_t>& payload);
     void HandleFileDone(const std::vector<uint8_t>& payload);

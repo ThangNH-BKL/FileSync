@@ -132,6 +132,7 @@ private:
     std::mutex socketMu_;
     std::atomic<bool> connectionStop_{false},walHealthy_{true};
     std::atomic<client_health::ReconnectReason> connectionFailure_{client_health::ReconnectReason::None};
+    bool sourceTimes_=false;
     ExtensionFilter serverFilter_; // worker only, authenticated handshake policy
     mutable std::mutex queueStatusMu_;
     QueueStatus queueStatus_{};

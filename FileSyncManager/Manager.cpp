@@ -63,20 +63,57 @@ bool Exists(const Text& path){
     if(!Missing(error))Check(error,L"Cannot check "+path);
     return false;
 }
-void Protected(HANDLE h,SE_OBJECT_TYPE type,DWORD rights){
-    PSID owner=nullptr,installer=nullptr;
-    PACL acl=nullptr;
-    PSECURITY_DESCRIPTOR sd=nullptr;
-    auto rc=GetSecurityInfo(h,type,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,nullptr,&acl,nullptr,&sd);
-    Local freeSd(sd,LocalFree);
-    Check(rc,L"Cannot inspect access control");
+Text AccountName(PSID sid){
+    if(!sid||!IsValidSid(sid))return L"(unknown SID)";
+    LPWSTR value=nullptr;
+    if(!ConvertSidToStringSidW(sid,&value))return L"(SID unavailable)";
+    Local freeValue(value,LocalFree);
+    wchar_t user[256]{},domain[256]{};
+    DWORD u=static_cast<DWORD>(std::size(user)),d=static_cast<DWORD>(std::size(domain));
+    SID_NAME_USE kind{};
+    if(!LookupAccountSidW(nullptr,sid,user,&u,domain,&d,&kind))return value;
+    return (domain[0]?Text(domain)+L"\\":Text())+user+L" / "+value;
+}
+Text ModificationRights(SE_OBJECT_TYPE type,DWORD rights){
+    wchar_t mask[16]{};
+    swprintf_s(mask,L"0x%08lX",rights);
+    Text result=mask;
+    const auto add=[&](DWORD bit,const wchar_t* name){if(rights&bit)result+=Text(L" ")+name;};
+    add(DELETE,L"DELETE");add(WRITE_DAC,L"WRITE_DAC");add(WRITE_OWNER,L"WRITE_OWNER");
+    if(type==SE_REGISTRY_KEY){
+        add(KEY_SET_VALUE,L"KEY_SET_VALUE");add(KEY_CREATE_SUB_KEY,L"KEY_CREATE_SUB_KEY");
+        add(KEY_CREATE_LINK,L"KEY_CREATE_LINK");
+    }else{
+        add(FILE_WRITE_DATA,L"WRITE_DATA/ADD_FILE");add(FILE_APPEND_DATA,L"APPEND_DATA/ADD_SUBDIRECTORY");
+        add(FILE_WRITE_EA,L"WRITE_EA");add(FILE_WRITE_ATTRIBUTES,L"WRITE_ATTRIBUTES");
+        add(FILE_DELETE_CHILD,L"DELETE_CHILD");
+    }
+    return result;
+}
+void CheckProtectedAccess(PSID owner,PACL acl,SE_OBJECT_TYPE type,DWORD rights,const Text& path){
+    PSID installer=nullptr;
     Win(ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",&installer),L"TrustedInstaller SID not available");
     Local freeInstaller(installer,LocalFree);
     const auto trusted=[&](PSID sid){
         return IsWellKnownSid(sid,WinLocalSystemSid)||IsWellKnownSid(sid,WinBuiltinAdministratorsSid)||EqualSid(sid,installer);
     };
-    Require(owner&&acl&&trusted(owner),L"Object must have a protected administrator owner",ERROR_ACCESS_DENIED);
-    Check(fsyn::installation_acl::Inspect(acl,rights,trusted).error,L"Untrusted modification rights on service path or settings");
+    if(!owner||!IsValidSid(owner)||!trusted(owner))
+        throw Problem{ERROR_ACCESS_DENIED,L"Protected owner required. Path: "+path+L" | Owner: "+AccountName(owner)+
+            L" | Expected: Administrators, SYSTEM or TrustedInstaller"};
+    if(!acl)throw Problem{ERROR_ACCESS_DENIED,L"Unrestricted access. Path: "+path+L" | Owner: "+AccountName(owner)+L" | Rights: NULL DACL"};
+    const auto issue=fsyn::installation_acl::Inspect(acl,rights,trusted);
+    if(issue.error)throw Problem{issue.error,L"Unsafe permissions. Path: "+path+L" | Owner: "+AccountName(owner)+
+        (issue.sid?L" | Account: "+AccountName(issue.sid)+L" | Rights: "+ModificationRights(type,issue.rights):
+                   Text(L" | Unsupported or invalid ACL"))};
+}
+void Protected(HANDLE h,SE_OBJECT_TYPE type,DWORD rights,const Text& path){
+    PSID owner=nullptr;
+    PACL acl=nullptr;
+    PSECURITY_DESCRIPTOR sd=nullptr;
+    auto rc=GetSecurityInfo(h,type,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,nullptr,&acl,nullptr,&sd);
+    Local freeSd(sd,LocalFree);
+    Check(rc,L"Cannot inspect owner and permissions. Path: "+path);
+    CheckProtectedAccess(owner,acl,type,rights,path);
 }
 constexpr DWORD fileRights=DELETE|WRITE_OWNER|WRITE_DAC|FILE_WRITE_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES|FILE_APPEND_DATA;
 Text FinalPath(HANDLE h){
@@ -88,6 +125,32 @@ Text FinalPath(HANDLE h){
 struct Pinned {
     std::vector<Handle> handles;
     Text Directory(const Text& path,bool executable=false){
+        return PinDirectory(path,executable,false);
+    }
+    // Only a data root whose worker is separately verified in Program Files
+    // may have ordinary owners. Never use this as an executable trust check.
+    Text Source(const Text& path,bool folderMode){
+        auto fingerprint=PinDirectory(path,folderMode,!folderMode);
+        sourceHandle=handles.back().h;
+        return fingerprint;
+    }
+    void CheckMarkerAccess(const Text& path)const{
+        Require(sourceHandle!=INVALID_HANDLE_VALUE&&Equal(FinalPath(sourceHandle),path),
+            L"Pin the source before checking marker access. Path: "+path,ERROR_BAD_PATHNAME);
+        // Access check only, without creating any probe files. Match both
+        // canonical path and NTFS identity against the pinned source.
+        Handle probe(CreateFileW(path.c_str(),FILE_ADD_FILE|FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,
+            nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
+        if(!probe)throw Problem{GetLastError(),L"Cannot add the identity marker. Path: "+path+L" | Required: FILE_ADD_FILE"};
+        BY_HANDLE_FILE_INFORMATION info{},pinned{};
+        Win(GetFileInformationByHandle(probe.h,&info),L"Cannot inspect source for marker access");
+        Win(GetFileInformationByHandle(sourceHandle,&pinned),L"Cannot inspect pinned source");
+        Require((info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)&&!(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)&&
+            Equal(FinalPath(probe.h),path)&&Fingerprint(info)==Fingerprint(pinned),L"Source changed during marker preflight. Path: "+path,ERROR_BAD_PATHNAME);
+    }
+private:
+    HANDLE sourceHandle=INVALID_HANDLE_VALUE;
+    Text PinDirectory(const Text& path,bool executable,bool dataOnly){
         auto root=fs::path(Normalize(path));
         Text drive=root.root_path().wstring();
         Require(GetDriveTypeW(drive.c_str())==DRIVE_FIXED,L"Only fixed local drives may be managed");
@@ -97,18 +160,23 @@ struct Pinned {
         fs::path current=root.root_path();
         BY_HANDLE_FILE_INFORMATION info{};
         auto hold=[&](bool volume){
-            Handle h(CreateFileW(current.c_str(),READ_CONTROL|FILE_READ_ATTRIBUTES,
+            DWORD access=FILE_READ_ATTRIBUTES;
+            if(!dataOnly)access|=READ_CONTROL;
+            else if(current==root)access|=FILE_LIST_DIRECTORY;
+            Handle h(CreateFileW(current.c_str(),access,
                 FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
-            Win(static_cast<bool>(h),L"Cannot open protected service path");
+            if(!h)throw Problem{GetLastError(),L"Cannot open "+Text(dataOnly?L"data":L"protected service")+L" path: "+current.wstring()};
             Win(GetFileInformationByHandle(h.h,&info),L"Cannot identify folder");
             Require((info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) &&
                 !(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) &&
-                (volume || Equal(FinalPath(h.h),current.wstring())),L"Invalid folder, short alias or junction",ERROR_BAD_PATHNAME);
-            DWORD rights=fsyn::installation_acl::ParentRights(volume);
-            if(!volume)rights|=FILE_WRITE_ATTRIBUTES|FILE_WRITE_EA;
-            if(executable&&current==root)rights|=FILE_ADD_FILE|FILE_ADD_SUBDIRECTORY;
-            Protected(h.h,SE_FILE_OBJECT,rights);
+                (volume || Equal(FinalPath(h.h),current.wstring())),L"Invalid folder, short alias or junction: "+current.wstring(),ERROR_BAD_PATHNAME);
+            if(!dataOnly){
+                DWORD rights=fsyn::installation_acl::ParentRights(volume);
+                if(!volume)rights|=FILE_WRITE_ATTRIBUTES|FILE_WRITE_EA;
+                if(executable&&current==root)rights|=FILE_ADD_FILE|FILE_ADD_SUBDIRECTORY;
+                Protected(h.h,SE_FILE_OBJECT,rights,current.wstring());
+            }
             handles.emplace_back(std::move(h));
         };
         hold(true);
@@ -116,11 +184,12 @@ struct Pinned {
         Require(info.nFileIndexHigh||info.nFileIndexLow,L"Missing NTFS identity");
         return Fingerprint(info);
     }
+public:
     Text TrustedImage(const Text& path,bool worker){
         Directory(fs::path(path).parent_path().wstring(),true);
         auto h=exe::OpenRead(path);
-        Require(h&&Equal(FinalPath(h.h),path),L"Executable must be a regular protected file",ERROR_ACCESS_DENIED);
-        Protected(h.h,SE_FILE_OBJECT,fileRights);
+        Require(h&&Equal(FinalPath(h.h),path),L"Executable must be a regular protected file: "+path,ERROR_ACCESS_DENIED);
+        Protected(h.h,SE_FILE_OBJECT,fileRights,path);
         exe::Digest digest{};
         Require(exe::Hash(h.h,digest),L"Cannot verify executable");
         if(worker){
@@ -139,9 +208,9 @@ struct Pinned {
 };
 Registry Key(const Text& path,bool writable=false,bool protect=true){
     HKEY k=nullptr;
-    Check(RegOpenKeyExW(HKEY_LOCAL_MACHINE,path.c_str(),0,KEY_READ|(writable?KEY_SET_VALUE:0),&k),L"Cannot open "+path);
+    Check(RegOpenKeyExW(HKEY_LOCAL_MACHINE,path.c_str(),0,KEY_READ|(writable?KEY_SET_VALUE:0),&k),L"Cannot open HKLM\\"+path);
     Registry handle(k,RegCloseKey);
-    if(protect)Protected(k,SE_REGISTRY_KEY,WRITE_DAC|WRITE_OWNER|DELETE|KEY_SET_VALUE|KEY_CREATE_SUB_KEY|KEY_CREATE_LINK|GENERIC_WRITE|GENERIC_ALL);
+    if(protect)Protected(k,SE_REGISTRY_KEY,WRITE_DAC|WRITE_OWNER|DELETE|KEY_SET_VALUE|KEY_CREATE_SUB_KEY|KEY_CREATE_LINK|GENERIC_WRITE|GENERIC_ALL,L"HKLM\\"+path);
     return handle;
 }
 Text Get(HKEY key,const wchar_t* field,bool required=true){
@@ -264,12 +333,27 @@ void CheckOverlap(const Text& id,const Text& path){
         Require(pathId!=other,L"Path reserved by a different source identity",ERROR_DUP_NAME);
         const auto otherPath=Normalize(Get(k.get(),L"WatchRoot"));
         Require(!Overlap(path,otherPath),L"Overlapping source "+otherPath,ERROR_ALREADY_EXISTS);
+        const auto stable=Get(k.get(),L"StableWatchRoot",false);
+        if(!stable.empty())
+            Require(!Overlap(path,Normalize(stable)),L"Path overlaps another source's original server mapping: "+stable,ERROR_ALREADY_EXISTS);
+        // A move can occur between two Manager passes. Do not enroll a
+        // second watch over the same live directory under its new name.
+        if(Number(k.get(),L"ManagerEnabled")==1&&Number(k.get(),L"ManagerById")==1&&
+           Equal(fs::path(path).root_path().wstring(),fs::path(otherPath).root_path().wstring())){
+            Text live;
+            try{live=LocateDirectory(otherPath,Get(k.get(),L"ManagerFolderId"));}
+            catch(const Problem& e){
+                if(!Missing(e.code)&&e.code!=ERROR_WRONG_DISK&&e.code!=ERROR_FILE_INVALID)
+                    throw Problem{ERROR_BUSY,L"Cannot verify the current folder of "+otherPath+L" ("+std::to_wstring(e.code)+L")"};
+            }
+            if(!live.empty())Require(!Overlap(path,live),L"Overlaps relocated source "+live,ERROR_ALREADY_EXISTS);
+        }
     }
 }
 std::string ReadSmall(const Text& path,bool protect=false){
     auto f=exe::OpenRead(path);
     Require(f&&Equal(FinalPath(f.h),path),L"Cannot inspect "+path,ERROR_ACCESS_DENIED);
-    if(protect)Protected(f.h,SE_FILE_OBJECT,fileRights);
+    if(protect)Protected(f.h,SE_FILE_OBJECT,fileRights,path);
     char bytes[256]{};DWORD n=0;
     Win(ReadFile(f.h,bytes,sizeof(bytes),&n,nullptr),L"Cannot read source status");
     Require(n<sizeof(bytes),L"Unexpected marker length");
@@ -280,13 +364,38 @@ Text ReadIdentity(const Text& folder,bool protect=true){
     if(!Exists(path))return {};
     const auto text=ReadSmall(path,protect);
     Text id(text.begin(),text.end());
-    Require(ValidId(id),L"Invalid source identity marker");
+    Require(ValidId(id),L"Invalid source identity marker: "+path);
     return id;
 }
-void EnrollIdentity(const Text& folder,const Text& id){
+Text MarkerFingerprint(HANDLE h,const Text& path){
+    BY_HANDLE_FILE_INFORMATION info{};
+    Win(GetFileInformationByHandle(h,&info),L"Cannot identify source marker");
+    Require(!(info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))&&
+        info.nNumberOfLinks==1&&(info.nFileIndexHigh||info.nFileIndexLow)&&Equal(FinalPath(h),path),
+        L"Identity marker is not a regular file: "+path,ERROR_ACCESS_DENIED);
+    return Fingerprint(info);
+}
+void DeleteCreatedIdentity(const Text& folder,const Text& createdId){
+    if(createdId.empty())return;
+    const auto path=folder+L"\\"+marker;
+    Handle file(CreateFileW(path.c_str(),DELETE|FILE_READ_ATTRIBUTES,0,nullptr,OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+    if(!file){
+        const DWORD error=GetLastError();
+        if(Missing(error))return;
+        throw Problem{error,L"Cannot open new identity marker for rollback: "+path};
+    }
+    Require(MarkerFingerprint(file.h,path)==createdId,L"Marker changed. Rollback left it untouched: "+path,ERROR_FILE_INVALID);
+    FILE_DISPOSITION_INFO dispose{TRUE};
+    if(!SetFileInformationByHandle(file.h,FileDispositionInfo,&dispose,sizeof(dispose)))
+        throw Problem{GetLastError(),L"Cannot roll back new identity marker: "+path};
+}
+void EnrollIdentity(const Text& folder,const Text& id,Text* createdId=nullptr){
+    if(createdId)createdId->clear();
+    const auto text=AsciiId(id);
     auto existing=ReadIdentity(folder);
     if(!existing.empty()){
-        Require(existing==id,L"Source already marked with another ID",ERROR_DUP_NAME);
+        Require(existing==id,L"Source already marked with another ID: "+folder,ERROR_DUP_NAME);
         return;
     }
     PSECURITY_DESCRIPTOR sd=nullptr;
@@ -295,18 +404,24 @@ void EnrollIdentity(const Text& folder,const Text& id){
     Local freeSd(sd,LocalFree);
     SECURITY_ATTRIBUTES sa{sizeof(sa),sd,FALSE};
     const auto path=folder+L"\\"+marker;
-    Handle file(CreateFileW(path.c_str(),GENERIC_WRITE|DELETE,0,&sa,CREATE_NEW,
+    Handle file(CreateFileW(path.c_str(),GENERIC_WRITE|DELETE|FILE_READ_ATTRIBUTES|READ_CONTROL,0,&sa,CREATE_NEW,
         FILE_ATTRIBUTE_HIDDEN|FILE_FLAG_WRITE_THROUGH|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
-    Win(static_cast<bool>(file),L"Cannot create protected identity marker");
-    const auto text=AsciiId(id);
-    DWORD n=0;
-    if(!WriteFile(file.h,text.data(),64,&n,nullptr)||n!=64||!FlushFileBuffers(file.h)){
+    if(!file)throw Problem{GetLastError(),L"Cannot create protected identity marker: "+path};
+    try{
+        const auto fingerprint=MarkerFingerprint(file.h,path);
+        Protected(file.h,SE_FILE_OBJECT,fileRights,path);
+        DWORD n=0;
+        if(!WriteFile(file.h,text.data(),64,&n,nullptr)||n!=64||!FlushFileBuffers(file.h))
+            throw Problem{ERROR_WRITE_FAULT,L"Cannot flush source marker: "+path};
+        if(createdId)*createdId=fingerprint;
+    }catch(...){
         FILE_DISPOSITION_INFO dispose{TRUE};
-        SetFileInformationByHandle(file.h,FileDispositionInfo,&dispose,sizeof(dispose));
-        throw Problem{ERROR_WRITE_FAULT,L"Cannot flush source marker"};
+        if(!SetFileInformationByHandle(file.h,FileDispositionInfo,&dispose,sizeof(dispose)))
+            throw Problem{GetLastError(),L"Cannot roll back incomplete identity marker: "+path};
+        throw;
     }
     file.reset();
-    Require(ReadIdentity(folder)==id,L"Source marker verification failed");
+    Require(ReadIdentity(folder)==id,L"Source marker verification failed: "+path);
 }
 
 // Never enumerate a whole drive. Do not descend into a data root once its
@@ -428,7 +543,7 @@ void Enroll(Worker& w,const Text& scope,bool byId=false){
     w.Validate();
     Require(Within(w.path,scope),L"Choose the source itself or a bounded parent folder");
     Pinned pin;
-    auto folderId=pin.Directory(w.path);
+    auto folderId=pin.Source(w.path,w.folderMode);
     if(w.enabled)Require(w.folderId==folderId,L"Folder changed; explicit rebind required");
     CheckOverlap(w.id,w.path);
     auto hash=pin.TrustedImage(w.Exe(w.path),true);
@@ -580,12 +695,12 @@ void Rebind(Worker& w,const Text& target,const Text& scope,bool automatic){
         pin.Directory(scope);
         path=Select(FindCandidates(scope,w.id),target,scope);
     }
-    const auto tag=pin.Directory(path);
+    const auto tag=pin.Source(path,w.folderMode);
     Require(ReadIdentity(path)==w.id,L"Source ID mismatch",ERROR_DUP_NAME);
     if(automatic)Require(tag==w.folderId,L"NTFS folder changed. Explicit --rebind required");
     if(!Equal(w.path,path)&&Exists(w.path)){
         Pinned prior;
-        prior.Directory(w.path);
+        prior.Source(w.path,w.folderMode);
         Require(ReadIdentity(w.path).empty(),L"Original folder still has a marker",ERROR_DUP_NAME);
     }
     CheckOverlap(w.id,path);
@@ -627,7 +742,7 @@ void Monitor(Worker& w){
         return;
     }
     Pinned pin;
-    Require(pin.Directory(w.path)==w.folderId,L"Folder identity changed. Explicit --rebind required");
+    Require(pin.Source(w.path,w.folderMode)==w.folderId,L"Folder identity changed. Explicit --rebind required");
     Require(ReadIdentity(w.path)==w.id,L"Duplicate or mismatched source marker",ERROR_DUP_NAME);
     if(!Exists(w.Exe(w.path))){
         w.Note(L"EXE_MISSING|AUTO PAUSED|Worker EXE not found at "+w.Exe(w.path));return;
@@ -654,12 +769,18 @@ struct Guard {
     }
     ~Guard(){ReleaseMutex(lock.h);}
 };
+#ifdef FILESYNC_EMBEDDED_MANAGER
+void RepairEnable(HKEY k,const Text& id);
+#endif
 void Tick(){
     for(auto& id:WorkerIds()){
         if(Stopping())return;
         try{
             Guard guard;
             auto k=Config(id,true);
+#ifdef FILESYNC_EMBEDDED_MANAGER
+            RepairEnable(k.get(),id);
+#endif
             if(Number(k.get(),L"ManagerEnabled")!=1)continue;
             try{Worker w(id,true);Monitor(w);}
             catch(const Problem& e){Worker::Record(k.get(),id,ErrorNote(e));}
@@ -703,7 +824,7 @@ void WINAPI MainService(DWORD,LPWSTR*){
 Text InstalledControl(){
     return KnownFolder(FOLDERID_ProgramFiles)+L"\\FileSyncClient\\FileClientControl.exe";
 }
-bool IsControllerV2(const Text& path) noexcept{
+template<size_t N> bool ControllerFeature(const Text& path,const wchar_t (&flag)[N]) noexcept{
     try{
         auto f=exe::OpenRead(path);
         LARGE_INTEGER size{};
@@ -711,10 +832,12 @@ bool IsControllerV2(const Text& path) noexcept{
         std::vector<BYTE> bytes(size_t(size.QuadPart));
         DWORD count=0;
         if(!ReadFile(f.h,bytes.data(),DWORD(bytes.size()),&count,nullptr)||count!=bytes.size())return false;
-        const auto* signature=reinterpret_cast<const BYTE*>(serviceArg);
-        return std::search(bytes.begin(),bytes.end(),signature,signature+sizeof(serviceArg)-2)!=bytes.end();
+        const auto* signature=reinterpret_cast<const BYTE*>(flag);
+        return std::search(bytes.begin(),bytes.end(),signature,signature+sizeof(flag)-sizeof(wchar_t))!=bytes.end();
     }catch(...){return false;}
 }
+bool IsControllerV2(const Text& path) noexcept{return ControllerFeature(path,serviceArg);}
+bool SupportsSourceCheck(const Text& path) noexcept{return ControllerFeature(path,checkArg);}
 Text HostCommand(const Text& image){return L"\""+image+L"\" "+serviceArg;}
 DWORD DispatchEmbedded() noexcept{
     try{
@@ -788,24 +911,7 @@ template<class Pin> void EnsureHostAt(const Text& image){
         throw;
     }
 }
-DWORD EnableForSource(const Text& id,Text& detail) noexcept{
-    try{
-        Require(IsUserAnAdmin()!=FALSE,L"Administrator approval required",ERROR_ACCESS_DENIED);
-        Worker w(id,true);
-        Require(!Number(w.key.get(),L"ManagerJournal")&&!Number(w.key.get(),L"ManagerPending"),
-            L"Unfinished source move. Resolve the previous operation first.",ERROR_BUSY);
-        w.Validate();
-        const auto status=Status(w.scm.get());
-        Require(status.dwCurrentState==SERVICE_STOPPED || (w.enabled&&status.dwCurrentState==SERVICE_RUNNING&&w.Ready(status.dwProcessId)),
-            L"Stop this Client before enabling Manager and start it again afterwards. Do not uninstall its service.",ERROR_BUSY);
-        EnsureHostAt<Pinned>(InstalledControl());
-        Enroll(w,w.path,true);
-        auto display=Key(ServiceKey(w.id)+L"\\SourceDisplay",true);
-        SetNum(display.get(),L"ManagerById",1);
-        return ERROR_SUCCESS;
-    }catch(const Problem& e){detail=e.message;return e.code;}
-    catch(...){detail=L"Manager setup failed";return ERROR_GEN_FAILURE;}
-}
+#include "EnableManager.inl"
 #else
 void Install(){
     const auto image=Image();
@@ -861,7 +967,7 @@ int Command(int argc,wchar_t** argv){
                         Require(ReadIdentity(match)==id,L"Source identity marker differs");
                         CheckOverlap(id,match);
                         Pinned pin;
-                        Require(pin.Directory(match)==w.folderId,L"Mapping must be confirmed manually");
+                        Require(pin.Source(match,w.folderMode)==w.folderId,L"Mapping must be confirmed manually");
                         Require(pin.TrustedImage(w.Exe(match),true)==w.expectedHash,L"Image changed");
                         wprintf(L"  Verified %ls\n",match.c_str());
                     }

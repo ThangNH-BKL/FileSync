@@ -21,7 +21,10 @@ DWORD RunNativeUpdateAgent();
 DWORD RunNativeUpdateSetup(bool approveOnly);
 bool HandleSetupCommandLine(std::wstring_view commandLine);
 bool IsInstalledControlImage();
-void ManageSelected(HWND owner, const std::wstring& ids);
+enum class ManagerAction { CheckOnly, Enable };
+DWORD ReadManagerRegistration(const std::wstring& id, bool& enabled);
+// Close the returned process handle when finished. The helper owns its dialogs.
+HANDLE ManageSelected(HWND owner, const std::wstring& ids, ManagerAction action);
 enum class FolderLaunch { Handled, Desktop, ReviewDesktop, Controller };
 FolderLaunch EnrollCurrentFolder();
 }

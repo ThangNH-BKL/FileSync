@@ -11,10 +11,11 @@ class Ui final:public IUiCallbacks {
     std::mutex lock;
     std::vector<SourceNote> notes;
 public:
+    std::atomic<bool> rejected{false};
     void OnLog(LogLevel level,const std::string& line)override{
         if(level==LogLevel::Error)std::fprintf(stderr,"log %s\n",line.c_str());
     }
-    void OnConnState(ConnStateUi)override{}
+    void OnConnState(ConnStateUi state)override{if(state==ConnStateUi::AuthFail)rejected=true;}
     void OnSourceNote(const SourceNote& n)override{
         std::lock_guard<std::mutex> guard(lock);
         std::printf("note %.64s %.24s %.120s\n",n.code.c_str(),n.action.c_str(),n.detail.c_str());
@@ -94,12 +95,45 @@ int main(){
         const auto wal=Dirs(ca.queueDirectory);
         Require(!wal.empty(),"WAL not present");
         std::puts("PASS original registration and second source");
+        // Keep the original queue's scope (server, port, old path), deliberately
+        // fail authentication on A, and prove that real watcher records survive
+        // a stop and a move. Q must keep transferring during the failure.
+        uint64_t pendingBeforeMove=0;
+        {
+            auto denied=ca;denied.token+="invalid";
+            Ui refused;
+            ClientEngine blocked(denied,&refused);Require(blocked.Start(),"blocked source");
+            Until([&]{return refused.rejected.load() && blocked.IsWatcherMonitoring();},"authentication failure and active watcher");
+            for(int i=0;i<5;++i)put(a/("pending-"+std::to_string(i)+".txt"),"buffered-"+std::to_string(i));
+            put(q/"live.txt","during rejection");
+            Until([&]{return blocked.GetQueueStatus().wal>=5 && EqualBytes(other/"live.txt","during rejection");},"waiting WAL or Q stalled");
+            pendingBeforeMove=blocked.GetQueueStatus().wal;
+            Require(server.ClientListDetails().size()==1 && !fs::exists(dest/"pending-0.txt"),"denied source online or wrote data");
+            blocked.Stop();Require(blocked.LastDurableStopHealthy(),"stop with pending WAL");
+        }
+        std::printf("PASS denied source queued %llu pending records, durable stop, Q transferred during rejection\n",static_cast<unsigned long long>(pendingBeforeMove));
         ca.stableWatchRoot=a.wstring();ca.managedFolderId=Fingerprint(a);
         ca.sourceId=std::string(64,'A');put(a/".FileSyncIdentity",ca.sourceId);
         fs::rename(a,base/"stage");
         fs::create_directory(a);fs::rename(base/"stage",next);
         Require(Fingerprint(next)==ca.managedFolderId && Fingerprint(a)!=ca.managedFolderId,"directory replacement");
         put(a/"wrong.txt","wrong");put(next/"report.txt","WXYZ");put(next/"new.txt","after");
+        {
+            // Simulate the old source config being read before relocation has
+            // been committed. A fresh folder now occupies its registered path.
+            std::atomic<bool> replaced{false},readyOnWrongRoot{false};
+            auto stale=ca;
+            stale.publishReady=[&]{readyOnWrongRoot=true;return true;};
+            stale.reportProblem=[&](const std::string& code,const std::string&,const std::string&,uint32_t error,uint32_t){
+                if(code=="ROOT_REPLACED" && error==ERROR_FILE_INVALID)replaced=true;
+            };
+            ClientEngine outdated(stale,&ui);Require(outdated.Start(),"stale registration");
+            Until([&]{return replaced.load();},"stale path was not identified");
+            outdated.Stop();
+            Require(outdated.LastDurableStopHealthy() && !readyOnWrongRoot && server.ClientListDetails().size()==1 &&
+                !fs::exists(dest/"wrong.txt") && EqualBytes(dest/"report.txt","ABCD"),"used wrong root");
+            std::puts("PASS stale registration reported ROOT_REPLACED and withheld readiness, existing destination intact");
+        }
         std::atomic<bool> stop{false};
         SourceNote n;n.sourceId=ca.sourceId;n.watchRoot=a.u8string();n.action="BLOCKED";n.code="FAKE_TEST";n.detail="test";
         auto send=[&](const std::string& token){return diagnostic::Send(ca.serverIp,sc.port,token,n,stop);};
@@ -119,10 +153,26 @@ int main(){
         std::puts("PASS no false Online or writes on physical/logical overlap");
         ca.watchRootUtf16=filesync_manager::LocateDirectory(ca.watchRootUtf16,ca.managedFolderId);
         Require(fs::equivalent(ca.watchRootUtf16,next),"automatic NTFS path lookup");
+        {
+            // A successful inventory could mask a discarded WAL. Check replay
+            // before authentication succeeds or any new changes are made.
+            auto denied=ca;denied.token+="invalid";
+            Ui refused;
+            ClientEngine replay(denied,&refused);Require(replay.Start(),"relocated replay");
+            Until([&]{return refused.rejected.load() && replay.GetQueueStatus().wal>=pendingBeforeMove;},"lost pending WAL on relocation");
+            Require(Dirs(ca.queueDirectory)==wal && !fs::exists(dest/"pending-0.txt"),"relocated replay changed queue or sent");
+            std::printf("PASS recovered %llu pending records under original WAL before successful authentication\n",static_cast<unsigned long long>(replay.GetQueueStatus().wal));
+            replay.Stop();Require(replay.LastDurableStopHealthy(),"replay stop");
+        }
         std::atomic<int> ready{0};ca.publishReady=[&]{++ready;return true;};
         {
             ClientEngine moved(ca,&ui);Require(moved.Start(),"restart relocated worker");
             Until([&]{return EqualBytes(dest/"report.txt","WXYZ")&&EqualBytes(dest/"new.txt","after");},"missing relocated data");
+            Until([&]{
+                for(int i=0;i<5;++i)if(!EqualBytes(dest/("pending-"+std::to_string(i)+".txt"),"buffered-"+std::to_string(i)))return false;
+                const auto s=moved.GetQueueStatus();
+                return s.wal==0 && s.walHealthy && !s.walRejected;
+            },"pending WAL data missing or not acknowledged");
             Require(ready==1 && Dirs(ca.queueDirectory)==wal,"ready or WAL key changed");
             Require(!fs::exists(dest/".FileSyncIdentity") && !fs::exists(dest/"wrong.txt")&&!fs::exists(dest/"B"/"report.txt"),"wrong root");
             moved.Stop();Require(moved.LastDurableStopHealthy(),"relocated WAL");
@@ -145,6 +195,11 @@ int main(){
             Until([&]{return EqualBytes(dest/"offline.txt","offline");},"offline file");
             again.Stop();s2.Stop();
             Verify(dest/"report.txt","WXYZ");Verify(dest/"new.txt","after");Verify(other/"second.txt","still alive");
+            for(int i=0;i<5;++i)Verify(dest/("pending-"+std::to_string(i)+".txt"),"buffered-"+std::to_string(i));
+            Verify(other/"live.txt","during rejection");Verify(other/"ok.txt","Q");
+            Verify(dest/"offline.txt","offline");
+            Require(std::distance(fs::directory_iterator(dest),fs::directory_iterator{})==8,"unexpected duplicates or missing entries");
+            std::puts("PASS all eight A files and three Q files byte-verified after restart, no duplicate A entries");
             Require(Dirs(ca.queueDirectory)==wal && !fs::exists(dest/".FileSyncIdentity"),"restarted WAL/marker");
         }
         std::puts("PASS same-volume lookup twice, Unicode new parent, both endpoints restarted and offline data reconciled");

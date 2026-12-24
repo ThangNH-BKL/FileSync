@@ -21,6 +21,7 @@
 #include <atlbase.h>
 #include <array>
 #include <filesystem>
+#include <future>
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -717,7 +718,23 @@ std::wstring RegisteredSourceAt(const std::wstring& watch, bool enrolling = fals
     return match;
 }
 
-void Enroll(const Settings& settings, const fs::path& legacy) {
+bool ManualStopMarker(const fs::path& marker) {
+    const auto attributes = Attributes(marker);
+    if (attributes == INVALID_FILE_ATTRIBUTES) return false;
+    if (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+        Check(ERROR_INVALID_DATA, L"Cannot safely verify the stopped state.\r\nPath: " + marker.wstring());
+    return true;
+}
+
+bool BlocksInitialStart(DWORD managerError) {
+    // Do not fall back to unmanaged synchronization when ownership of this
+    // data tree is ambiguous or an enrollment/move may still be pending.
+    return managerError == ERROR_ALREADY_EXISTS || managerError == ERROR_DUP_NAME ||
+        managerError == ERROR_FILE_INVALID || managerError == ERROR_WRONG_DISK ||
+        managerError == ERROR_INVALID_DATA || managerError == ERROR_BUSY;
+}
+
+void Enroll(const Settings& settings, const fs::path& legacy, std::wstring& managerWarning) {
     const fs::path image = CurrentImage();
     const bool localWorker = FolderService && !PathEquals(image.wstring(), ControlImage().wstring());
     ValidateEnrollmentImage(image);
@@ -867,7 +884,7 @@ void Enroll(const Settings& settings, const fs::path& legacy) {
                     Attributes(previousQueue / (QueueName(migrated.watch,migrated.ip,migrated.port) + L".seg32")) != INVALID_FILE_ATTRIBUTES;
                 const auto previousDisabled = dataRoot / L"Sources" / id / L"Logs" / L"disabled";
                 const auto disabled = logs / L"disabled";
-                if (Plain(previousDisabled, false) && Attributes(disabled) == INVALID_FILE_ATTRIBUTES)
+                if (ManualStopMarker(previousDisabled) && !ManualStopMarker(disabled))
                     Require(CopyFileW(previousDisabled.c_str(), disabled.c_str(), TRUE),
                         L"Cannot preserve the previous source's stopped state.");
             } else if (oldError != ERROR_SUCCESS && oldError != ERROR_FILE_NOT_FOUND && oldError != ERROR_PATH_NOT_FOUND) {
@@ -886,20 +903,36 @@ void Enroll(const Settings& settings, const fs::path& legacy) {
         // The worker reads ManagerFolderId only when it starts. This thread
         // owns the enrollment mutex. Do not launch another enrollment helper.
         std::wstring managerDetail;
-        DWORD managerError=ERROR_SUCCESS;
-        if(!alreadyPublished)
-            managerError=filesync_manager::EnableForSource(id,managerDetail);
-        if (status.dwCurrentState == SERVICE_STOPPED) StartAndWait(service.get());
-        else if (status.dwCurrentState == SERVICE_RUNNING) {
-            // Its configuration is already published and remains unchanged.
+        const DWORD managerError = alreadyPublished ? ERROR_SUCCESS :
+            filesync_manager::EnableNewSource(id, managerDetail);
+        if (BlocksInitialStart(managerError)) {
+            managerWarning = L"Client registration retained. Startup was not requested because the source could not be verified.\r\n" +
+                watch + L"\r\n\r\n" + managerDetail + L"\r\nWindows error " + std::to_wstring(managerError) +
+                L".\r\n\r\nResolve the conflict and run Check Manager before enabling or starting this Client. Keep the service and queue.";
+            return;
         }
-        else Check(ERROR_BUSY, L"Source saved. Wait for the service to finish starting or stopping.");
+        // An imported stop marker belongs to the operator. Preserve it and
+        // let Start selected resume the Client with its existing WAL.
+        const bool stoppedByUser = !alreadyPublished && ManualStopMarker(logs / L"disabled");
+        if (status.dwCurrentState == SERVICE_STOPPED) {
+            if (!stoppedByUser) StartAndWait(service.get());
+        } else if (status.dwCurrentState != SERVICE_RUNNING) {
+            Check(ERROR_BUSY, L"Source saved. Wait for the service to finish starting or stopping.");
+        }
         EnableAutomatic(service.get());
-        if(managerError!=ERROR_SUCCESS){
-            const auto message=L"Client registered. Automatic folder tracking needs attention.\r\n"+
-                managerDetail+L"\r\nWindows error "+std::to_wstring(managerError)+
-                L".\r\nAfter resolving the error, stop this source and use Enable Manager.";
-            MessageBoxW(nullptr,message.c_str(),Title,MB_OK|MB_ICONWARNING);
+        std::wstring readyDetail;
+        const DWORD readyError = !alreadyPublished && !stoppedByUser && !managerError ?
+            filesync_manager::ConfirmNewSource(id, readyDetail) : ERROR_SUCCESS;
+        if (managerError != ERROR_SUCCESS) {
+            managerWarning = L"Client registered. Automatic folder tracking needs attention.\r\n" + watch +
+                (stoppedByUser ? L"\r\nManual stop preserved." : L"\r\nWatch folder readiness has not been verified.") +
+                L"\r\n\r\nManager check before Client startup\r\n" + managerDetail +
+                L"\r\nWindows error " + std::to_wstring(managerError) +
+                L".\r\n\r\nSelect this source in Control and use Check Manager, then Enable Manager after resolving the issue. Keep the existing service.";
+        } else if (readyError != ERROR_SUCCESS) {
+            managerWarning = L"Client registered. Watch folder readiness could not be confirmed.\r\n" + watch +
+                L"\r\n\r\n" + readyDetail + L"\r\nWindows error " + std::to_wstring(readyError) +
+                L".\r\n\r\nKeep this service and queue. Review Client status and run Check Manager in Control.";
         }
     } catch (...) {
         if (fresh && !configured) DeleteService(service.get());
@@ -1117,7 +1150,9 @@ void LaunchEnrollment(const fs::path& image, const Settings& settings) {
     Check(Exchange(pipe.h, true, &request, sizeof(request)), L"Cannot send the source settings.");
     SecureZeroMemory(request.token, sizeof(request.token));
     DWORD result = ERROR_GEN_FAILURE;
-    Check(Exchange(pipe.h, false, &result, sizeof(result), 120000), L"No enrollment result was returned. Check the controller for details.");
+    // Includes the enrollment lock, Manager startup, worker startup and its
+    // separate local watch-folder readiness check.
+    Check(Exchange(pipe.h, false, &result, sizeof(result), 240000), L"No enrollment result was returned. Check the controller for details.");
     if (result != ERROR_SUCCESS) Check(ERROR_CANCELLED, L"The source was not added.");
 }
 
@@ -1130,6 +1165,8 @@ void ProcessEnrollment(std::wstring_view key) {
         OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
     Require(static_cast<bool>(pipe), L"Cannot connect to the opening FileClient.");
     DWORD outcome = ERROR_GEN_FAILURE;
+    std::wstring managerWarning;
+    std::wstring failure;
     try {
         ULONG parent = 0;
         Require(GetNamedPipeServerProcessId(pipe.h, &parent), L"Cannot identify the opening FileClient.");
@@ -1148,16 +1185,20 @@ void ProcessEnrollment(std::wstring_view key) {
         Settings settings{request.ip, request.watch, request.token, request.port, request.importQueue == 1};
         SecureZeroMemory(request.token, sizeof(request.token));
         const auto legacy = KnownFolder(FOLDERID_LocalAppData, token.h) / L"FileSync" / L"event_queues";
-        Enroll(settings, legacy);
+        Enroll(settings, legacy, managerWarning);
         outcome = ERROR_SUCCESS;
     } catch (const SetupError& error) {
         outcome = error.code;
-        ShowError(error);
+        failure = error.message;
     } catch (const std::exception&) {
-        ShowError({L"Cannot complete enrollment. Existing source data have been retained.", ERROR_GEN_FAILURE});
+        failure = L"Cannot complete enrollment. Existing source data have been retained.";
     }
     // Keep the pipe around until the caller consumes the one-word reply.
     if (Exchange(pipe.h, true, &outcome, sizeof(outcome)) == ERROR_SUCCESS) FlushFileBuffers(pipe.h);
+    // User interaction must not hold the enrollment mutex or delay the pipe reply.
+    if (outcome != ERROR_SUCCESS) ShowError({failure, outcome});
+    else if (!managerWarning.empty())
+        MessageBoxW(nullptr, managerWarning.c_str(), Title, MB_OK | MB_ICONWARNING);
 }
 
 void OpenController(const fs::path& image) {
@@ -1728,71 +1769,217 @@ DWORD RunNativeUpdateSetup(bool approveOnly) {
     }
 }
 
-void ManageSelected(HWND owner,const std::wstring& ids) {
-    try{
-        if(ids.empty()||ids.size()>client_service::MaxSources*65 ||
-            ids.find_first_not_of(L"0123456789ABCDEF,")!=std::wstring::npos)
-            Check(ERROR_INVALID_PARAMETER,L"Invalid source selection.");
-        const auto central=ControlImage();
-        InstallControl(central,true);
-        if(!filesync_manager::IsControllerV2(central.wstring()))
-            Check(ERROR_REVISION_MISMATCH,L"Update FileClientControl.exe in Program Files to the integrated Manager release first. Keep existing Client services.");
-        const auto arg=filesync_manager::adoptArg+ids;
-        const auto wd=central.parent_path();
-        const auto result=reinterpret_cast<INT_PTR>(ShellExecuteW(owner,L"runas",central.c_str(),arg.c_str(),wd.c_str(),SW_SHOWNORMAL));
-        if(result<=32)Check(ERROR_CANCELLED,L"Manager setup was not approved.");
-    }catch(const SetupError& error){ShowError(error,owner);}
-    catch(...){ShowError({L"Cannot start Manager setup.",ERROR_GEN_FAILURE},owner);}
+DWORD ReadManagerRegistration(const std::wstring& id, bool& enabled) {
+    enabled = false;
+    const auto key = std::wstring(ServicesKey) + client_service::WorkerPrefix + id + L"\\SourceDisplay";
+    DWORD value = 0, bytes = sizeof(value);
+    const auto error = RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), L"ManagerById",
+        RRF_RT_REG_DWORD, nullptr, &value, &bytes);
+    if (error == ERROR_FILE_NOT_FOUND) return ERROR_SUCCESS; // Older sources have no tracking flag.
+    if (error != ERROR_SUCCESS) return error;
+    if (value > 1) return ERROR_INVALID_DATA;
+    enabled = value == 1;
+    return ERROR_SUCCESS;
 }
 
-static void AttachExisting(std::wstring_view identifiers){
+HANDLE ManageSelected(HWND owner, const std::wstring& ids, ManagerAction action) {
+    try {
+        if (ids.empty() || ids.size() > client_service::MaxSources * 65 ||
+            ids.find_first_not_of(L"0123456789ABCDEF,") != std::wstring::npos)
+            Check(ERROR_INVALID_PARAMETER, L"Invalid source selection.");
+        const auto central = ControlImage();
+        if (action == ManagerAction::CheckOnly) ValidateControlImage(central);
+        else InstallControl(central, true);
+        if (!filesync_manager::SupportsSourceCheck(central.wstring()))
+            Check(ERROR_REVISION_MISMATCH, L"Update FileClientControl.exe in Program Files to the release with Check Manager. Keep the existing Client services.");
+        const auto arg = (action == ManagerAction::CheckOnly ? filesync_manager::checkArg : filesync_manager::adoptArg) + ids;
+        const auto wd = central.parent_path();
+        SHELLEXECUTEINFOW launch{};
+        launch.cbSize = sizeof(launch);
+        launch.fMask = SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS;
+        launch.hwnd = owner;
+        launch.lpVerb = L"runas";
+        launch.lpFile = central.c_str();
+        launch.lpParameters = arg.c_str();
+        launch.lpDirectory = wd.c_str();
+        launch.nShow = SW_SHOWNORMAL;
+        Require(ShellExecuteExW(&launch), L"Cannot open the Manager dialog as administrator.");
+        return launch.hProcess;
+    } catch (const SetupError& error) {
+        if (error.code != ERROR_CANCELLED) ShowError(error, owner);
+    } catch (...) {
+        ShowError({L"Cannot open the Manager dialog.", ERROR_GEN_FAILURE}, owner);
+    }
+    return nullptr;
+}
+
+namespace {
+struct ManagerResult {
+    DWORD error = ERROR_SUCCESS;
+    std::wstring detail;
+};
+
+ManagerResult ProcessManagerSource(const client_service::SourceStatus& item, ManagerAction action) {
+    try {
+        const UpdateLock lock(30000);
+        // Do not act on a different path if this registration moved while the
+        // operator was reading the confirmation or waiting on an earlier row.
+        std::vector<client_service::SourceStatus> current;
+        Check(client_service::RegisteredPaths(current, true), L"Cannot verify the current service list.");
+        if (std::none_of(current.begin(), current.end(), [&](const auto& source) {
+                return source.id == item.id && PathEquals(source.watchRoot, item.watchRoot);
+            })) return {ERROR_NOT_FOUND, L"Registration changed. Select the folder again."};
+        ManagerResult result;
+        result.error = action == ManagerAction::CheckOnly ?
+            filesync_manager::CheckSource(item.id, result.detail) :
+            filesync_manager::EnableForSource(item.id, result.detail);
+        return result;
+    } catch (const SetupError& error) { return {error.code, error.message}; }
+    catch (...) { return {ERROR_GEN_FAILURE, L"Unexpected Manager error. Check this source before retrying."}; }
+}
+
+// This dialog runs in the elevated helper. Keep one source in flight at a
+// time, release the maintenance lock between sources and never wait on the UI.
+class ManagerDialog final : public CDialogEx {
+public:
+    ManagerDialog(const std::vector<client_service::SourceStatus>& sources, ManagerAction action)
+        : CDialogEx(IDD_MANAGER_REPORT), sources_(sources), action_(action) {}
+private:
+    BOOL OnInitDialog() override {
+        CDialogEx::OnInitDialog();
+        SetWindowTextW(action_ == ManagerAction::CheckOnly ? L"Check Manager" : L"Enable Manager");
+        GetDlgItem(IDC_MANAGER_DETAILS)->SendMessage(EM_SETLIMITTEXT, 0, 0);
+        if (action_ == ManagerAction::CheckOnly) {
+            BeginBatch();
+        } else {
+            const auto prompt = L"Enable tracking for " + std::to_wstring(sources_.size()) +
+                L" source(s)? Running Clients may pause and restart. Stopped Clients stay stopped. "
+                L"Manager starts with Windows, tracks moves on the same NTFS volume and can migrate a stopped standalone Manager.";
+            SetDlgItemTextW(IDC_STATIC_STATUS, prompt.c_str());
+            std::wstring list;
+            for (const auto& source : sources_) list += source.watchRoot + L"\r\n";
+            SetDlgItemTextW(IDC_MANAGER_DETAILS, list.c_str());
+            GetDlgItem(IDCANCEL)->SetFocus();
+            return FALSE;
+        }
+        return TRUE;
+    }
+
+    void OnOK() override {
+        if (finished_) CDialogEx::OnOK();
+        else if (!running_ && action_ == ManagerAction::Enable) BeginBatch();
+    }
+    void OnCancel() override {
+        if (!running_) CDialogEx::OnCancel();
+    }
+    void BeginBatch() {
+        if (!SetTimer(1, 150, nullptr)) {
+            MessageBox(L"Cannot start the Manager progress timer. No sources were changed.", Title, MB_ICONERROR);
+            EndDialog(IDCANCEL);
+            return;
+        }
+        running_ = true;
+        GetDlgItem(IDOK)->ShowWindow(SW_HIDE);
+        GetDlgItem(IDCANCEL)->EnableWindow(FALSE);
+        SetDlgItemTextW(IDCANCEL, L"Close");
+        StartNext();
+    }
+    void StartNext() {
+        if (index_ == sources_.size()) {
+            KillTimer(1);
+            running_ = false;
+            finished_ = true;
+            const auto message = std::to_wstring(ok_) + L" of " + std::to_wstring(index_) +
+                (action_ == ManagerAction::CheckOnly ? L" passed. No settings or services changed." : L" enabled.") +
+                (ok_ == index_ ? L"" : L" Review the failed rows below.");
+            SetDlgItemTextW(IDC_STATIC_STATUS, message.c_str());
+            SetDlgItemTextW(IDC_MANAGER_DETAILS, report_.c_str());
+            GetDlgItem(IDCANCEL)->EnableWindow(TRUE);
+            GetDlgItem(IDCANCEL)->SetFocus();
+            return;
+        }
+        const auto& item = sources_[index_];
+        const auto progress = std::wstring(action_ == ManagerAction::CheckOnly ?
+            L"Checking (read only) " : L"Enabling tracking for source ") +
+            std::to_wstring(index_ + 1) + L" of " + std::to_wstring(sources_.size()) + L"...";
+        SetDlgItemTextW(IDC_STATIC_STATUS, progress.c_str());
+        SetDlgItemTextW(IDC_MANAGER_DETAILS, (item.watchRoot + L"\r\n\r\n" + report_).c_str());
+        try {
+            pending_ = std::async(std::launch::async, ProcessManagerSource, item, action_);
+        } catch (...) { Record({ERROR_NOT_ENOUGH_MEMORY, L"Cannot launch a Manager operation."}); }
+    }
+    void Record(const ManagerResult& result) {
+        if (!result.error) ++ok_;
+        report_ += result.error ? L"[FAILED] " : L"[OK] ";
+        report_ += sources_[index_++].watchRoot + L"\r\n" + result.detail;
+        if (result.error) report_ += L"\r\nWindows error " + std::to_wstring(result.error);
+        report_ += L"\r\n\r\n";
+    }
+    afx_msg void OnTimer(UINT_PTR timer) {
+        if (timer != 1 || !running_) return;
+        if (pending_.valid()) {
+            if (pending_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
+            ManagerResult result;
+            try { result = pending_.get(); }
+            catch (...) { result = {ERROR_GEN_FAILURE, L"Cannot retrieve Manager result. Check this source."}; }
+            Record(result);
+        }
+        StartNext();
+    }
+    DECLARE_MESSAGE_MAP()
+    const std::vector<client_service::SourceStatus>& sources_;
+    ManagerAction action_;
+    std::future<ManagerResult> pending_;
+    std::wstring report_;
+    size_t index_ = 0, ok_ = 0;
+    bool running_ = false, finished_ = false;
+};
+BEGIN_MESSAGE_MAP(ManagerDialog, CDialogEx)
+    ON_WM_TIMER()
+END_MESSAGE_MAP()
+}
+
+static void AttachExisting(std::wstring_view identifiers, ManagerAction action) {
     RequireElevatedAdmin();
     ValidateControlImage(CurrentImage());
-    std::vector<client_service::SourceStatus> all,selected;
-    Check(client_service::RegisteredPaths(all),L"Cannot read existing services.");
-    std::wstring prompt=L"Enable FileSync Manager for these registered sources? The Manager service starts with Windows and tracks moves by NTFS file ID. This also migrates a stopped standalone Manager if present.\r\n";
-    do {
-        if(identifiers.size()<64||selected.size()>=client_service::MaxSources)
-            Check(ERROR_INVALID_PARAMETER,L"Invalid source selection.");
-        auto id=identifiers.substr(0,64);
-        auto it=std::find_if(all.begin(),all.end(),[&](const auto& r){return r.id==id;});
-        if(it==all.end())Check(ERROR_NOT_FOUND,L"Source is no longer registered.");
+    std::vector<client_service::SourceStatus> all, selected;
+    Check(client_service::RegisteredPaths(all, true), L"Cannot read existing services.");
+    // Consume one ID and a single optional separator. A pair of IDs has
+    // exactly 129 characters, with no trailing comma.
+    for (;;) {
+        if (identifiers.size() < 64 || selected.size() >= client_service::MaxSources)
+            Check(ERROR_INVALID_PARAMETER, L"Invalid source selection.");
+        const auto id = identifiers.substr(0, 64);
+        const auto it = std::find_if(all.begin(), all.end(), [&](const auto& r) { return r.id == id; });
+        if (it == all.end()) Check(ERROR_NOT_FOUND, L"Source is missing or selected twice. Select again.");
         selected.push_back(*it);
-        prompt+=L"\r\n"+it->watchRoot;
         all.erase(it);
-        if(identifiers.size()==64)break;
-        if(identifiers[64]!=L','||identifiers.size()<130)Check(ERROR_INVALID_PARAMETER,L"Invalid selection.");
-        identifiers.remove_prefix(65);
-    }while(true);
-    if(MessageBoxW(nullptr,prompt.c_str(),Title,MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)return;
-    unsigned ok=0;
-    std::wstring errors;
-    for(const auto& item:selected){
-        UpdateLock lock(30000);
-        std::wstring detail;
-        const auto error=filesync_manager::EnableForSource(item.id,detail);
-        if(!error)++ok;
-        else errors+=L"\r\n"+item.watchRoot+L"\r\n"+detail+L" ("+std::to_wstring(error)+L")\r\n";
+        identifiers.remove_prefix(64);
+        if (identifiers.empty()) break;
+        if (identifiers.front() != L',') Check(ERROR_INVALID_PARAMETER, L"Invalid selection.");
+        identifiers.remove_prefix(1);
     }
-    auto summary=L"NTFS tracking enabled for "+std::to_wstring(ok)+L" of "+std::to_wstring(selected.size())+
-        L" sources. Stopped Clients stay stopped. Use Start selected when ready.\r\n"+errors;
-    MessageBoxW(nullptr,summary.c_str(),Title,MB_OK|(errors.empty()?MB_ICONINFORMATION:MB_ICONWARNING));
+    ManagerDialog dialog(selected, action);
+    if (dialog.DoModal() == -1) Check(ERROR_GEN_FAILURE, L"Cannot create the Manager dialog.");
 }
 
-static void OfferExisting(const std::wstring& id){
-    const auto key=std::wstring(ServicesKey)+client_service::WorkerPrefix+id+L"\\SourceDisplay";
-    DWORD v=0,n=sizeof(v);
-    if(RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),L"ManagerById",RRF_RT_REG_DWORD,nullptr,&v,&n)==ERROR_SUCCESS&&v==1)return;
-    if(client_service::CheckWorkerStopped(id)==ERROR_SUCCESS &&
-        MessageBoxW(nullptr,L"Enable automatic NTFS folder tracking for this stopped Client? Its existing service and queue will be retained.",
-            Title,MB_YESNO|MB_ICONQUESTION)==IDYES)ManageSelected(nullptr,id);
+static void OfferExisting(const std::wstring& id) {
+    bool enabled = false;
+    if (ReadManagerRegistration(id, enabled) != ERROR_SUCCESS || enabled) return;
+    if (MessageBoxW(nullptr, L"Review automatic NTFS folder tracking for this registered Client now? "
+            L"You can also use Check Manager in Control for a read-only check.",
+            Title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+        const exe_copy::Handle helper(ManageSelected(nullptr, id, ManagerAction::Enable));
+    }
 }
 
 bool HandleSetupCommandLine(std::wstring_view arguments) {
-    if(arguments.rfind(filesync_manager::adoptArg,0)==0){
-        try{AttachExisting(arguments.substr(std::size(filesync_manager::adoptArg)-1));}
-        catch(const SetupError& error){ShowError(error);}
-        catch(...){ShowError({L"Cannot manage these sources.",ERROR_GEN_FAILURE});}
+    const bool checkOnly = arguments.rfind(filesync_manager::checkArg, 0) == 0;
+    if (checkOnly || arguments.rfind(filesync_manager::adoptArg, 0) == 0) {
+        const auto prefix = checkOnly ? std::size(filesync_manager::checkArg) : std::size(filesync_manager::adoptArg);
+        try { AttachExisting(arguments.substr(prefix - 1), checkOnly ? ManagerAction::CheckOnly : ManagerAction::Enable); }
+        catch (const SetupError& error) { ShowError(error); }
+        catch (...) { ShowError({L"Cannot manage these sources.", ERROR_GEN_FAILURE}); }
         return true;
     }
     if (arguments.rfind(EnrollmentArgument, 0) != 0) return false;
@@ -1938,8 +2125,8 @@ FolderLaunch EnrollCurrentFolder() {
             Check(ERROR_BUSY, L"Stop the old shared service safely before migrating sources.");
         const auto central=ControlImage();
         InstallControl(central, true);
-        if(!filesync_manager::IsControllerV2(central.wstring()))
-            Check(ERROR_REVISION_MISMATCH,L"Update the existing FileClientControl.exe in Program Files to the integrated Manager release. Keep all worker services.");
+        if (!filesync_manager::IsControllerV2(central.wstring()) || !filesync_manager::SupportsSourceCheck(central.wstring()))
+            Check(ERROR_REVISION_MISMATCH,L"Update FileClientControl.exe in Program Files to the release with Check Manager before adding a new source. Keep the existing Client services.");
         LaunchEnrollment(control, settings);
         if (needsSettings) {
             app->WriteProfileString(profile.section, L"ServerIp", settings.ip.c_str());

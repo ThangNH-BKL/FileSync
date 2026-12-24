@@ -33,7 +33,7 @@ DWORD Query(SERVICE_STATUS_PROCESS& status);
 DWORD Start();
 DWORD RequestExit(std::wstring_view password);
 DWORD ListSources(std::vector<SourceStatus>& sources);
-DWORD RegisteredPaths(std::vector<SourceStatus>& sources);
+DWORD RegisteredPaths(std::vector<SourceStatus>& sources, bool tolerateOtherErrors = false);
 // Refresh reads only administrator-owned published HKLM source keys.
 DWORD RefreshSources();
 DWORD RequestStop(std::wstring_view password, const std::vector<std::wstring>& ids);

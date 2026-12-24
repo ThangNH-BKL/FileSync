@@ -987,6 +987,15 @@ DWORD ChangeSelected(std::wstring_view password, const std::vector<std::wstring>
     }
     DWORD firstError = ERROR_SUCCESS;
     for (auto* worker : selection) {
+        // A different Control window may be draining this service. Don't
+        // turn its temporary stop into a manual stop or start it mid-commit.
+        // The maintenance helper rechecks SCM + the disabled marker too.
+        const auto gateName = L"Global\\FileSyncClient_Managing_" + worker->id;
+        exe_copy::Handle gate(OpenMutexW(SYNCHRONIZE, FALSE, gateName.c_str()));
+        if (gate || GetLastError() != ERROR_FILE_NOT_FOUND) {
+            if (firstError == ERROR_SUCCESS) firstError = ERROR_BUSY;
+            continue;
+        }
         auto& status = worker->status;
         DWORD result = ERROR_SUCCESS;
         if (start && status.dwCurrentState != SERVICE_RUNNING) result = StartWorker(worker->id, status);
@@ -1013,7 +1022,7 @@ DWORD RequestExit(std::wstring_view password) {
 
 // Use the local published inventory even if the service cannot currently
 // start. Never query a running worker over IPC while holding Enrollment.
-DWORD RegisteredPaths(std::vector<SourceStatus>& sources) {
+DWORD RegisteredPaths(std::vector<SourceStatus>& sources, bool tolerateOtherErrors) {
     sources.clear();
     std::vector<WorkerStatus> workers;
     if (const auto error = ListWorkers(workers)) return error;
@@ -1021,8 +1030,10 @@ DWORD RegisteredPaths(std::vector<SourceStatus>& sources) {
         SourceStatus row;
         row.id = worker.id;
         const auto key = ServicesKey + WorkerName(worker.id) + L"\\SourceDisplay";
-        if (const auto error = RegistryString(HKEY_LOCAL_MACHINE, key.c_str(), L"WatchRoot", row.watchRoot))
+        if (const auto error = RegistryString(HKEY_LOCAL_MACHINE, key.c_str(), L"WatchRoot", row.watchRoot)) {
+            if (tolerateOtherErrors) continue;
             return error;
+        }
         sources.push_back(std::move(row));
     }
     return ERROR_SUCCESS;

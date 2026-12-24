@@ -13,7 +13,7 @@ constexpr auto kDebounce = std::chrono::milliseconds(500);
 constexpr DWORD kReopenDelayMs = 1000;
 constexpr DWORD kNotifyFilter =
     FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
-    FILE_NOTIFY_CHANGE_SIZE     | FILE_NOTIFY_CHANGE_LAST_WRITE;
+    FILE_NOTIFY_CHANGE_SIZE     | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION;
 constexpr uint64_t kEpochFiletime = 116444736000000000ull;
 
 int64_t FiletimeToUnixNs(ULARGE_INTEGER u) {

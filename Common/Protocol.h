@@ -7,6 +7,7 @@
 //
 // Bảng byte-level của mỗi payload được ghi trong Protocol.cpp (phần marshal).
 
+#include "SourceFileTimes.h"
 #include <cstdint>
 #include <cstddef>
 #include <string>
@@ -127,6 +128,9 @@ static_assert(sizeof(FrameHeader) == kHeaderSize, "FrameHeader phải đúng 20 
 // ============================================================================
 // Cấu trúc logic payload
 // ============================================================================
+// hostname is advisory only. The existing named-exclusion capability stays
+// intact for older peers. A Windows computer name cannot contain '|'.
+inline constexpr char kTimeOffer[]="|FT1|";
 struct HelloMsg {
     std::string hostname;
     std::string ip;
@@ -142,6 +146,7 @@ struct HelloAckMsg {
     std::string extensionSpec = "*";
     std::string folderSpec; // optional HELLO_ACK tail, present only when enabled
     std::string excludedFolders, excludedFiles; // sent only to capable clients
+    bool sourceTimes=false;
 };
 
 struct TreeEntry {
@@ -193,6 +198,7 @@ struct FileDoneMsg {
     std::string relPath;
     uint64_t    finalSize;
     uint8_t     sha256[32];            // binary
+    SourceFileTimes times{};
 };
 
 struct ErrorMsg {
@@ -232,6 +238,8 @@ bool Unmarshal(const uint8_t* p, uint32_t n, SyncRequestBlocksMsg& out);
 bool Marshal(const FileChunkMsg&, std::vector<uint8_t>& out);
 bool Unmarshal(const uint8_t* p, uint32_t n, FileChunkMsg& out);
 
+bool MarshalCompletion(const FileDoneMsg&,bool,std::vector<uint8_t>&);
+bool ReadCompletion(const std::vector<uint8_t>&,bool,FileDoneMsg&);
 bool Marshal(const FileDoneMsg&, std::vector<uint8_t>& out);
 bool Unmarshal(const uint8_t* p, uint32_t n, FileDoneMsg& out);
 

@@ -42,6 +42,9 @@ public:
         if(_wcsicmp(actual.c_str(),expected.c_str())!=0)return false;
         path_=std::move(actual);return true;
     }
+    SourceFileTimes Times()const{
+        return {SourceFileTimes::Value(info_.ftCreationTime),SourceFileTimes::Value(info_.ftLastWriteTime)};
+    }
     uint64_t Size()const{return (uint64_t(info_.nFileSizeHigh)<<32)|info_.nFileSizeLow;}
     // Additional invalidation signal for a shared source. A matching change
     // time never replaces a content hash or a fresh file identity check.
@@ -88,7 +91,7 @@ public:
             DWORD n=static_cast<DWORD>((std::min)(left,uint64_t(buf.size()))),got=0;
             if(!ReadFile(h_,buf.data(),n,&got,nullptr)||got!=n||!sha.Update(buf.data(),got))return r;
             left-=got;}
-        r.available=sha.Final(r.sha.data())&&StillAtPath();return r;
+        r.times=Times();r.available=sha.Final(r.sha.data())&&StillAtPath()&&r.times.Valid();return r;
     }
     // Optional cache proof: only local NTFS with a currently valid per-file USN.
     // Cache is NOT a disk integrity scrub. Disabled by default pending Windows qualification.

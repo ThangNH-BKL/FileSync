@@ -1,4 +1,5 @@
 #pragma once
+#include "SourceFileTimes.h"
 // FileIo.h — Đọc/ghi file theo block 64KB, share mode READ|WRITE|DELETE, retry 3x1s.
 // RAII cho HANDLE. Không nạp cả file vào RAM.
 
@@ -51,6 +52,12 @@ public:
     bool Flush();
 
     // Lấy mtime (unix ns). false nếu lỗi.
+    bool GetSourceTimes(SourceFileTimes& out) const {
+        FILETIME c{},w{};
+        if(!IsOpen()||!GetFileTime(h_,&c,nullptr,&w))return false;
+        out={SourceFileTimes::Value(c),SourceFileTimes::Value(w)};
+        return out.Valid();
+    }
     bool GetMtimeNs(int64_t& outNs);
 
     // ---- Static helpers ----

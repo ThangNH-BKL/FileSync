@@ -33,12 +33,15 @@
 #define IDC_SERVICE_COPY_EXE             1029
 #define IDC_SERVICE_COPY_FOLDERS         1030
 #define IDC_SERVICE_MANAGER              1031
+#define IDC_SERVICE_CHECK_MANAGER        1032
+#define IDD_MANAGER_REPORT               134
+#define IDC_MANAGER_DETAILS              1033
 
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
-#define _APS_NEXT_RESOURCE_VALUE        134
+#define _APS_NEXT_RESOURCE_VALUE        135
 #define _APS_NEXT_COMMAND_VALUE         32771
-#define _APS_NEXT_CONTROL_VALUE         1032
+#define _APS_NEXT_CONTROL_VALUE         1034
 #define _APS_NEXT_SYMED_VALUE           101
 #endif
 #endif

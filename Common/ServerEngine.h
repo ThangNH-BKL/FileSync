@@ -11,6 +11,7 @@
 #include "HostKeyPolicy.h"
 #include "LatestOnlyRelayPolicy.h"
 #include "VerificationBenchmark.h"
+#include "OfflineInventory.h"
 #include "ExeCopyPolicy.h"
 #include <windows.h>
 #include <winsock2.h>
@@ -40,6 +41,7 @@ public:
         std::string  extFilterSpec;   // "*.txt,*.log" hoặc "*"
         SchedConfig  sched;
         size_t       maxClients = 512;
+        std::shared_ptr<inventory::Coordinator> inventory;
         unsigned     maxActiveTransfers = 12;
         // Explicit dialog values take precedence over legacy environment overrides.
         // False for non-UI/legacy callers, which retain FILESYNC_* compatibility.
@@ -94,7 +96,7 @@ private:
     SOCKET                        listenSock_ = INVALID_SOCKET;
     std::thread                   acceptThread_;
     std::thread                   flowMonitorThread_;
-    std::thread                   retentionThread_;
+    std::thread                   retentionThread_,inventoryThread_;
     std::atomic<bool>             stop_{false};
     std::atomic<bool>             running_{false};
 

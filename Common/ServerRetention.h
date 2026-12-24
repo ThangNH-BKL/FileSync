@@ -78,11 +78,12 @@ struct FindGuard {
     HANDLE h=INVALID_HANDLE_VALUE;
     ~FindGuard(){if(h!=INVALID_HANDLE_VALUE) ::FindClose(h);}
 };
+using InventorySummary=std::function<void(const std::wstring&,HANDLE,uint64_t)>;
 class Sweeper {
 public:
     Sweeper(const std::wstring& root,const std::atomic<bool>& stop,Logger* log,
-            BeforeDelete beforeDelete={})
-        : root_(root),stop_(stop),log_(log),beforeDelete_(std::move(beforeDelete)) {
+            BeforeDelete beforeDelete={}, BeforeDelete afterDelete={}, InventorySummary summary={})
+        : root_(root),stop_(stop),log_(log),beforeDelete_(std::move(beforeDelete)),afterDelete_(std::move(afterDelete)),summary_(std::move(summary)) {
         while(root_.filename().empty() && root_.has_parent_path() && root_!=root_.root_path())
             root_=root_.parent_path();
     }
@@ -159,12 +160,23 @@ private:
                 pins.push_back(std::move(pin));
             }
             if(safe && !pins.empty() && server_layout_binding::HasOrdinaryPathSpelling(dir.wstring(),root_.wstring()))
+            {
+                // Only pass on complete, unambiguous receipt-backed counts.
+                // Do not open any additional file or alter deletion decisions.
+                const auto before=stats_;
+                simple_=bool(summary_);managed_=0;
                 Walk(dir,ip,0,dir.wstring());
+                if(simple_&&!stop_.load()&&before.failed==stats_.failed&&before.skipped==stats_.skipped&&
+                   before.busy==stats_.busy&&managed_>=stats_.deleted-before.deleted){
+                    try{summary_(dir.wstring(),pins.back().get(),managed_-(stats_.deleted-before.deleted));}
+                    catch(...){}
+                }
+            }
             else ++stats_.skipped;
         }
     }
     void Walk(const std::filesystem::path& dir,const std::string& ip,unsigned depth,const std::wstring& sourceRoot) {
-        if(stop_.load() || depth>256) return;
+        if(stop_.load() || depth>256){simple_=false;return;}
         WIN32_FIND_DATAW fd{};
         FindGuard find{::FindFirstFileW((dir/L"*").wstring().c_str(),&fd)};
         if(find.h==INVALID_HANDLE_VALUE) {
@@ -186,14 +198,24 @@ private:
                 if(pin) Walk(path,ip,depth+1,sourceRoot); else ++stats_.skipped;
                 continue;
             }
-            if(IsClientDeletedFileName(name) || !CandidateAttributes(fd.dwFileAttributes) ||
-               !Eligible(path.wstring(),Ticks(fd.ftCreationTime),Ticks(fd.ftLastWriteTime),now_)) continue;
+            if(IsClientDeletedFileName(name))continue;
+            if(!CandidateAttributes(fd.dwFileAttributes)){simple_=false;continue;}
+            auto status=ReceiptStatus::Error;
+            const bool eligible=Eligible(path.wstring(),Ticks(fd.ftCreationTime),Ticks(fd.ftLastWriteTime),now_,&status);
+            if(simple_){
+                if(status!=ReceiptStatus::Present||name.find(L" (")!=std::wstring::npos)simple_=false;
+                else ++managed_;
+            }
+            if(!eligible)continue;
             std::uint64_t bytes=0;
             switch(DeleteExpired(path,ip,now_,stop_,bytes,[&]{
                 return !beforeDelete_ || beforeDelete_(sourceRoot,path.wstring());
             })) {
             case DeleteResult::Deleted:
-                ++stats_.deleted;stats_.bytes+=bytes;break;
+                ++stats_.deleted;stats_.bytes+=bytes;
+                // Notification only, after the exclusive delete gate has been released.
+                if(afterDelete_)try{afterDelete_(sourceRoot,path.wstring());}catch(...){}
+                break;
             case DeleteResult::Busy: ++stats_.busy;break;
             case DeleteResult::Failed:
                 if(++stats_.failed<=5 && log_)
@@ -208,7 +230,10 @@ private:
     std::filesystem::path root_;
     const std::atomic<bool>& stop_;
     Logger* log_;
-    BeforeDelete beforeDelete_;
+    BeforeDelete beforeDelete_,afterDelete_;
+    InventorySummary summary_;
+    bool simple_=false;
+    uint64_t managed_=0;
     SweepStats stats_{};
     std::uint64_t now_=0;
 };

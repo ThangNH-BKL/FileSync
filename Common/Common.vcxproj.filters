@@ -90,6 +90,10 @@
     <ClInclude Include="ServerDataLayout.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="BindingDirectoryProbe.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ServerLayoutBinding.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="SourceMoves.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="DistinctProgress.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="OfflineInventory.h"><Filter>Header</Filter></ClInclude>
+    <ClInclude Include="OfflineInventory.inl"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="SourceHostIdentity.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="ServerRootSuggestion.h"><Filter>Header</Filter></ClInclude>
     <ClInclude Include="LsmClientKey.h"><Filter>Header</Filter></ClInclude>

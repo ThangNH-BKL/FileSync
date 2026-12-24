@@ -83,7 +83,7 @@ bool Marshal(const HelloAckMsg& m, std::vector<uint8_t>& out) {
     if (m.skipLogFiles > 1) return false;
     WU8(out, m.ok);
     WI64(out, m.serverTimeMs);
-    WU8(out, uint8_t(m.skipLogFiles | (m.sourceTimes?0x40:0)));
+    WU8(out, uint8_t(m.skipLogFiles | (m.sourceTimes?0x40:0) | (m.sourceLocation?0x20:0)));
     if (!WStr(out,m.extensionSpec,4096)) return false;
     const bool exclusions = !m.excludedFolders.empty() || !m.excludedFiles.empty();
     if (!exclusions && m.folderSpec.empty()) return true;
@@ -97,7 +97,8 @@ bool Unmarshal(const uint8_t* p, uint32_t n, HelloAckMsg& out) {
     out.serverTimeMs = r.I64();
     const auto policies=r.U8();
     out.sourceTimes=(policies&0x40)!=0;
-    out.skipLogFiles = uint8_t(policies&~0x40);
+    out.sourceLocation=(policies&0x20)!=0;
+    out.skipLogFiles = uint8_t(policies&~0x60);
     out.extensionSpec = r.Str(4096);
     out.folderSpec.clear();
     out.excludedFolders.clear();

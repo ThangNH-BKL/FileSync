@@ -70,11 +70,18 @@
 #define IDC_CHECK_CLIENTS_ALL           1075
 #define IDC_BTN_CLIENTS_EXPORT          1076
 
+#define IDD_PATH_HISTORY 131
+#define IDC_PATH_HISTORY 1082
+#define IDC_PATH_OLDER 1083
+#define IDC_PATH_NEWER 1084
+#define IDC_PATH_DETAILS 1085
+#define IDC_REPEAT_IP                   1081
+#define IDC_REBUILD_PROCESSED           1086
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
-#define _APS_NEXT_RESOURCE_VALUE        131
+#define _APS_NEXT_RESOURCE_VALUE        132
 #define _APS_NEXT_COMMAND_VALUE         32771
-#define _APS_NEXT_CONTROL_VALUE         1081
+#define _APS_NEXT_CONTROL_VALUE         1087
 #define _APS_NEXT_SYMED_VALUE           101
 #endif
 #endif

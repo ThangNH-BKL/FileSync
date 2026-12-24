@@ -28,6 +28,8 @@ public:
         client_health::Snapshot health{}; // last observation retained only in UI memory
         uint64_t offlineSince = 0; // UTC epoch seconds; zero when time is unknown
         bool centralManaged = false;
+        std::string relocatedRoot{};
+        HostFileProgress lastOffline{}; // Display fallback only during a failed reconnect.
     };
 
     struct OfflineHistory {
@@ -95,6 +97,10 @@ public:
                 entry.syncState = entry.online ? MergeHostSync(entry.syncState,item.syncState) : item.syncState;
                 // Duplicate sessions for a single identity may overlap during reconnect.
                 // Do not sum overlapping inventories or mix different session counters.
+                if ((!item.watchRoot.empty() && item.watchRoot!=entry.watchRoot) ||
+                    (!item.relocatedRoot.empty() && entry.relocatedRoot!=item.relocatedRoot))
+                    entry.lastOffline={};
+                if(!item.relocatedRoot.empty())entry.relocatedRoot=item.relocatedRoot;
                 entry.files = entry.online ? HostFileProgress{} : item.files;
                 entry.queue = entry.online ? QueueInfo{} : item.queue;
                 entry.health = entry.online ? client_health::Snapshot{} : item.health;
@@ -109,7 +115,7 @@ public:
                 changed.push_back(entries_.size()); // clear stale history for this authenticated key
                 positions_.emplace(key, entries_.size());
                 entries_.push_back({item.hostKey, item.ip, item.watchRoot, true, item.syncState,
-                    item.files, item.queue, item.health, 0, item.centralManaged});
+                    item.files, item.queue, item.health, 0, item.centralManaged,item.relocatedRoot});
             }
         }
         for (const auto& disconnect : disconnects) {
@@ -120,7 +126,18 @@ public:
             auto& entry = entries_[found->second];
             if (entry.online || entry.offlineSince > disconnect.wallSeconds) continue;
             entry.offlineSince = disconnect.wallSeconds;
-            entry.files = client.files;
+            // A session may end before TREE_END or any candidate has arrived.
+            // Never replace a confirmed empty inventory with old counts.
+            const bool noInventory=!client.files.known || (client.files.partial && !client.files.total);
+            const bool samePath=(client.watchRoot.empty() || entry.watchRoot==client.watchRoot) &&
+                (client.relocatedRoot.empty() || client.relocatedRoot==entry.relocatedRoot);
+            if(!client.relocatedRoot.empty())entry.relocatedRoot=client.relocatedRoot;
+            entry.files=client.files;
+            if(noInventory && samePath && entry.lastOffline.known){
+                entry.files=entry.lastOffline;
+                entry.files.partial=true;
+            }
+            entry.lastOffline=entry.files;
             entry.health = client.health;
             entry.centralManaged = client.centralManaged;
             if (!client.watchRoot.empty()) entry.watchRoot = client.watchRoot;
@@ -142,6 +159,41 @@ public:
         for(std::size_t i=0;i<entries_.size();++i)
             positions_.emplace(Identity(entries_[i]),i);
     }
+    // Only the dashboard uses this order. A group inherits its highest priority.
+    // Resolve pause once per identity, never under a sorting comparator.
+    template<class IsPaused> void SortGroupedForDisplay(IsPaused paused) {
+        struct Rank { int priority=5; size_t first=0; };
+        std::unordered_map<std::string,Rank> groups;
+        std::vector<int> states;
+        std::vector<size_t> order;
+        for (size_t i=0; i<entries_.size(); ++i) {
+            const auto& e=entries_[i];
+            const auto state=HostRowStatus(e.online,paused(e.hostKey),e.syncState);
+            const int priority=state==HostRowState::Syncing?0:state==HostRowState::Error?1:
+                state==HostRowState::Paused?2:state==HostRowState::Done?3:4;
+            auto& group=groups.try_emplace(e.ip,Rank{5,i}).first->second;
+            group.priority=(std::min)(group.priority,priority);
+            states.push_back(priority);
+            order.push_back(i);
+        }
+        const auto less=[&](size_t a,size_t b) {
+            const auto& x=groups.at(entries_[a].ip);
+            const auto& y=groups.at(entries_[b].ip);
+            if(x.priority!=y.priority) return x.priority<y.priority;
+            if(x.first!=y.first) return x.first<y.first;
+            // Within an active IP, keep its disconnected sources just below SYNCING.
+            auto rank=[&](int n){return x.priority==0 && n==4 ? 1 : n*2;};
+            return rank(states[a])<rank(states[b]);
+        };
+        if(std::is_sorted(order.begin(),order.end(),less)) return;
+        std::stable_sort(order.begin(),order.end(),less);
+        std::vector<Entry> sorted;
+        sorted.reserve(entries_.size());
+        for(auto i:order) sorted.push_back(std::move(entries_[i]));
+        entries_.swap(sorted);
+        positions_.clear();
+        for(size_t i=0;i<entries_.size();++i) positions_.emplace(Identity(entries_[i]),i);
+    }
     static std::string Identity(const Entry& e) { return Key(e.hostKey,e.ip); }
     int RowOf(const std::string& identity) const {
         const auto it=positions_.find(identity);
@@ -152,7 +204,7 @@ public:
 
     void RememberOffline(const std::string& hostKey,const std::string& ip,
                          const std::string& watchRoot, const OfflineHistory& history,
-                         bool centralManaged = false) {
+                         bool centralManaged = false,const std::string& relocated = {}) {
         if(hostKey.empty() || ip.empty()) return;
         const auto key=Key(hostKey,ip);
         if(positions_.count(key)) return;
@@ -160,8 +212,9 @@ public:
         entries_.push_back({hostKey,ip,watchRoot,false});
         auto& entry = entries_.back();
         entry.offlineSince = history.since;
-        entry.files = history.files;
+        entry.files = entry.lastOffline = history.files;
         entry.centralManaged = centralManaged;
+        entry.relocatedRoot = relocated;
     }
     void RememberOffline(const std::string& hostKey,const std::string& ip,
                          const std::string& watchRoot) {

@@ -30,6 +30,10 @@ class VerificationLane {
     }
 public:
     explicit VerificationLane(unsigned limit):limit_((std::max)(1u,limit)){}
+    bool Busy(){
+        std::lock_guard<std::mutex> guard(mutex_);
+        return !owners_.empty() || !fifo_.empty();
+    }
     void SetLimit(unsigned n){
         std::lock_guard<std::mutex> guard(mutex_);
         limit_=(std::max)(1u,n);

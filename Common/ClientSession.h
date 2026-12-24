@@ -13,6 +13,7 @@
 #include "FileVersionStore.h"
 #include "GlobalTransferControl.h"
 #include "DiskSnapshotSpool.h"
+#include "DistinctProgress.h"
 #include "PerfDiagnostics.h"
 #include "FastUnchangedPolicy.h"
 #include "VerificationBenchmark.h"
@@ -23,6 +24,7 @@
 #include "Crypto.h"
 #include "ExeCopyPolicy.h"
 #include <shared_mutex>
+#include <functional>
 #include <array>
 #include <windows.h>
 #include <winsock2.h>
@@ -62,6 +64,7 @@ public:
         std::shared_ptr<fast_unchanged::VerifiedIndex> verifiedIndex;
         bool fastUnchangedEnabled=true;
         bool comparisonLogEnabled=false;
+        std::function<void(const std::string&,bool)> inventoryConnection;
     };
 
     ClientSession(Params params, IUiCallbacks* ui, Logger* log);
@@ -89,7 +92,7 @@ public:
             health.rxAgeSeconds=sessionActivity_.RxAge(now)/1000;
         }
         return {hostKey_, peerIp_, clientWatchRoot_, publishedSyncState_,
-                HostFileProgress::From(publishedProgress_, publishedFileInventoryComplete_),publishedQueue_,health,centralManaged_};
+                publishedFiles_,publishedQueue_,health,centralManaged_,relocatedRoot_};
     }
     // Thread-safe snapshot; never expose the session-owned transfer queue to MFC.
     TransferProgress GetProgress() const {
@@ -185,6 +188,7 @@ private:
     mutable std::mutex metaMu_;
     std::string        hostKey_;
     source_host::SessionLease sourceLease_;
+    std::string        relocatedRoot_;
     std::string        clientWatchRoot_; // From authenticated HELLO, never used for server paths
     bool               centralManaged_ = false; // protected by metaMu_
     std::string        peerIp_;
@@ -267,6 +271,10 @@ private:
     void ReleaseTransferSlot();
     // Only session thread mutates these; UI reads the published copy under lock.
     TransferProgress                             progressCounters_;
+    DistinctProgress distinct_;
+    HostFileProgress publishedFiles_{0,0,true,true,0};
+    uint64_t activeTicket_=0,batchTicket_=0;
+    bool countWarning_=false;
     mutable std::mutex                           progressMu_;
     TransferProgress                             publishedProgress_;
     QueueInfo publishedQueue_{};

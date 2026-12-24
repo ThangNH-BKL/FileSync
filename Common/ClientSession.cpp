@@ -16,6 +16,7 @@
 #include "FileVersionStore.h"
 #include "StageFlushPolicy.h"
 #include "ServerLayoutBinding.h"
+#include "SourceMoves.h"
 #include "LogFolderPolicy.h"
 #include "ServerRetention.h"
 #include "FastUnchangedFile.h"
@@ -251,6 +252,7 @@ void ClientSession::CloseSession() {
     CancelSession();
     ResetClientReport();
     snapshotSpool_.Close(true);
+    distinct_.Close();
     ReleaseSnapshotSpoolBudget();
     {std::lock_guard<std::mutex> socketGuard(socketMu_);
     if (params_.sock != INVALID_SOCKET) {
@@ -268,6 +270,9 @@ void ClientSession::CloseSession() {
     }
     ReleaseTransferSlot();
     if(params_.transferControl){params_.transferControl->Cancel(this);params_.transferControl->CancelVerification(this);params_.transferControl->CancelProbe(this);}
+    if(params_.inventoryConnection && !hostKey_.empty()){
+        try{params_.inventoryConnection(hostKey_,false);}catch(...){}
+    }
     sourceLease_.Release(); // only after all stage/report handles are closed
     if (!dead_.exchange(true) && ui_) {
         try {
@@ -542,6 +547,9 @@ bool ClientSession::DoHandshake() {
         clientRoot_ = std::move(physicalRoot);
         metadataRoot_ = std::move(metadataRoot);
     }
+    if(params_.inventoryConnection){
+        try{params_.inventoryConnection(key,true);}catch(...){}
+    }
     LogSession(LogLevel::Info,"LAYOUT accepted HostKey="+key+
         " dest="+compact_log::Quote(WideToUtf8(clientRoot_)));
     if (params_.latestOnlyRelay) LogSession(LogLevel::Info, "SYNC: keep latest only for relay IP");
@@ -566,6 +574,7 @@ bool ClientSession::DoHandshake() {
         SendError(ErrorCode::Io,"cannot create disk inventory spool");
         return false;
     }
+    distinct_.Open(spoolDir/spoolName);
     // .fsync_state is private from the first snapshot.
     const std::wstring privateDir=(root/L".fsync_state").wstring();
     DWORD attrs=GetFileAttributesW(privateDir.c_str());
@@ -576,6 +585,7 @@ bool ClientSession::DoHandshake() {
     ack.ok = 1;
     sourceTimes_=hello.hostname.rfind(kTimeOffer,0)==0;
     ack.sourceTimes=sourceTimes_;
+    ack.sourceLocation=hello.hostname.rfind(kLocationOffer,0)==0;
     if(!sourceTimes_)LogSession(LogLevel::Warn,"Legacy Client: no original timestamps supplied");
     ack.skipLogFiles = params_.filter.SkipLog() ? 1 : 0;
     ack.extensionSpec=params_.filter.Spec();
@@ -590,6 +600,22 @@ bool ClientSession::DoHandshake() {
     if (!fc.SendFrame(MsgType::HELLO_ACK, out.data(), (uint32_t)out.size(),
                       5000, stop_, err)) return false;
 
+    if(ack.sourceLocation){
+        if(!fc.RecvFrame(type,payload,10000,stop_,err,4096)||type!=MsgType::SOURCE_LOCATION)return false;
+        const std::string actual(payload.begin(),payload.end());
+        std::string display,change;
+        if(!moves::Valid(actual)){
+            LogSession(LogLevel::Warn,"Invalid source location ignored");
+        }else{
+            if(!moves::Observe(params_.serverRootUtf16,key,clientWatchRoot_,actual,display,change)){
+                LogSession(LogLevel::Warn,"Cannot persist source path history");
+                if(actual!=clientWatchRoot_)display=actual;
+            }
+            if(!change.empty())LogSession(LogLevel::Info,change);
+            std::lock_guard<std::mutex> guard(metaMu_);
+            relocatedRoot_=std::move(display);
+        }
+    }
     {std::lock_guard<std::mutex> lock(progressMu_);publishedHealth_.connected=true;publishedHealth_.connectedMs=client_health::NowMs();}
     // Healthy reconnection is not a file change; avoid an INFO log on each
     // reconnect when every file is already identical.
@@ -757,8 +783,13 @@ void ClientSession::PublishProgress() {
     {
         std::lock_guard<std::mutex> guard(progressMu_);
         publishedProgress_ = progressCounters_;
+        publishedFiles_ = distinct_.Snapshot(inventoryComplete);
         publishedSyncState_ = state;
         publishedFileInventoryComplete_ = inventoryComplete;
+    }
+    if(!distinct_.Healthy()&&!countWarning_){
+        countWarning_=true;
+        LogSession(LogLevel::Warn,"Unique file counts unavailable. Sync continues; next full inventory rebuilds counters.");
     }
     ReportComparison(state, false, inventoryComplete);
     if(state!=HostSyncState::Done)clearedNote_=false;
@@ -821,6 +852,7 @@ void ClientSession::HandleTreeSnapshot(const std::vector<uint8_t>& payload) {
             CancelSession();
             return;
         }
+        distinct_.Discover(e.relPath,e.instanceId);
         ++snapshotSpoolRemaining_;
         if(perf::Enabled()) ++perfInventoryFiles_;
     }
@@ -880,6 +912,7 @@ bool ClientSession::LoadSnapshotBatch() {
     if(params_.transferControl)params_.transferControl->CancelVerification(this);
     metadataUs_+=perf::Us(metadataStart,perf::Clock::now());
     if(!verifyBatch_.empty()){
+        batchTicket_=distinct_.Ticket();
         std::vector<uint8_t> payload;std::string error;FrameCodec fc(params_.sock,&sessionActivity_);
         if(!Marshal(verifyBatch_,payload)||payload.size()>kMaxRequestBytes||
            !fc.SendFrame(MsgType::VERIFY_BATCH_REQUEST,payload.data(),static_cast<uint32_t>(payload.size()),10000,stop_,error)){
@@ -983,6 +1016,8 @@ void ClientSession::TryFinishVerification(){
         LogSession(LogLevel::Warn,"VERIFY_BATCH ACK failed: "+error);CancelSession();return;
     }
     // Snapshot accounting only; no FILE_COMMITTED or Client event WAL ACK is fabricated.
+    for(size_t i=0;i<ack.size();++i)if(ack[i])
+        distinct_.VerifiedAt(verifyBatch_[i].relPath,verifyBatch_[i].instanceId,batchTicket_,false);
     progressCounters_.completed+=matched;progressCounters_.unchanged+=matched;
     fastVerified_+=matched;fastCacheHits_+=cacheHits;fastFallback_+=fallback;++fastBatches_;
     const auto batchUs=perf::Us(verifyStarted_,perf::Clock::now());fastWallUs_+=batchUs;
@@ -1073,10 +1108,19 @@ void ClientSession::HandleFileEvent(const std::vector<uint8_t>& payload) {
             CancelSession();
             return;
         }
+        distinct_.Erase(ev.relPath,ev.instanceId);
         clientDeletions_.push_back(std::move(ev));
         PublishProgress();
         TryStartNextFile();
         return;
+    }
+    // Invalidate immediately, even for events held by the scheduler.
+    // Index and transfer queue are intentionally independent.
+    const auto retired=deletedGenerations_.find(targetRel);
+    if(IsValidFileInstanceId(ev.instanceId) &&
+       (retired==deletedGenerations_.end()||retired->second!=ev.instanceId)){
+        if(ev.action==FileAction::Renamed)distinct_.Erase(ev.relPath,ev.instanceId);
+        distinct_.Dirty(targetRel,ev.instanceId);
     }
     // The Tree View will be updated only after FILE_DONE is verified/committed.
     if (!inWindow_.load()) {
@@ -1144,21 +1188,14 @@ bool ClientSession::ProcessClientDeletion() {
             NotifyTreeUpdate(WideToUtf8(archived.substr(clientRoot_.size()+1)));
         }
     }
-    const auto prior = deletedGenerations_.find(event.relPath);
-    const bool previouslyReported = prior != deletedGenerations_.end() &&
-        prior->second == event.instanceId;
     deletedGenerations_[event.relPath] = event.instanceId;
     const auto queued = fileInstances_.find(event.relPath);
     if (queued != fileInstances_.end() && queued->second == event.instanceId) {
         if (transferQueue_.HasPending(event.relPath))
             LogSourceSkipped(event.relPath, 0, 0);
-        else if (!previouslyReported)
-            LogSession(LogLevel::Info, "SOURCE_DELETE_OBSERVED " + compact_log::Quote(event.relPath));
         transferQueue_.RemovePending(event.relPath);
         fileInstances_.erase(queued);
         retryDelays_.Succeeded(event.relPath);
-    } else if (!previouslyReported) {
-        LogSession(LogLevel::Info, "SOURCE_DELETE_OBSERVED " + compact_log::Quote(event.relPath));
     }
     FrameCodec codec(params_.sock, &sessionActivity_);
     std::vector<uint8_t> message;
@@ -1247,6 +1284,7 @@ void ClientSession::TryStartNextFile() {
     activeTransferSlot_=true;
     SequentialTransferQueue::File candidate;
     if (!transferQueue_.BeginNext(candidate)) { ReleaseTransferSlot(); return; }
+    activeTicket_=distinct_.Ticket();
     preferNormalAfterInventory_=false;if(normalSinceInventory_<64)++normalSinceInventory_;
     if(perf::Enabled()) {perfActiveStart_=perf::Clock::now();perfActive_=true;}
     PublishProgress(); // Pending -> Active. Completion is NOT counted here.
@@ -1334,6 +1372,7 @@ void ClientSession::HandleFileDeferred(const std::vector<uint8_t>& payload) {
             transferQueue_.RemovePending(msg.relPath);
             fileInstances_.erase(queued);
         }
+        distinct_.Erase(msg.relPath,v5AdvertisedInstanceId_,activeTicket_);
         deletedGenerations_[msg.relPath] = v5AdvertisedInstanceId_;
         retryDelays_.Succeeded(msg.relPath);
         ReleaseTransferSlot();
@@ -1394,6 +1433,7 @@ bool ClientSession::SendCommitted(const FileDoneMsg& committed, bool changed) {
     retryDelays_.Succeeded(committed.relPath);
     // A re-queued change to this path must retain its new instance identity.
     if(!transferQueue_.HasPending(committed.relPath)) fileInstances_.erase(committed.relPath);
+    distinct_.VerifiedAt(committed.relPath,v5AdvertisedInstanceId_,activeTicket_,changed);
     ++progressCounters_.completed;
     if (changed) ++progressCounters_.updated;
     else ++progressCounters_.unchanged;
@@ -2001,6 +2041,7 @@ bool ClientSession::SendRetentionSkip(const std::string& path,const std::string&
         static_cast<uint32_t>(payload.size()),10000,stop_,error))return false;
     if(!transferQueue_.Commit(path))return false;
     ReleaseTransferSlot();perfActive_=false;retryDelays_.Succeeded(path);
+    distinct_.PolicySkip(path,id,activeTicket_);
     if(!transferQueue_.HasPending(path))fileInstances_.erase(path);
     ++progressCounters_.skipped;
     // Rate-limit per-file logging on reconnect with millions of old files.

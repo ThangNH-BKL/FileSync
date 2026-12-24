@@ -67,6 +67,7 @@ struct ClientConnectionInfo {
     QueueInfo queue{};
     client_health::Snapshot health{};
     bool centralManaged = false;
+    std::string relocatedRoot{}; // display-only; watchRoot remains the durable mapping
 };
 struct ClientDisconnectInfo {
     ClientConnectionInfo client;

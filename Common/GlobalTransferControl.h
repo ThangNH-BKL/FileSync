@@ -113,7 +113,10 @@ public:
     unsigned Limit() const {return limit_;}
     uint64_t BytesPerSecond() const {std::lock_guard<std::mutex> g(mu_);return rate_;}
     bool Adaptive() const {return adaptive_;}
+    bool VerificationBusy(){return diskReads_.Busy() || probes_.Busy();}
+    bool SlowFlushRecently()const{return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()<slowUntil_.load(std::memory_order_relaxed);}
     void ObserveStageFlush(uint64_t elapsedUs) {
+        if(elapsedUs>=40000)slowUntil_.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()+2000,std::memory_order_relaxed);
         diskPolicy_.ObserveFlush(elapsedUs);
         stageFlushUs_.fetch_add(elapsedUs,std::memory_order_relaxed);
         stageFlushCount_.fetch_add(1,std::memory_order_relaxed);
@@ -179,6 +182,7 @@ private:
     double credit_;
     bool adaptive_=false;
     AdaptiveServerPolicy policy_;
+    std::atomic<int64_t> slowUntil_{0};
     std::atomic<uint64_t> stageFlushUs_{0},stageFlushCount_{0};
     std::atomic<uint64_t> pacedBytes_{0},pacedWaitUs_{0};
 };

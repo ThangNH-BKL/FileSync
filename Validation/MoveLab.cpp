@@ -1,5 +1,6 @@
 #include "Fixtures.h"
 #include "SourceRootGuard.h"
+#include "SourceMoves.h"
 #include "../FileSyncManager/VolumeLookup.h"
 #include "ReportTransport.h"
 
@@ -164,6 +165,8 @@ int main(){
             std::printf("PASS recovered %llu pending records under original WAL before successful authentication\n",static_cast<unsigned long long>(replay.GetQueueStatus().wal));
             replay.Stop();Require(replay.LastDurableStopHealthy(),"replay stop");
         }
+        std::string binding;
+        const auto firstMove=WideToUtf8(ca.watchRootUtf16);
         std::atomic<int> ready{0};ca.publishReady=[&]{++ready;return true;};
         {
             ClientEngine moved(ca,&ui);Require(moved.Start(),"restart relocated worker");
@@ -175,6 +178,8 @@ int main(){
             },"pending WAL data missing or not acknowledged");
             Require(ready==1 && Dirs(ca.queueDirectory)==wal,"ready or WAL key changed");
             Require(!fs::exists(dest/".FileSyncIdentity") && !fs::exists(dest/"wrong.txt")&&!fs::exists(dest/"B"/"report.txt"),"wrong root");
+            for(const auto& info:server.ClientListDetails())if(info.relocatedRoot==firstMove)binding=info.hostKey;
+            Require(!binding.empty()&&moves::Latest(dst.wstring(),binding)==firstMove,"missing new path");
             moved.Stop();Require(moved.LastDurableStopHealthy(),"relocated WAL");
         }
         put(q/"second.txt","still alive");
@@ -190,10 +195,25 @@ int main(){
             put(newRoot/"offline.txt","offline");
             ca.watchRootUtf16=filesync_manager::LocateDirectory(ca.watchRootUtf16,ca.managedFolderId);
             Require(fs::equivalent(ca.watchRootUtf16,newRoot),"second NTFS lookup after parent change");
+            // Simulate a missing destination for a file whose WAL record was
+            // acknowledged before relocation. Only a full scan can restore it.
+            fs::rename(dest/"pending-3.txt",base/"removed-on-server.txt");
             ServerEngine s2(sc,&ui);Require(s2.Start(),"server restart");
             ClientEngine again(ca,&ui);Require(again.Start(),"client restart");
             Until([&]{return EqualBytes(dest/"offline.txt","offline");},"offline file");
+            Until([&]{return EqualBytes(dest/"pending-3.txt","buffered-3");},"missing destination after move");
+            std::puts("PASS full inventory after move repairs previously acknowledged missing destination");
             again.Stop();s2.Stop();
+            std::string display,line;
+            Require(moves::Observe(dst.wstring(),binding,WideToUtf8(a.wstring()),WideToUtf8(ca.watchRootUtf16),display,line)&&line.empty(),"duplicate after reconnect");
+            moves::Log history;
+            Require(history.Open(dst.wstring(),binding,false),"path log");
+            LONGLONG pos=0;std::string page;
+            Require(history.Read(history.size,page,pos)&&!pos&&std::count(page.begin(),page.end(),'\n')==2 &&
+                page.find("\t"+WideToUtf8(a.wstring())+"\t"+firstMove+"\r\n")!=std::string::npos &&
+                page.find("\t"+firstMove+"\t"+WideToUtf8(ca.watchRootUtf16)+"\r\n")!=std::string::npos,
+                "history after restart");
+            std::puts("PASS negotiated path history two moves, stable binding, no duplicates");
             Verify(dest/"report.txt","WXYZ");Verify(dest/"new.txt","after");Verify(other/"second.txt","still alive");
             for(int i=0;i<5;++i)Verify(dest/("pending-"+std::to_string(i)+".txt"),"buffered-"+std::to_string(i));
             Verify(other/"live.txt","during rejection");Verify(other/"ok.txt","Q");

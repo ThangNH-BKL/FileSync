@@ -135,6 +135,10 @@
     <ClInclude Include="ServerDataLayout.h" />
     <ClInclude Include="BindingDirectoryProbe.h" />
     <ClInclude Include="ServerLayoutBinding.h" />
+    <ClInclude Include="SourceMoves.h" />
+    <ClInclude Include="DistinctProgress.h" />
+    <ClInclude Include="OfflineInventory.h" />
+    <ClInclude Include="OfflineInventory.inl" />
     <ClInclude Include="SourceHostIdentity.h" />
     <ClInclude Include="ServerRootSuggestion.h" />
     <ClInclude Include="LsmClientKey.h" />

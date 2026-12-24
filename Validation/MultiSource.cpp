@@ -86,6 +86,9 @@ int main() {
             std::printf("seed=%d mixed=%d ms=%lld sessions=%d fast=%d unchanged=%llu updated=%llu failed=%llu\n",
                 seed,edit,(long long)ms,ui.done.load(),ui.fast.load(),(unsigned long long)p.unchanged,(unsigned long long)p.updated,(unsigned long long)p.failed);
             Require(ui.done==clients && p.completed==clients*files && p.updated==(seed?clients*files:edit?clients:0) && !p.skipped && !p.failed,"progress");
+            auto hosts=server.ClientListDetails();
+            Require(hosts.size()==clients,"unique hosts");
+            for(auto& h:hosts)Require(h.files.known&&!h.files.partial&&h.files.total==files&&h.files.copied==files,"unique files");
             for(auto& c:cs)c->Stop();
             server.Stop();
             for(int i=0;i<clients;++i)for(int j=0;j<files;++j)

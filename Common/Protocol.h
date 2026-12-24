@@ -83,6 +83,7 @@ enum class MsgType : uint16_t {
     CLIENT_DELETE_ACK     = 36, // Server -> Client: exact Deleted FileEventMsg
     SOURCE_MISSING_NOTICE = 37, // Client -> Server: diagnostic only, source vanished before offer
     NOTE_OPEN = 38, NOTE_CHALLENGE = 39, NOTE_REPORT = 40, NOTE_ACK = 41,
+    SOURCE_LOCATION = 42, // negotiated UTF-8 display path, never a storage key
     FILE_SKIPPED        = 26,   // Server -> Client: retention policy, path + exact source identity
 };
 
@@ -131,6 +132,7 @@ static_assert(sizeof(FrameHeader) == kHeaderSize, "FrameHeader phải đúng 20 
 // hostname is advisory only. The existing named-exclusion capability stays
 // intact for older peers. A Windows computer name cannot contain '|'.
 inline constexpr char kTimeOffer[]="|FT1|";
+inline constexpr char kLocationOffer[]="|FT1||LOC1|";
 struct HelloMsg {
     std::string hostname;
     std::string ip;
@@ -147,6 +149,7 @@ struct HelloAckMsg {
     std::string folderSpec; // optional HELLO_ACK tail, present only when enabled
     std::string excludedFolders, excludedFiles; // sent only to capable clients
     bool sourceTimes=false;
+    bool sourceLocation=false;
 };
 
 struct TreeEntry {

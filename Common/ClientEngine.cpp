@@ -674,7 +674,11 @@ bool ClientEngine::DoConnect(std::string& err) {
 bool ClientEngine::DoHandshake(FrameCodec& fc, std::string& err) {
     HelloMsg hello;
     hello.hostname  = cfg_.hostname.empty() ? GetLocalHostname() : cfg_.hostname;
-    hello.hostname=std::string(kTimeOffer)+hello.hostname.substr(0,kMaxHostnameLen-(sizeof(kTimeOffer)-1));
+    const auto actual=WideToUtf8(cfg_.watchRootUtf16);
+    const bool reportLocation=!cfg_.stableWatchRoot.empty() && !cfg_.managedFolderId.empty() &&
+        !actual.empty() && actual.size()<=4096;
+    const std::string offer=reportLocation?kLocationOffer:kTimeOffer;
+    hello.hostname=offer+hello.hostname.substr(0,kMaxHostnameLen-offer.size());
     hello.ip        = kNamedExclusionsCapability;
     hello.watchRoot = WideToUtf8(cfg_.stableWatchRoot.empty()?cfg_.watchRootUtf16:cfg_.stableWatchRoot);
     hello.token     = cfg_.token;
@@ -718,6 +722,11 @@ bool ClientEngine::DoHandshake(FrameCodec& fc, std::string& err) {
     if (!Unmarshal(resp.data(), (uint32_t)resp.size(), ack) || ack.ok != 1) {
         err = "bad HELLO_ACK";
         return false;
+    }
+    if(ack.sourceLocation){
+        if(!reportLocation||!CheckSourceRoot()){err="Watch folder identity unavailable";return false;}
+        if(!fc.SendFrame(MsgType::SOURCE_LOCATION,reinterpret_cast<const uint8_t*>(actual.data()),
+            static_cast<uint32_t>(actual.size()),5000,connectionStop_,err))return false;
     }
     sourceTimes_=ack.sourceTimes;
     if(!sourceTimes_)log_->Log(LogLevel::Warn,"Legacy Server: source timestamps are not preserved");

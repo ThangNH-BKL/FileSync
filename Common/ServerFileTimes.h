@@ -58,9 +58,12 @@ inline bool WriteReceipt(const std::wstring& file,uint64_t now){
     DWORD n=0;
     return WriteFile(stream.get(),&record,sizeof(record),&n,nullptr)&&n==sizeof(record)&&FlushFileBuffers(stream.get());
 }
-inline bool Eligible(const std::wstring& path,uint64_t created,uint64_t written,uint64_t now){
+inline bool Eligible(const std::wstring& path,uint64_t created,uint64_t written,uint64_t now,
+                     ReceiptStatus* observed=nullptr){
     uint64_t received=0;
-    switch(ReadReceipt(path,received)){
+    auto status=ReadReceipt(path,received);
+    if(observed)*observed=status;
+    switch(status){
     case ReceiptStatus::Present:return Expired(received,received,now);
     case ReceiptStatus::Legacy:return Expired(created,written,now);
     default:return false; // unreadable / partial record must not authorize deletion

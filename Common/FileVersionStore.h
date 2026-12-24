@@ -385,6 +385,12 @@ class FileVersionStore {
                                const std::string& id,const std::wstring& serverRoot) {
         return Index(path,serverRoot).Reserve(key,id);
     }
+    // An ordinary source can fit MAX_PATH while its Client_DL suffix does not.
+    // Apply the same validated extended spelling to collision checks, rename
+    // and replay of the persisted archive intent. Keep display paths unchanged.
+    static std::wstring ArchiveIoName(const std::wstring& name){
+        return name.size()>=MAX_PATH?MetadataIoPath(name):name;
+    }
     static bool RenameGeneration(const std::wstring& source, const std::wstring& dest,
                                  const std::string& expectedId) {
         UniqueHandle file(CreateFileW(source.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
@@ -410,14 +416,14 @@ class FileVersionStore {
             [&](const auto& e) { return e.second == intent.source; });
         if (previous == entries.end()) return false;
         const auto source = Physical(logical, intent.source);
-        auto dest = ClientDeletedFilePath(logical, intent.archiveNumber);
+        auto dest = ArchiveIoName(ClientDeletedFilePath(logical, intent.archiveNumber));
         if (!server_layout_binding::IsSafeExistingParent(source, serverRoot)) return false;
         if (!IsMissing(source)) {
             if (GetFileInstanceId(source) != intent.physicalId) return false;
             if (!IsMissing(dest)) {
                 do {
                     if (++intent.archiveNumber >= kArchiveOffset) return false;
-                    dest = ClientDeletedFilePath(logical, intent.archiveNumber);
+                    dest = ArchiveIoName(ClientDeletedFilePath(logical, intent.archiveNumber));
                 } while (!IsMissing(dest));
                 if (!Save(manifest, entries, key, &intent)) return false;
             }
@@ -494,7 +500,7 @@ public:
             !StateManifestPath(indexPath, key, manifest, keyHex) ||
             !ReadBaseline(indexPath, key, baseline, serverRoot) ||
             !Load(manifest, entries, keyHex, false, &pending) ||
-            !IsMissing(logical+L".fsync.versions")) return false;
+            !IsMissing(ArchiveIoName(logical+L".fsync.versions"))) return false;
         if (pending.archiveNumber && !FinishArchive(serverRoot, logical, manifest, keyHex, entries, pending))
             return false;
         if (entries.empty() && !baseline.empty()) entries.emplace_back(baseline, 0);
@@ -512,7 +518,7 @@ public:
         uint32_t number = 1;
         for (const auto& entry : entries)
             if (Archived(entry.second)) number = (std::max)(number, entry.second-kArchiveOffset+1);
-        while (number < kArchiveOffset && !IsMissing(ClientDeletedFilePath(logical, number))) ++number;
+        while (number < kArchiveOffset && !IsMissing(ArchiveIoName(ClientDeletedFilePath(logical, number)))) ++number;
         if (number >= kArchiveOffset) return false;
         ArchiveIntent intent{current->second, number, physicalId};
         if (!Save(manifest, entries, keyHex, &intent) ||
@@ -521,6 +527,32 @@ public:
         return true;
     }
 
+    // Inventory must never call Resolve(), repair manifests or migrate a baseline.
+    // The caller owns this short-lived, read-only shard cache.
+    static bool InspectMapping(const std::wstring& root,const std::wstring& client,
+            const std::wstring& logical,uint32_t index,ShardedBaselineIndex& shards,bool& mapped) {
+        mapped=false;
+        std::wstring path,key,manifest;std::string hex;
+        if(!Paths(root,client,logical,path,key)||!StateManifestPath(path,key,manifest,hex))return false;
+        Entries entries;
+        for(auto p=std::filesystem::path(manifest);;p=p.parent_path()){
+            const DWORD a=GetFileAttributesW(p.c_str());
+            if(a!=INVALID_FILE_ATTRIBUTES&&(a&FILE_ATTRIBUTE_REPARSE_POINT))return false;
+            if(p.filename()==L"versions")break;
+            if(p==p.root_path())return false;
+        }
+        if(!Load(manifest,entries,hex,false))return false;
+        for(const auto& e:entries)if(e.second==index){
+            mapped=e.first!=LegacyId();
+            return true;
+        }
+        if(!index&&entries.empty()){
+            std::string id;
+            if(!shards.InspectOnly(key,id))return false;
+            mapped=!id.empty()&&id!=LegacyId();
+        }
+        return true;
+    }
     // Only called by retention while the physical file is exclusively open
     // and the IP gate is held. Read existing mappings without reserving IDs.
     static bool ExistingPhysicalIdentity(const std::wstring& serverRoot,

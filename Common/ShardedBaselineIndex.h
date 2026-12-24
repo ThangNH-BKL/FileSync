@@ -36,6 +36,19 @@ public:
     // Client directory, e.g. ...\.fsync_state\192.168.1.1\abc
     explicit ShardedBaselineIndex(std::filesystem::path clientState)
         : base_(std::move(clientState)) {}
+    // Private inventory reader only. Never migrate legacy stores or reserve IDs.
+    bool InspectOnly(const std::wstring& key, std::string& out) {
+        std::lock_guard<std::mutex> lock(mu_);
+        Bucket* bucket=nullptr;
+#ifdef _WIN32
+        const auto attrs=GetFileAttributesW(BucketPath(Shard(key)).c_str());
+        if(attrs!=INVALID_FILE_ATTRIBUTES&&(attrs&FILE_ATTRIBUTE_REPARSE_POINT))return false;
+#endif
+        if(!LoadBucket(Shard(key),bucket))return false;
+        auto it=bucket->records.find(key);
+        out=it==bucket->records.end()?std::string{}:it->second;
+        return true;
+    }
     bool Find(const std::wstring& key, std::string& out) {
         std::lock_guard<std::mutex> lock(mu_);
         if (!EnsureMigrated()) return false;

@@ -9,6 +9,7 @@
 #include "AbsoluteSchedule.h"
 #include "ClientPresence.h"
 #include "SourceNoteHistory.h"
+#include "HostReport.h"
 #include "HostKeyPolicy.h"
 #include "LatestOnlyRelayPolicy.h"
 #include <unordered_set>
@@ -26,6 +27,10 @@
 #include <atomic>
 
 class SimpleExeCopyDialog;
+class HostListControl : public CListCtrl {
+protected:
+    BOOL OnNotify(WPARAM,LPARAM,LRESULT*) override;
+};
 
 class CFServerDlg : public CDialogEx, public fsyn::IUiCallbacks {
 public:
@@ -64,6 +69,11 @@ protected:
     afx_msg void OnBnClickedExeCopy();
     afx_msg void OnToggleAllClientExports();
     afx_msg void OnExportClients();
+    afx_msg void OnRebuildProcessed();
+    void StartInventory();
+    void SaveInventory();
+    std::wstring inventorySection_;
+    std::shared_ptr<fsyn::inventory::Coordinator> inventory_;
     afx_msg void OnRClickClients(NMHDR* pNMHDR,LRESULT* pResult);
     afx_msg void OnSelChangeClients(NMHDR* pNMHDR,LRESULT* pResult);
     afx_msg void OnTreeItemExpanding(NMHDR* pNMHDR,LRESULT* pResult);
@@ -105,8 +115,8 @@ private:
     CStringW NoteLabel(const fsyn::ClientPresence::Entry&) const;
     void ShowSourceNote(const fsyn::ClientPresence::Entry&);
     CStringW ClientStatusLabel(const fsyn::ClientPresence::Entry&) const;
-    void BuildClientStatusIcons();
-    void UpdateClientStatusIcons();
+    afx_msg void OnClientGroupClick(NMHDR*,LRESULT*);
+    afx_msg void OnRepeatIp();
     void AddTreePath(const std::string& relPath);
     void AddHostTreeRoute(const std::wstring& hostKey,const std::wstring& root);
     HTREEITEM TreeNode(const std::vector<std::wstring>& visible,const std::wstring& storage,
@@ -172,8 +182,12 @@ private:
     bool scheduleArmed_ = false;
     bool scheduleWaiting_ = false;
     bool scheduleStoppedAtEnd_ = false;
-    CListCtrl   listClients_;
-    CImageList  clientStatusIcons_;
+    HostListControl listClients_;
+    CImageList hostSpacing_;
+    CFont clientBold_;
+    std::vector<fsyn::host_report::Row> hostRows_;
+    fsyn::host_report::Counts hostCounts_;
+    CStringW lastHeadline_;
     fsyn::ClientPresence clientPresence_;
     std::vector<std::string> displayedClientKeys_;
     std::unordered_set<std::string> checkedClientKeys_;
@@ -186,8 +200,6 @@ private:
     std::unordered_map<std::wstring,std::wstring> storedHostRoots_;
     std::unordered_set<std::wstring> syncedIPs_;
     std::wstring loadedTreeRoot_;
-    bool        clientIconsBright_ = true;
-    ULONGLONG   clientLastBlinkMs_ = 0;
     ULONGLONG   clientLastPollMs_ = 0;
     std::atomic<bool> clientListDirty_{false};
     std::mutex clientDisconnectMu_;

@@ -1,7 +1,8 @@
 #include "pch.h"
+#include "ServerFileTimes.h"
 #include "CFServerDlg.h"
 #include "SimpleExeCopyDialog.h"
-#include "ClientCsvExport.h"
+#include "HostWorkbook.h"
 #include "resource.h"
 #include "Util.h"
 #include "DefaultTokenPolicy.h"
@@ -17,6 +18,7 @@
 #include "LogFolderPolicy.h"
 #include "UiHostRootScope.h"
 #include "ServerLayoutBinding.h"
+#include "SourceMoves.h"
 #include "ServerRootSuggestion.h"
 #include "ServerDataLayout.h"
 #include "WinSingleInstance.h"
@@ -45,7 +47,64 @@ static UINT WM_INSTANCE_EXIT = fsyn::win_instance::ExitMessage();
 
 using namespace fsyn;
 namespace {
-constexpr int kHealthColumn=5;
+// Logical item 0 retains native ListView checkboxes on the folder.
+class PathHistoryDialog final:public CDialogEx{
+    const std::wstring root_;
+    const std::string key_;
+    std::vector<LONGLONG> ends_;
+    LONGLONG previous_=0;
+    void ShowPage(){
+        moves::Log file;
+        std::string page;
+        previous_=0;
+        if(file.Open(root_,key_,false)&&file.size){
+            if(ends_.empty())ends_.push_back(file.size);
+            if(!file.Read(ends_.back(),page,previous_)){page.clear();previous_=0;}
+        }
+        CStringW text;
+        if(page.empty())text=L"Path history is unavailable. Check storage access.";
+        else {
+            // Most recent change first, keeping complete Unicode lines on each page.
+            size_t end=page.size();
+            while(end){
+                auto sep=page.rfind('\n',end-2);
+                const auto begin=sep==std::string::npos?0:sep+1;
+                auto line=page.substr(begin,end-begin);
+                auto t=line.find('\t');
+                if(t!=std::string::npos)line.replace(t,1,"  |  ");
+                t=line.find('\t');
+                if(t!=std::string::npos)line.replace(t,1,"  ->  ");
+                text+=Utf8ToWide(line).c_str();
+                end=begin;
+            }
+        }
+        SetDlgItemText(IDC_PATH_HISTORY,text);
+        SendDlgItemMessage(IDC_PATH_HISTORY,EM_SETSEL,0,0);
+        GetDlgItem(IDC_PATH_OLDER)->EnableWindow(previous_>0);
+        GetDlgItem(IDC_PATH_NEWER)->EnableWindow(ends_.size()>1);
+    }
+    BOOL OnInitDialog() override{
+        CDialogEx::OnInitDialog();
+        SetWindowTextW((L"Client folder history - "+Utf8ToWide(key_)).c_str());
+        SendDlgItemMessage(IDC_PATH_HISTORY,EM_SETLIMITTEXT,100000);
+        ShowPage();
+        return TRUE;
+    }
+    BOOL OnCommand(WPARAM w,LPARAM l) override{
+        switch(LOWORD(w)){
+        case IDC_PATH_OLDER:if(previous_){ends_.push_back(previous_);ShowPage();}return TRUE;
+        case IDC_PATH_NEWER:if(ends_.size()>1){ends_.pop_back();ShowPage();}return TRUE;
+        case IDC_PATH_DETAILS:EndDialog(IDC_PATH_DETAILS);return TRUE;
+        }
+        return CDialogEx::OnCommand(w,l);
+    }
+public:
+    PathHistoryDialog(CWnd* owner,std::wstring root,std::string key):
+        CDialogEx(IDD_PATH_HISTORY,owner),root_(std::move(root)),key_(std::move(key)){}
+};
+
+constexpr int kIpColumn=15, kHealthColumn=5;
+constexpr int LogicalColumn(size_t visible) {return visible?static_cast<int>(visible)-1:kIpColumn;}
 constexpr wchar_t kLatestOnlyRelayIps[] = L"LatestOnlyRelayIpsV1";
 constexpr UINT kLatestOnlyRelayMenu = 5003;
 struct PathExclusionControl {
@@ -61,17 +120,17 @@ constexpr PathExclusionControl pathExclusionControls[] = {
 CStringW HealthHeartbeatLabel(uint64_t seconds){
     if(!seconds||seconds>32535215999ull)return CStringW(L"--"); // CTime year <= 3000
     const CTime time(static_cast<__time64_t>(seconds));
-    return time.Format(L"%m-%d %H:%M:%S");
+    return time.Format(L"%Y-%m-%d %H:%M:%S");
 }
 
 std::wstring OfflineHistorySection(const std::wstring& serverRoot) {
-    return fsyn::ui_host_root_scope::ProfileSection(serverRoot) + L"_OfflineV1";
+    return fsyn::ui_host_root_scope::ProfileSection(serverRoot) + L"_OfflineDistinctV1";
 }
 std::wstring SourceModeSection(const std::wstring& serverRoot) {
     return fsyn::ui_host_root_scope::ProfileSection(serverRoot) + L"_SourceModeV1";
 }
 
-DWORD SaveClientCsv(const std::wstring& destination, const std::string& csv) {
+DWORD SaveClientReport(const std::wstring& destination, const std::string& csv) {
     if (csv.size() > MAXDWORD) return ERROR_FILE_TOO_LARGE;
     exe_copy::Id id{};
     if (!exe_copy::Random(id)) return ERROR_GEN_FAILURE;
@@ -133,6 +192,9 @@ BEGIN_MESSAGE_MAP(CFServerDlg, CDialogEx)
     ON_BN_CLICKED(IDC_CHECK_EXCLUDE_FOLDERS, &CFServerDlg::UpdateFilterControls)
     ON_BN_CLICKED(IDC_CHECK_EXCLUDE_FILES, &CFServerDlg::UpdateFilterControls)
     ON_CONTROL_RANGE(BN_CLICKED, IDC_CHECK_FILTER_TXT, IDC_CHECK_FILTER_ALL, &CFServerDlg::OnBnClickedFilterOption)
+    ON_NOTIFY(NM_CLICK, IDC_LIST_CLIENTS, &CFServerDlg::OnClientGroupClick)
+    ON_BN_CLICKED(IDC_REBUILD_PROCESSED, &CFServerDlg::OnRebuildProcessed)
+    ON_BN_CLICKED(IDC_REPEAT_IP, &CFServerDlg::OnRepeatIp)
     ON_NOTIFY(NM_DBLCLK, IDC_LIST_CLIENTS, &CFServerDlg::OnNmDblClickClients)
     ON_NOTIFY(NM_CUSTOMDRAW, IDC_LIST_CLIENTS, &CFServerDlg::OnClientHealthDraw)
     ON_BN_CLICKED(IDC_BTN_HOST_PAUSE, &CFServerDlg::OnBnClickedHostPause)
@@ -169,32 +231,32 @@ BOOL CFServerDlg::OnInitDialog() {
                    L"FileServer", MB_OK | MB_ICONWARNING);
     }
 
-    // Keep the peer IP for routing, CSV and diagnostic details only.
-    listClients_.InsertColumn(0, _T("Client folder"), LVCFMT_LEFT, 275);
-    listClients_.InsertColumn(1, _T("NOTE"), LVCFMT_LEFT, 215);
-    listClients_.InsertColumn(2, _T("Status / Offline since"), LVCFMT_LEFT, 155);
-    listClients_.InsertColumn(3, _T("Total / Copied"), LVCFMT_RIGHT, 95);
-    listClients_.InsertColumn(4, _T("Pending / Deferred / Oldest / Retry"), LVCFMT_LEFT, 240);
-    listClients_.InsertColumn(5,L"Health",LVCFMT_LEFT,105);
-    listClients_.InsertColumn(6,L"WAL % (bytes / count)",LVCFMT_LEFT,150);
-    listClients_.InsertColumn(7,L"WAL MiB (used / cap)",LVCFMT_LEFT,155);
-    listClients_.InsertColumn(8,L"WAL pending / cap",LVCFMT_LEFT,150);
-    listClients_.InsertColumn(9,L"Disk free / reserve (GiB)",LVCFMT_LEFT,170);
-    listClients_.InsertColumn(10,L"Reconnect attempts",LVCFMT_RIGHT,125);
-    listClients_.InsertColumn(11,L"Last reconnect reason",LVCFMT_LEFT,190);
-    listClients_.InsertColumn(12,L"Last HB (Server local)",LVCFMT_LEFT,150);
-    listClients_.InsertColumn(13,L"Connection uptime",LVCFMT_LEFT,145);
-    listClients_.InsertColumn(14,L"RX age / Report age",LVCFMT_LEFT,160);
-    // Keep warning visible beside the source label. Horizontal scrolling
-    // exposes details without increasing the minimum dialog size.
-    int columnOrder[] = {0,1,2,3,5,4,6,7,8,9,10,11,12,13,14};
-    listClients_.SetColumnOrderArray(static_cast<int>(sizeof(columnOrder)/sizeof(columnOrder[0])),columnOrder);
+    CheckDlgButton(IDC_REPEAT_IP,BST_CHECKED);
+    int order[16]{};
+    const int widths[]{144,300,180,215,140,275,110,185,175,165,210,196,230,192,174,180};
+    for(int col=0;col<16;++col){
+        const auto visual=(col+1)%16;
+        order[visual]=col;
+        listClients_.InsertColumn(col,Utf8ToWide(host_report::Headers[visual]).c_str(),
+            col<2?LVCFMT_LEFT:LVCFMT_CENTER,widths[visual]);
+    }
+    listClients_.SetColumnOrderArray(16,order);
+    if(auto* header=listClients_.GetHeaderCtrl()){
+        LOGFONTW lf{};
+        listClients_.GetFont()->GetLogFont(&lf);
+        lf.lfWeight=FW_BOLD;
+        if(clientBold_.CreateFontIndirect(&lf))header->SetFont(&clientBold_);
+        // HDF_CENTER would also center the folder and NOTE text.
+        CClientDC dc(&listClients_);
+        const auto height=(std::max)(MulDiv(27,dc.GetDeviceCaps(LOGPIXELSY),96),
+            static_cast<int>(std::abs(lf.lfHeight))+6);
+        if(hostSpacing_.Create(1,height,ILC_COLOR32,1,1))
+            listClients_.SetImageList(&hostSpacing_,LVSIL_SMALL);
+    }
     listClients_.SetExtendedStyle(listClients_.GetExtendedStyle() |
         LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP | LVS_EX_CHECKBOXES);
     treeFiles_.SetExtendedStyle(TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
-    BuildClientStatusIcons();
-    clientLastBlinkMs_ = ::GetTickCount64();
-    clientLastPollMs_ = clientLastBlinkMs_;
+    clientLastPollMs_ = ::GetTickCount64();
 
     scheduleStartDate_.SetFormat(L"dd/MM/yyyy");
     scheduleEndDate_.SetFormat(L"dd/MM/yyyy");
@@ -342,8 +404,19 @@ void CFServerDlg::LayoutDashboard() {
     auto deleteButton=pauseButton;
     deleteButton.x=pauseButton.x+buttonWidth+buttonGap;
     move(IDC_BTN_HOST_DELETE,deleteButton);
-    move(IDC_STATIC_TREE_HEADER, layout.treeHeader);
-    move(IDC_STATIC_HOST_SYNC_COUNTS, layout.hostSyncCounts);
+    auto treeArea=layout.treeHeader;
+    auto rebuildButton=pauseButton;
+    rebuildButton.w=MulDiv(109,fontUnits.right,100);
+    rebuildButton.x=treeArea.x+treeArea.w-rebuildButton.w;
+    treeArea.w=(std::max)(1,treeArea.w-rebuildButton.w-buttonGap);
+    move(IDC_STATIC_TREE_HEADER,treeArea);
+    move(IDC_REBUILD_PROCESSED,rebuildButton);
+    auto counts=layout.hostSyncCounts, repeat=layout.exportAll;
+    repeat.w=MulDiv(70,fontUnits.right,100);
+    repeat.x-=repeat.w+buttonGap;
+    counts.w=(std::max)(1,repeat.x-buttonGap-counts.x);
+    move(IDC_REPEAT_IP,repeat);
+    move(IDC_STATIC_HOST_SYNC_COUNTS, counts);
     move(IDC_CHECK_CLIENTS_ALL, layout.exportAll);
     move(IDC_BTN_CLIENTS_EXPORT, layout.exportButton);
     move(IDC_LIST_CLIENTS, layout.clients);
@@ -366,14 +439,12 @@ void CFServerDlg::LayoutDashboard() {
     ::EndDeferWindowPos(batch);
     // Leave the diagnosis beside the path, even at narrow window sizes.
     const auto columnPixels = [&](int dialogUnits) { return MulDiv(dialogUnits, fontUnits.right, 100); };
-    const int healthWidth = columnPixels(55);
-    const int statusWidth = columnPixels(104);
-    const int filesWidth = columnPixels(66);
-    const int noteWidth = (std::clamp)(layout.clients.w / 4, columnPixels(95), columnPixels(185));
-    const int hostWidth = (std::max)(columnPixels(94),
-        layout.clients.w - noteWidth - healthWidth - statusWidth - filesWidth - columnPixels(12));
-    const std::pair<int, int> widths[] = {{0, hostWidth}, {1, noteWidth},
-        {2, statusWidth}, {3, filesWidth}, {kHealthColumn, healthWidth}};
+    const int ipWidth=columnPixels(78),statusWidth=columnPixels(120),filesWidth=columnPixels(80);
+    const int noteWidth=(std::clamp)(layout.clients.w/5,columnPixels(96),columnPixels(165));
+    const int hostWidth=(std::max)(columnPixels(157),
+        layout.clients.w-ipWidth-noteWidth-statusWidth-filesWidth-columnPixels(14));
+    const std::pair<int,int> widths[]={{kIpColumn,ipWidth},{0,hostWidth},{1,noteWidth},
+        {2,statusWidth},{3,filesWidth},{kHealthColumn,columnPixels(62)}};
     for (const auto& [column, width] : widths) {
         if (listClients_.GetColumnWidth(column) != width) listClients_.SetColumnWidth(column, width);
     }
@@ -408,7 +479,7 @@ void CFServerDlg::EnableConfig(bool enabled) {
 
 void CFServerDlg::LoadSettings() {
     CWinApp* app = AfxGetApp();
-    GetDlgItem(IDC_EDIT_PORT)->SetWindowTextW(app->GetProfileString(L"Server", L"Port", L"9000"));
+    GetDlgItem(IDC_EDIT_PORT)->SetWindowTextW(app->GetProfileString(L"Server", L"Port", L"9797"));
     // Migrate the legacy default before automatic startup; preserve custom tokens.
     const CStringW savedToken = app->GetProfileString(L"Server", L"Token", L"");
     const CStringW resolvedToken(fsyn::default_token::Resolve(
@@ -977,9 +1048,12 @@ void CFServerDlg::BeginSchedule(bool autoLaunch) {
 
 bool CFServerDlg::StartEngineNow() {
     if (running_ || stopping_ || exiting_) return false;
+    StartInventory();
+    queuedEngineConfig_.inventory=inventory_;
     engine_ = std::make_unique<fsyn::ServerEngine>(queuedEngineConfig_, this);
     if (!engine_->Start()) {
         engine_.reset();
+        inventory_.reset();
         UpdateStatus(L"Status: Start failed");
         AppendLog("Server failed to start; check port and server log");
         return false;
@@ -1051,7 +1125,8 @@ LRESULT CFServerDlg::OnAppStopComplete(WPARAM, LPARAM) {
     EnableConfig(true);
     UpdateStatus(scheduleStoppedAtEnd_ ? L"Status: Completed (scheduled end)" : L"Status: Stopped");
     AppendLog(scheduleStoppedAtEnd_ ? "Server stopped at scheduled end." : "Server stopped.");
-    RefreshClientList(); // Keep known clients visible, now with red indicators.
+    RefreshClientList(); // Retain the final authenticated counts for offline sources.
+    SaveInventory();
     SaveSourceNotes(true);
     progressInitialized_ = false;
     RefreshTransferProgress();
@@ -1086,9 +1161,7 @@ void CFServerDlg::OnDestroy() {
     }
     KillTimer(kTreeTimerId);
     RemoveTrayIcon();
-    // The ListView does not own its small image list.
-    listClients_.SetImageList(nullptr, LVSIL_SMALL);
-    clientStatusIcons_.DeleteImageList();
+    listClients_.SetImageList(nullptr,LVSIL_SMALL);
     CDialogEx::OnDestroy();
 }
 
@@ -1225,7 +1298,6 @@ void CFServerDlg::OnTreeUpdate(const std::string& relPath) {
 void CFServerDlg::OnTimer(UINT_PTR nIDEvent) {
     if (nIDEvent == kTreeTimerId) {
         CheckSchedule();
-        RefreshTransferProgress(); // Bounded, read-only snapshot; no per-file messages.
         // Poll periodically because a session can end without an explicit
         // OnClientListChanged callback. The timer already serves UI batching.
         const ULONGLONG nowMs = ::GetTickCount64();
@@ -1233,12 +1305,7 @@ void CFServerDlg::OnTimer(UINT_PTR nIDEvent) {
             nowMs - clientLastPollMs_ >= 1000) {
             clientLastPollMs_ = nowMs;
             RefreshClientList();
-        }
-        if (nowMs - clientLastBlinkMs_ >= 500) {
-            clientLastBlinkMs_ = nowMs;
-            clientIconsBright_ = !clientIconsBright_;
-            UpdateClientStatusIcons();
-        }
+        } else RefreshTransferProgress();
         std::deque<std::string> logs;
         {
             std::lock_guard<std::mutex> g(logQueueMu_);
@@ -1277,19 +1344,30 @@ void CFServerDlg::OnTimer(UINT_PTR nIDEvent) {
 void CFServerDlg::RefreshTransferProgress() {
     const fsyn::TransferProgress current = engine_
         ? engine_->GetProgress() : fsyn::TransferProgress{};
+    const auto& c=hostCounts_;
+    CStringW headline;
+    if(c.overflow)headline=L"Processed: counts out of range";
+    else if(c.unknownOffline)headline.Format(L"Processed: %s / %s%s files  |  OFF folders awaiting counts: %llu",
+        Utf8ToWide(host_report::Number(c.copied)).c_str(),Utf8ToWide(host_report::Number(c.total)).c_str(),
+        c.incomplete?L"+":L"",static_cast<unsigned long long>(c.unknownOffline));
+    else if(c.incomplete)headline.Format(L"Processed: %s / %s+ files  |  Partial counts, includes verified OFF files",
+        Utf8ToWide(host_report::Number(c.copied)).c_str(),Utf8ToWide(host_report::Number(c.total)).c_str());
+    else headline.Format(L"Processed: %s / %s unique files (%u%%)  |  Includes verified OFF files",
+        Utf8ToWide(host_report::Number(c.copied)).c_str(),
+        Utf8ToWide(host_report::Number(c.total)).c_str(),c.Scale(100));
+    // Keep the measured fraction during a live edit, without showing a
+    // completed bar while the inventory or any legacy OFF row is unknown.
+    const int position=static_cast<int>((std::min)(c.Scale(1000),c.incomplete||c.unknownOffline?999u:1000u));
+    if(lastHeadline_!=headline||progressFiles_.GetPos()!=position){
+        lastHeadline_=headline;
+        progressFiles_.SetPos(position);
+        SetDlgItemText(IDC_STATIC_PROGRESS,headline);
+    }
     if (progressInitialized_ && current == lastProgress_) return;
     progressInitialized_ = true;
     lastProgress_ = current;
-    progressFiles_.SetPos(static_cast<int>(current.Permille()));
-
-    CStringW headline;
-    headline.Format(L"Processed: %llu / %llu files (%u%%)",
-        static_cast<unsigned long long>(current.Processed()),
-        static_cast<unsigned long long>(current.Total()), current.Percent());
-    SetDlgItemText(IDC_STATIC_PROGRESS, headline);
-
     CStringW breakdown;
-    breakdown.Format(L"Updated: %llu  Unchanged: %llu  Skipped: %llu  Active: %llu  Pending: %llu  Failed: %llu",
+    breakdown.Format(L"Live ops | Updated: %llu  Unchanged: %llu  Skipped: %llu  Active: %llu  Pending: %llu  Failed: %llu",
         static_cast<unsigned long long>(current.updated),
         static_cast<unsigned long long>(current.unchanged),
         static_cast<unsigned long long>(current.skipped),
@@ -1297,68 +1375,6 @@ void CFServerDlg::RefreshTransferProgress() {
         static_cast<unsigned long long>(current.pending),
         static_cast<unsigned long long>(current.failed));
     SetDlgItemText(IDC_STATIC_PROGRESS_DETAIL, breakdown);
-}
-
-void CFServerDlg::BuildClientStatusIcons() {
-    // 0/1 check, 2/3 red, 4/5 paused, 6/7 blinking yellow ellipsis.
-    if (!clientStatusIcons_.Create(16, 16, ILC_COLOR24 | ILC_MASK, 8, 1))
-        return;
-    CClientDC dc(this);
-    CDC surface;
-    if (!surface.CreateCompatibleDC(&dc)) return;
-    constexpr COLORREF kTransparent = RGB(255, 0, 255);
-    const COLORREF colors[] = {
-        RGB(30, 210, 65), RGB(12, 82, 29),
-        RGB(238, 48, 48), RGB(105, 23, 23),
-        RGB(245, 180, 37), RGB(122, 92, 16),
-        RGB(220, 157, 0), RGB(255, 240, 174)
-    };
-    for (int index=0; index<8; ++index) {
-        const auto color=colors[index];
-        CBitmap bitmap;
-        if (!bitmap.CreateCompatibleBitmap(&dc, 16, 16)) break;
-        CBitmap* oldBitmap = surface.SelectObject(&bitmap);
-        surface.FillSolidRect(0, 0, 16, 16, kTransparent);
-        CPen outline(PS_SOLID, 1, RGB(48, 48, 48));
-        CBrush fill(color);
-        CPen* oldPen = surface.SelectObject(&outline);
-        CBrush* oldBrush = surface.SelectObject(&fill);
-        if(index<2) {
-            CPen check(PS_SOLID,3,RGB(24,160,55));
-            CPen* previous=surface.SelectObject(&check);
-            surface.MoveTo(2,8); surface.LineTo(6,12); surface.LineTo(14,3);
-            surface.SelectObject(previous);
-        } else if(index>=6) {
-            // Three dots, same geometry in both phases, different brightness.
-            CPen dot(PS_SOLID,1,color);
-            CPen* previous=surface.SelectObject(&dot);
-            for(int x=1;x<=11;x+=5) surface.Ellipse(x,6,x+4,10);
-            surface.SelectObject(previous);
-        } else surface.Ellipse(2, 2, 14, 14);
-        surface.SelectObject(oldBrush);
-        surface.SelectObject(oldPen);
-        surface.SelectObject(oldBitmap);
-        if(clientStatusIcons_.Add(&bitmap, kTransparent)<0) break;
-    }
-    listClients_.SetImageList(&clientStatusIcons_, LVSIL_SMALL);
-}
-
-void CFServerDlg::UpdateClientStatusIcons() {
-    const auto& entries = clientPresence_.Entries();
-    // Updating the image alone preserves row selection, scroll position and
-    // text. No log entries or network operations are generated by blinking.
-    for (size_t i = 0; i < entries.size(); ++i) {
-        LVITEMW item{};
-        item.mask = LVIF_IMAGE;
-        item.iItem = static_cast<int>(i);
-        item.iSubItem = 0;
-        const int desired=fsyn::HostRowIcon(fsyn::HostRowStatus(entries[i].online,
-            pausedHosts_->IsPaused(entries[i].hostKey),entries[i].syncState),clientIconsBright_);
-        if(listClients_.GetItem(&item) && item.iImage!=desired) {
-            item.iImage=desired;
-            listClients_.SetItem(&item);
-        }
-    }
 }
 
 bool CFServerDlg::PersistHostAdminLists() {
@@ -1423,7 +1439,11 @@ void CFServerDlg::UpdateClientExportControls() {
     const auto state = selected == 0 ? BST_UNCHECKED : selected == count ? BST_CHECKED : BST_INDETERMINATE;
     CheckDlgButton(IDC_CHECK_CLIENTS_ALL, state);
     GetDlgItem(IDC_CHECK_CLIENTS_ALL)->EnableWindow(count != 0);
-    GetDlgItem(IDC_BTN_CLIENTS_EXPORT)->EnableWindow(selected != 0);
+    CStringW label;
+    label.Format(L"&EXPORT (%zu)",selected?selected:count);
+    SetDlgItemText(IDC_BTN_CLIENTS_EXPORT,label);
+    GetDlgItem(IDC_BTN_CLIENTS_EXPORT)->EnableWindow(count != 0);
+    listClients_.Invalidate(FALSE);
 }
 
 void CFServerDlg::OnToggleAllClientExports() {
@@ -1437,35 +1457,133 @@ void CFServerDlg::OnToggleAllClientExports() {
     UpdateClientExportControls();
 }
 
-void CFServerDlg::OnExportClients() {
+void CFServerDlg::OnRepeatIp() {
     RefreshClientList();
-    if (checkedClientKeys_.empty()) return;
+}
 
-    // Snapshot the selection and its data before opening the modal save dialog.
-    std::string csv = fsyn::client_csv::Header;
-    for (const auto& entry : clientPresence_.Entries()) {
-        if (!checkedClientKeys_.count(fsyn::ClientPresence::Identity(entry))) continue;
-        const auto host=source_notes::Diagnostic(entry.hostKey)?std::string_view{}:std::string_view(entry.hostKey);
-        const std::string_view fields[] = {entry.ip, host, entry.watchRoot};
-        for (const auto field : fields) {
-            fsyn::client_csv::AppendText(csv, field);
-            csv.push_back(',');
-        }
-        const auto status = ClientStatusLabel(entry);
-        fsyn::client_csv::AppendText(csv, fsyn::WideToUtf8(status.GetString()));
-        csv.push_back(',');
-        if (entry.files.known) csv += std::to_string(entry.files.updated);
-        csv += "\r\n";
+void CFServerDlg::OnClientGroupClick(NMHDR* hdr,LRESULT* result){
+    *result=0;
+    const auto* click=reinterpret_cast<const NMITEMACTIVATE*>(hdr);
+    if(clientRowsUpdating_||click->iSubItem!=kIpColumn||click->iItem<0||
+       static_cast<size_t>(click->iItem)>=hostRows_.size())return;
+    const size_t start=hostRows_[click->iItem].groupStart;
+    size_t end=start;
+    bool select=false;
+    while(end<hostRows_.size()&&hostRows_[end].groupStart==start){
+        if(!checkedClientKeys_.count(displayedClientKeys_[end]))select=true;
+        ++end;
     }
-    CFileDialog save(FALSE, L"csv", L"FileSync-Clients.csv",
-        OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
-        L"CSV files (*.csv)|*.csv|All files (*.*)|*.*||", this);
-    if (save.DoModal() != IDOK) return;
-    const DWORD error = SaveClientCsv(save.GetPathName().GetString(), csv);
-    if (error != ERROR_SUCCESS) {
-        CStringW message;
-        message.Format(L"Cannot save Client folders. Windows error %lu.", error);
-        MessageBox(message, L"Export Client folders", MB_OK | MB_ICONERROR);
+    clientRowsUpdating_=true;
+    for(size_t i=start;i<end;++i){
+        if(select)checkedClientKeys_.insert(displayedClientKeys_[i]);
+        else checkedClientKeys_.erase(displayedClientKeys_[i]);
+        listClients_.SetCheck(static_cast<int>(i),select);
+    }
+    clientRowsUpdating_=false;
+    UpdateClientExportControls();
+}
+
+void CFServerDlg::StartInventory() {
+    inventory_=std::make_shared<inventory::Coordinator>(loadedTreeRoot_,queuedEngineConfig_.autoDeleteAfter7Days);
+    inventorySection_=fsyn::ui_host_root_scope::ProfileSection(loadedTreeRoot_)+L"_ServerInventoryV1";
+    auto* app=AfxGetApp();
+    const auto section=inventorySection_.c_str();
+    const CStringW last=app->GetProfileString(section,L"Session",L"");
+    // A clean generation is published last, after all per-source records.
+    // A killed process, incomplete save or torn value forces a fresh scan.
+    const bool marked=app->WriteProfileString(section,L"Session",L"RUNNING")!=FALSE;
+    const bool dirty=!marked||last==L"RUNNING";
+    if(!marked)AppendLog("WARN: cannot mark inventory session; cache reuse disabled");
+    for(const auto& e:clientPresence_.Entries()){
+        if(e.online||source_notes::Diagnostic(e.hostKey))continue;
+        std::string saved;
+        if(dirty)saved="RECOUNT";
+        else if(!last.IsEmpty()){
+            auto line=app->GetProfileString(section,Utf8ToWide(e.hostKey).c_str(),L"");
+            const auto prefix=last+L" ";
+            if(line.Left(prefix.GetLength())==prefix)saved=WideToUtf8(line.Mid(prefix.GetLength()).GetString());
+        }
+        inventory_->Register(e.hostKey,e.watchRoot,e.files.known,saved);
+    }
+}
+void CFServerDlg::SaveInventory() {
+    if(!inventory_)return;
+    auto* app=AfxGetApp();
+    const auto section=inventorySection_.c_str();
+    const auto token=std::to_wstring(retention::Now());
+    bool success=true;
+    for(const auto& e:clientPresence_.Entries()){
+        if(e.online||source_notes::Diagnostic(e.hostKey))continue;
+        auto v=inventory_->Get(e.hostKey);
+        if(!v.replacing&&v.cache.empty())continue;
+        auto record=token+L" "+(v.cache.empty()?std::wstring(L"RECOUNT"):Utf8ToWide(v.cache));
+        if(!app->WriteProfileString(section,Utf8ToWide(e.hostKey).c_str(),record.c_str()))success=false;
+    }
+    if(!success||!app->WriteProfileString(section,L"Session",token.c_str()))
+        AppendLog("WARN: incomplete inventory cache; recheck at next start");
+}
+void CFServerDlg::OnRebuildProcessed(){
+    if(!running_||!inventory_)return;
+    RefreshClientList();
+    size_t count=0;
+    for(const auto& e:clientPresence_.Entries()){
+        if(e.online||source_notes::Diagnostic(e.hostKey))continue;
+        if(!checkedClientKeys_.empty()&&!checkedClientKeys_.count(ClientPresence::Identity(e)))continue;
+        inventory_->Register(e.hostKey,e.watchRoot,e.files.known,{},true);
+        ++count;
+    }
+    AppendLog(count?"Rebuild Processed: OFF folders requested="+std::to_string(count):
+        "Rebuild Processed: no OFF folders in selection");
+    RefreshClientList();
+}
+
+void CFServerDlg::OnExportClients() {
+    if(clientRowsUpdating_ || hostRows_.empty())return;
+    // Both dialogs pump messages. Do not read a new row number or live value afterwards.
+    try{
+        auto rows=hostRows_;
+        std::vector<bool> selected;
+        size_t count=0;
+        for(const auto& key:displayedClientKeys_){
+            bool checked=checkedClientKeys_.count(key)!=0;
+            selected.push_back(checked);
+            count+=checked;
+        }
+        if(count&&count!=rows.size()){
+            CMenu scope;scope.CreatePopupMenu();
+            CStringW title;
+            title.Format(L"Selected folders (%zu)",count);
+            scope.AppendMenu(MF_STRING,1,title);
+            title.Format(L"All folders (%zu)",rows.size());
+            scope.AppendMenu(MF_STRING,2,title);
+            scope.SetDefaultItem(1);
+            CRect r;GetDlgItem(IDC_BTN_CLIENTS_EXPORT)->GetWindowRect(r);
+            const auto choice=scope.TrackPopupMenu(TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTALIGN,
+                r.right,r.bottom,this);
+            if(!choice)return;
+            if(choice==1){
+                std::vector<host_report::Row> subset;
+                for(size_t i=0;i<rows.size();++i)if(selected[i])subset.push_back(std::move(rows[i]));
+                rows.swap(subset);
+            }
+        }
+        CFileDialog save(FALSE,L"xlsx",L"FileSync-Clients",
+            OFN_OVERWRITEPROMPT|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR,
+            L"Excel Workbook (*.xlsx)|*.xlsx|CSV UTF-8 (*.csv)|*.csv||",this);
+        if(save.DoModal()!=IDOK)return;
+        auto ext=save.GetFileExt();
+        if(ext.CompareNoCase(L"xlsx")!=0&&ext.CompareNoCase(L"csv")!=0){
+            MessageBox(L"Choose an .xlsx or .csv filename.",L"Export",MB_ICONWARNING);return;
+        }
+        CWaitCursor wait;
+        auto bytes=ext.CompareNoCase(L"csv")==0?host_report::Csv(rows):host_report::Xlsx(rows);
+        const DWORD error=SaveClientReport(save.GetPathName().GetString(),bytes);
+        if(error){
+            CStringW msg;msg.Format(L"Cannot save report. Windows error %lu.",error);
+            MessageBox(msg,L"Export",MB_ICONERROR);
+        }
+    }catch(const std::exception&){
+        MessageBox(L"Cannot create report. Check field lengths and available memory.",L"Export",MB_ICONERROR);
     }
 }
 
@@ -1518,27 +1636,95 @@ void CFServerDlg::OnBnClickedExeCopy() {
     }
 }
 
+BOOL HostListControl::OnNotify(WPARAM w,LPARAM l,LRESULT* result){
+    auto* h=reinterpret_cast<NMHDR*>(l);
+    if(h&&h->code==NM_CUSTOMDRAW&&h->hwndFrom==ListView_GetHeader(m_hWnd)){
+        auto& d=*reinterpret_cast<NMCUSTOMDRAW*>(l);
+        if(d.dwDrawStage==CDDS_PREPAINT){
+            *result=CDRF_NOTIFYITEMDRAW;return TRUE;
+        }
+        if(d.dwDrawStage==CDDS_ITEMPREPAINT&&d.dwItemSpec<16){
+            HIGHCONTRASTW hc{sizeof(hc)};
+            const bool contrast=SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(hc),&hc,0)
+                &&(hc.dwFlags&HCF_HIGHCONTRASTON);
+            auto* dc=CDC::FromHandle(d.hdc);
+            const auto saved=dc->SaveDC();
+            CRect r(d.rc);
+            dc->FillSolidRect(r,contrast?GetSysColor(COLOR_BTNFACE):RGB(229,238,248));
+            dc->FillSolidRect(r.right-1,r.top,1,r.Height(),GetSysColor(COLOR_3DSHADOW));
+            dc->SetBkMode(TRANSPARENT);
+            dc->SetTextColor(contrast?GetSysColor(COLOR_BTNTEXT):RGB(33,69,102));
+            if(auto* f=GetHeaderCtrl()->GetFont())dc->SelectObject(f);
+            const auto text=Utf8ToWide(host_report::Headers[(d.dwItemSpec+1)%16]);
+            r.DeflateRect(3,0);
+            dc->DrawText(text.c_str(),r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+            dc->RestoreDC(saved);
+            *result=CDRF_SKIPDEFAULT;return TRUE;
+        }
+    }
+    return CListCtrl::OnNotify(w,l,result);
+}
+
 void CFServerDlg::OnClientHealthDraw(NMHDR* pNMHDR,LRESULT* pResult){
     auto* draw=reinterpret_cast<NMLVCUSTOMDRAW*>(pNMHDR);
     *pResult=CDRF_DODEFAULT;
-    if (appearance_.HighContrast()) return;
     switch(draw->nmcd.dwDrawStage){
     case CDDS_PREPAINT:*pResult=CDRF_NOTIFYITEMDRAW;return;
     case CDDS_ITEMPREPAINT:*pResult=CDRF_NOTIFYSUBITEMDRAW;return;
     case CDDS_ITEMPREPAINT|CDDS_SUBITEM:break;
     default:return;
     }
-    if(draw->iSubItem!=kHealthColumn)return;
     const auto row=static_cast<size_t>(draw->nmcd.dwItemSpec);
     const auto& entries=clientPresence_.Entries();
-    if(row>=entries.size()||row>=displayedClientKeys_.size()||
-       displayedClientKeys_[row]!=fsyn::ClientPresence::Identity(entries[row])||
-       (listClients_.GetItemState(static_cast<int>(row),LVIS_SELECTED)&LVIS_SELECTED))return;
+    if(row>=entries.size()||row>=hostRows_.size()||row>=displayedClientKeys_.size())return;
+    const auto& data=hostRows_[row];
+    const bool contrast=appearance_.HighContrast();
+    const COLORREF band=contrast?GetSysColor(COLOR_WINDOW):data.alternate?RGB(240,247,255):RGB(255,255,255);
+    const auto index=static_cast<int>(row);
+    if(draw->iSubItem==kIpColumn){
+        CRect rect;
+        if(!listClients_.GetSubItemRect(index,kIpColumn,LVIR_BOUNDS,rect))return;
+        *pResult=CDRF_SKIPDEFAULT;
+        CDC* dc=CDC::FromHandle(draw->nmcd.hdc);
+        dc->FillSolidRect(rect,band);
+        if(data.groupStart!=row)return;
+        size_t checked=0,end=row;
+        while(end<hostRows_.size()&&hostRows_[end].groupStart==row){
+            checked+=checkedClientKeys_.count(displayedClientKeys_[end++]);
+        }
+        const auto saved=dc->SaveDC();
+        if(clientBold_.GetSafeHandle())dc->SelectObject(&clientBold_);
+        const auto label=Utf8ToWide(data.cells[0]);
+        const auto size=dc->GetTextExtent(label.c_str(),static_cast<int>(label.size()));
+        int side=(std::max)(10,(std::min)(GetSystemMetrics(SM_CXMENUCHECK),rect.Height()-2));
+        int x=rect.left+(std::max)(2,(rect.Width()-static_cast<int>(size.cx)-side-5)/2),y=rect.CenterPoint().y-side/2;
+        CRect box(x,y,x+side,y+side);
+        dc->DrawFrameControl(box,DFC_BUTTON,checked&&checked!=end-row?DFCS_BUTTON3STATE|DFCS_CHECKED:
+            DFCS_BUTTONCHECK|(checked?DFCS_CHECKED:0));
+        dc->SetBkMode(TRANSPARENT);
+        dc->SetTextColor(contrast?GetSysColor(COLOR_WINDOWTEXT):RGB(23,79,135));
+        rect.left=box.right+5;
+        dc->DrawText(label.c_str(),&rect,DT_SINGLELINE|DT_LEFT|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+        dc->RestoreDC(saved);
+        return;
+    }
+    if(contrast || (listClients_.GetItemState(index,LVIS_SELECTED)&LVIS_SELECTED))return;
+    draw->clrTextBk=band;
+    draw->clrText=GetSysColor(COLOR_WINDOWTEXT);
+    if(draw->iSubItem==2){
+        switch(data.state){
+        case HostRowState::Syncing:draw->clrTextBk=RGB(255,244,201);draw->clrText=RGB(128,84,0);break;
+        case HostRowState::Done:draw->clrTextBk=RGB(218,245,231);draw->clrText=RGB(8,96,62);break;
+        case HostRowState::Error:draw->clrTextBk=RGB(255,224,224);draw->clrText=RGB(165,22,34);break;
+        case HostRowState::Paused:draw->clrTextBk=RGB(255,231,203);draw->clrText=RGB(156,67,2);break;
+        default:draw->clrTextBk=RGB(235,239,244);draw->clrText=RGB(32,37,43);break;
+        }
+        return;
+    }
+    if(draw->iSubItem!=kHealthColumn)return;
     const auto& e=entries[row];
     using client_health::Level;
     const auto level=e.health.Status(e.online,client_health::NowMs());
-    // Keep sync icons and existing Status/Total columns independent. Only
-    // the Health cell is highlighted; selected rows retain system colors.
     switch(level){
         case Level::Critical:draw->clrText=RGB(140,16,16);draw->clrTextBk=RGB(255,220,220);break;
         case Level::Warning:case Level::Stale:draw->clrText=RGB(111,70,0);draw->clrTextBk=RGB(255,236,160);break;
@@ -1615,13 +1801,23 @@ void CFServerDlg::ReconcileSourceNotes() {
 }
 
 CStringW CFServerDlg::NoteLabel(const ClientPresence::Entry& entry) const {
+    if(!entry.relocatedRoot.empty())return L"Đường dẫn đã bị thay đổi";
+    if(pausedHosts_->IsPaused(entry.hostKey))return L"Paused by operator";
     const auto* history=sourceNotes_.Find(entry.hostKey);
-    if (history && ((!history->front().resolved && !history->front().Advisory()) ||
-        (entry.online && history->front().Advisory())))
-        return Utf8ToWide(history->front().Summary()).c_str();
-    if (!entry.online) return pausedHosts_->IsPaused(entry.hostKey) ? L"Paused by operator" : L"Offline - cause unknown";
-    if (!history && entry.syncState!=HostSyncState::Done && entry.health.known &&
-        entry.health.report.reconnectAttempts)
+    if(history){
+        const auto& r=history->front();
+        if(!r.resolved&&!r.Advisory()){
+            auto reason=source_notes::Label(r.note);
+            if(reason=="Client diagnostic")reason=r.note.code;
+            if(r.note.error)reason+=" ("+std::to_string(r.note.error)+")";
+            return Utf8ToWide(reason).c_str();
+        }
+        if(entry.online&&r.Advisory())return L"Path change reported";
+    }
+    if(!entry.online)return entry.files.partial?L"Inventory incomplete":L"No disconnect reason";
+    if(entry.syncState==HostSyncState::Error)return L"File transfer failed";
+    if(!history && entry.syncState!=HostSyncState::Done && entry.health.known &&
+       entry.health.report.reconnectAttempts && entry.health.Reason()!="None")
         return Utf8ToWide("Last retry: "+entry.health.Reason()).c_str();
     return L"";
 }
@@ -1636,7 +1832,8 @@ void CFServerDlg::ShowSourceNote(const ClientPresence::Entry& entry) {
     };
     CStringW report=L"Client IP  ";
     report+=field(entry.ip);
-    report+=L"\r\nWatch folder  "; report+=field(entry.watchRoot);
+    report+=L"\r\nWatch folder  "; report+=field(entry.relocatedRoot.empty()?entry.watchRoot:entry.relocatedRoot);
+    if(!entry.relocatedRoot.empty()){report+=L"\r\nStorage mapping  ";report+=field(entry.watchRoot);}
     report+=L"\r\nStatus  "; report+=ClientStatusLabel(entry);
     if (entry.offlineSince) {report+=L"\r\nOffline since  ";report+=stamp(entry.offlineSince);}
     if (const auto* h=sourceNotes_.Find(entry.hostKey)) {
@@ -1667,22 +1864,16 @@ void CFServerDlg::ShowSourceNote(const ClientPresence::Entry& entry) {
 
 CStringW CFServerDlg::ClientStatusLabel(const fsyn::ClientPresence::Entry& entry) const {
     const bool paused = pausedHosts_->IsPaused(entry.hostKey);
-    if (!paused && !entry.online) {
-        if (const auto* h=sourceNotes_.Find(entry.hostKey)) {
-            const auto& record=h->front();
-            const auto& action=record.note.action;
-            if (!record.resolved && (action=="BLOCKED" || action=="AUTO PAUSED" ||
-                action=="STOPPED" || action=="RETRYING")) return Utf8ToWide(action).c_str();
-        }
+    if(!entry.online&&!paused) {
+        if(!entry.offlineSince||entry.offlineSince>source_notes::MaxTime)return L"OFF --";
+        return CTime(static_cast<__time64_t>(entry.offlineSince)).Format(L"OFF %Y-%m-%d %H:%M:%S");
     }
     switch (fsyn::HostRowStatus(entry.online, paused, entry.syncState)) {
         case fsyn::HostRowState::Syncing: return L"SYNCING";
         case fsyn::HostRowState::Done: return L"DONE";
         case fsyn::HostRowState::Error: return L"ERROR";
         case fsyn::HostRowState::Paused: return entry.online ? L"PAUSING" : L"PAUSED";
-        default:
-            if (!entry.offlineSince || entry.offlineSince > 32535215999ull) return L"Offline (unknown)";
-            return CTime(static_cast<__time64_t>(entry.offlineSince)).Format(L"%Y-%m-%d %H:%M:%S");
+        default:return L"OFF --";
     }
 }
 
@@ -1735,8 +1926,9 @@ void CFServerDlg::RefreshClientList() {
         }
     }
     ReconcileSourceNotes();
-    clientPresence_.SortForDisplay([&](const std::string& key){return pausedHosts_->IsPaused(key);});
+    clientPresence_.SortGroupedForDisplay([&](const std::string& key){return pausedHosts_->IsPaused(key);});
     const auto& entries=clientPresence_.Entries();
+    GetDlgItem(IDC_REBUILD_PROCESSED)->EnableWindow(running_&&inventory_&&!entries.empty());
     std::vector<std::string> nextKeys;
     nextKeys.reserve(entries.size());
     for(const auto& entry:entries) nextKeys.push_back(fsyn::ClientPresence::Identity(entry));
@@ -1762,42 +1954,52 @@ void CFServerDlg::RefreshClientList() {
     }
     if(rebuild) RebuildTree();
     const auto healthNow=client_health::NowMs();
+    const bool repeat=IsDlgButtonChecked(IDC_REPEAT_IP)==BST_CHECKED;
+    hostRows_.resize(entries.size());
+    hostCounts_={};
+    bool alternate=false;
+    unsigned group=0;
     for(size_t i=0;i<entries.size();++i) {
-        const auto& entry=entries[i];
-        const int row=static_cast<int>(i);
-        const CStringW note=NoteLabel(entry);
-        const CStringW watchRoot=fsyn::Utf8ToWide(entry.watchRoot).c_str();
-        CStringW hostLabel=watchRoot.IsEmpty()?CStringW(L"(WatchRoot unavailable)"):watchRoot;
-        if (source_notes::Diagnostic(entry.hostKey)) hostLabel.Insert(0, L"[Diagnostic] ");
-        else if (latestOnlyRelayPolicy_->IsEnabled(entry.ip)) hostLabel.Insert(0, L"[Latest only] ");
-        const auto status = ClientStatusLabel(entry);
-        const CStringW fileProgress=fsyn::Utf8ToWide(entry.files.Label()).c_str();
-        const CStringW queueInfo=fsyn::Utf8ToWide(entry.queue.Label()).c_str();
-        if(row>=listClients_.GetItemCount()) {
-            listClients_.InsertItem(row,hostLabel);
-            listClients_.SetItemText(row,1,note);
-            listClients_.SetItemText(row,2,status);
-            listClients_.SetItemText(row,3,fileProgress);
-            listClients_.SetItemText(row,4,queueInfo);
-        } else {
-            if(listClients_.GetItemText(row,0)!=hostLabel) listClients_.SetItemText(row,0,hostLabel);
-            if(listClients_.GetItemText(row,1)!=note) listClients_.SetItemText(row,1,note);
-            if(listClients_.GetItemText(row,2)!=status) listClients_.SetItemText(row,2,status);
-            if(listClients_.GetItemText(row,3)!=fileProgress) listClients_.SetItemText(row,3,fileProgress);
-            if(listClients_.GetItemText(row,4)!=queueInfo)listClients_.SetItemText(row,4,queueInfo);
+        const auto& e=entries[i];
+        const auto& h=e.health;
+        if(i&&e.ip!=entries[i-1].ip){alternate=!alternate;group=static_cast<unsigned>(i);}
+        const bool diagnostic=source_notes::Diagnostic(e.hostKey);
+        auto files=e.files;
+        auto reason=WideToUtf8(NoteLabel(e).GetString());
+        if(!diagnostic&&!e.online&&inventory_){
+            if(running_)inventory_->Register(e.hostKey,e.watchRoot,e.files.known);
+            const auto v=inventory_->Get(e.hostKey);
+            if(v.replacing)files=v.files;
+            if(v.uncertain)hostCounts_.incomplete=true;
+            if(!v.note.empty()){
+                if(reason.empty()||reason=="No disconnect reason"||reason=="Inventory incomplete")reason=v.note;
+                else reason=v.note+" | "+reason;
+            }
         }
-        const auto& h=entry.health;
-        const auto setHealth=[&](int col,const std::string& value){
-            const CStringW text=fsyn::Utf8ToWide(value).c_str();
-            if(listClients_.GetItemText(row,col)!=text)listClients_.SetItemText(row,col,text);
-        };
-        setHealth(5,h.StatusLabel(entry.online,healthNow));
-        setHealth(6,h.Usage());setHealth(7,h.WalSize());setHealth(8,h.WalPending());setHealth(9,h.DiskFree());
-        setHealth(10,h.Attempts());setHealth(11,h.Reason());
-        const auto hb=HealthHeartbeatLabel(h.heartbeatWallSeconds);
-        if(listClients_.GetItemText(row,12)!=hb)listClients_.SetItemText(row,12,hb);
-        setHealth(13,entry.online&&h.connected?client_health::Snapshot::Duration(h.uptimeSeconds/5*5):"--");
-        setHealth(14,(entry.online&&h.connected?std::to_string(h.rxAgeSeconds/5*5)+"s":std::string("--"))+" / "+h.ReportAge(healthNow));
+        if(!diagnostic)hostCounts_.Add(files,e.online);
+        std::string label=repeat?e.ip+" - ":"";
+        if(diagnostic)label+="[Diagnostic] ";
+        else if(latestOnlyRelayPolicy_->IsEnabled(e.ip))label+="[Latest only] ";
+        const auto& shownRoot=e.relocatedRoot.empty()?e.watchRoot:e.relocatedRoot;
+        label+=shownRoot.empty()?"(WatchRoot unavailable)":shownRoot;
+        host_report::Row next;
+        next.alternate=alternate;next.groupStart=group;
+        next.state=HostRowStatus(e.online,pausedHosts_->IsPaused(e.hostKey),e.syncState);
+        next.cells={e.ip,label,reason,WideToUtf8(ClientStatusLabel(e).GetString()),
+            host_report::Files(files),e.queue.Label(),h.StatusLabel(e.online,healthNow),
+            h.Usage(),h.WalSize(),h.WalPending(),h.DiskFree(),h.Attempts(),h.Reason(),
+            WideToUtf8(HealthHeartbeatLabel(h.heartbeatWallSeconds).GetString()),
+            e.online&&h.connected?client_health::Snapshot::Duration(h.uptimeSeconds/5*5):"--",
+            (e.online&&h.connected?std::to_string(h.rxAgeSeconds/5*5)+"s":std::string("--"))+" / "+h.ReportAge(healthNow)};
+        const int row=static_cast<int>(i);
+        if(row>=listClients_.GetItemCount())listClients_.InsertItem(row,L"");
+        for(size_t j=0;j<next.cells.size();++j){
+            if(!reordered&&next.cells[j]==hostRows_[i].cells[j])continue;
+            auto value=Utf8ToWide(next.cells[j]);
+            if(j==3)value.insert(0,L"● ");
+            listClients_.SetItemText(row,LogicalColumn(j),value.c_str());
+        }
+        hostRows_[i]=std::move(next);
     }
     // The history can shrink after Delete, ServerRoot changes or startup
     // reconciliation. Do not leave stale ListCtrl rows from the old view.
@@ -1817,7 +2019,7 @@ void CFServerDlg::RefreshClientList() {
         if(selected>=0) listClients_.SetItemState(selected,LVIS_SELECTED,LVIS_SELECTED);
         if(focused>=0) listClients_.SetItemState(focused,LVIS_FOCUSED,LVIS_FOCUSED);
     }
-    UpdateClientStatusIcons();
+    RefreshTransferProgress();
     if(reordered) {listClients_.SetRedraw(TRUE);listClients_.Invalidate(FALSE);}
     clientRowsUpdating_=false;
     UpdateDashboardCounts();
@@ -1961,6 +2163,7 @@ void CFServerDlg::AddTreePath(const std::string& relPath) {
 }
 
 void CFServerDlg::LoadStoredHosts() {
+    if(!running_&&!stopping_)inventory_.reset();
     SaveSourceNotes(true);
     CStringW root;
     GetDlgItem(IDC_EDIT_ROOT)->GetWindowTextW(root);
@@ -1972,7 +2175,7 @@ void CFServerDlg::LoadStoredHosts() {
         pendingSourceNotes_.clear();
     }
     storedHostRoots_.clear();syncedIPs_.clear();clientPresence_.Clear();checkedClientKeys_.clear();
-    displayedClientKeys_.clear();
+    displayedClientKeys_.clear();hostRows_.clear();hostCounts_={};
     listClients_.DeleteAllItems();
     {
         std::lock_guard<std::mutex> lock(treeQueueMu_);
@@ -2084,11 +2287,18 @@ void CFServerDlg::LoadStoredHosts() {
         storedHostRoots_[hostKey]=static_cast<LPCWSTR>(source);
         if(!hiddenHistory_->IsPaused(fsyn::WideToUtf8(hostKey))) {
             const auto historyText = AfxGetApp()->GetProfileString(historySection.c_str(), hostKey.c_str(), L"");
-            const auto history = fsyn::ClientPresence::OfflineHistory::Parse(
+            auto history = fsyn::ClientPresence::OfflineHistory::Parse(
                 fsyn::WideToUtf8(static_cast<LPCWSTR>(historyText)));
+            if(historyText.IsEmpty()){
+                // Legacy OFF totals counted ACKs and cannot safely become unique counts.
+                const auto legacy=profileSection+L"_OfflineV1";
+                auto text=AfxGetApp()->GetProfileString(legacy.c_str(),hostKey.c_str(),L"");
+                history.since=fsyn::ClientPresence::OfflineHistory::Parse(WideToUtf8(text.GetString())).since;
+            }
             clientPresence_.RememberOffline(fsyn::WideToUtf8(hostKey),ip8,
                 fsyn::WideToUtf8(static_cast<LPCWSTR>(source)), history,
-                AfxGetApp()->GetProfileInt(modeSection.c_str(), hostKey.c_str(), 0) != 0);
+                AfxGetApp()->GetProfileInt(modeSection.c_str(), hostKey.c_str(), 0) != 0,
+                source.IsEmpty()?std::string{}:moves::Latest(loadedTreeRoot_,fsyn::WideToUtf8(hostKey)));
         }
         // Count IPs with physical data; do NOT count metadata-only directories.
         const auto dataDir=base/physical;
@@ -2345,7 +2555,7 @@ std::wstring ExplainNetworkError(DWORD code) {
 void CFServerDlg::OpenClientDataFolder(const fsyn::ClientPresence::Entry& entry) {
     // WatchRoot is informational only; it must never change ServerRoot or the
     // persistent hostKey/storage layout. The IP is the authenticated TCP peer.
-    const std::wstring localRoot = fsyn::Utf8ToWide(entry.watchRoot);
+    const std::wstring localRoot = fsyn::Utf8ToWide(entry.relocatedRoot.empty()?entry.watchRoot:entry.relocatedRoot);
     const auto paths = fsyn::ui_path::CandidateSharePaths(entry.ip, localRoot);
     if (paths.empty()) {
         CStringW msg;
@@ -2489,8 +2699,15 @@ void CFServerDlg::OnNmDblClickClients(NMHDR* pNMHDR, LRESULT* pResult) {
     if (row < 0 || static_cast<size_t>(row) >= entries.size()) return;
     UINT hit = 0;
     listClients_.HitTest(activation->ptAction, &hit);
-    if (hit & LVHT_ONITEMSTATEICON) return;
+    // In full-row mode HitTest can return LVHT_ONITEM (all bits) over a subitem.
+    if (activation->iSubItem==kIpColumn ||
+        (activation->iSubItem==0 && (hit & LVHT_ONITEMSTATEICON))) return;
     const auto entry=entries[static_cast<size_t>(row)];
+    if(activation->iSubItem==1 && !entry.relocatedRoot.empty()){
+        PathHistoryDialog history(this,loadedTreeRoot_,entry.hostKey);
+        if(history.DoModal()==IDC_PATH_DETAILS)ShowSourceNote(entry);
+        return;
+    }
     if(activation->iSubItem==1 || source_notes::Diagnostic(entry.hostKey)){
         ShowSourceNote(entry);
         return;

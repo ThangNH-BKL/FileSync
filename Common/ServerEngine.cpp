@@ -15,6 +15,7 @@
 #include "RetentionHistory.h"
 #include "VerifiedUnchangedIndex.h"
 #include <cstdlib>
+#include "OfflineInventory.inl"
 
 namespace fsyn {
 
@@ -189,10 +190,18 @@ bool ServerEngine::Start() {
         sched_.get(), [this](bool in) { OnSchedulerFlip(in); });
     schedThread_->Start();
 
+    if(cfg_.inventory){
+        cfg_.inventory->Sweep(cfg_.autoDeleteAfter7Days);
+        try{inventoryThread_=std::thread([this]{
+            try{cfg_.inventory->Run(stop_,*transferControl_);}
+            catch(...){log_->Log(LogLevel::Warn,"Offline inventory unavailable");}
+        });}catch(...){log_->Log(LogLevel::Warn,"Cannot start offline inventory");}
+    }
     if(cfg_.autoDeleteAfter7Days) {
         log_->Log(LogLevel::Warn,"RETENTION_7D enabled: permanent local Data deletion; durable deletion history; no-resync optional");
         try { retentionThread_=std::thread(&ServerEngine::RetentionThreadProc,this); }
         catch(const std::exception& e) {
+            if(cfg_.inventory)cfg_.inventory->Sweep(false);
             log_->Log(LogLevel::Error,std::string("RETENTION_7D worker failed to start: ")+e.what());
             Stop();return false;
         }
@@ -214,6 +223,7 @@ void ServerEngine::Stop() {
     if (acceptThread_.joinable()) acceptThread_.join();
     if (flowMonitorThread_.joinable()) flowMonitorThread_.join();
     if (retentionThread_.joinable()) retentionThread_.join();
+    if (inventoryThread_.joinable()) inventoryThread_.join();
 
     // Never block joining a session worker while holding sessionsMu_.
     std::vector<std::unique_ptr<ClientSession>> stopping;
@@ -262,6 +272,7 @@ void ServerEngine::RetentionThreadProc() {
     // checked frequently, even during the idle interval. No overlapping scans.
     while(!stop_.load()) {
         try {
+            if(cfg_.inventory)cfg_.inventory->Sweep(true);
             retention::Sweeper sweep(cfg_.serverRootUtf16,stop_,log_.get(),
                 [this](const std::wstring& sourceRoot,const std::wstring& physical){
                     std::string id;
@@ -272,7 +283,12 @@ void ServerEngine::RetentionThreadProc() {
                         return !cfg_.noResyncDeleted;
                     }
                     return deletionHistory_ && deletionHistory_->Remember(physical,id);
-                });
+                },[this](const std::wstring& root,const std::wstring& path){
+                    if(cfg_.inventory)cfg_.inventory->Deleted(root,path);
+                    return true;
+                },cfg_.inventory?retention::InventorySummary([this](const std::wstring& root,HANDLE h,uint64_t n){
+                    cfg_.inventory->Offer(root,h,n);
+                }):retention::InventorySummary{});
             const auto s=sweep.Run();
             log_->Log(LogLevel::Info,"RETENTION_7D sweep visited="+std::to_string(s.visited)+
                 " deleted="+std::to_string(s.deleted)+" bytes="+std::to_string(s.bytes)+
@@ -284,6 +300,7 @@ void ServerEngine::RetentionThreadProc() {
             // Some files may have been removed before a filesystem exception.
             if(ui_) ui_->OnRetentionSweep();
         }
+        if(cfg_.inventory)cfg_.inventory->Sweep(false);
         for(unsigned i=0;i<36000 && !stop_.load();++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
@@ -384,6 +401,9 @@ void ServerEngine::AdmitSocket(SOCKET client,const sockaddr_in& peer) {
         p.expectedToken = cfg_.token;
         p.filter = filter_;
         p.transferControl = transferControl_;
+        if(cfg_.inventory)p.inventoryConnection=[tracker=cfg_.inventory](const std::string& key,bool online){
+            tracker->Connection(key,online);
+        };
         p.hostKeyPolicy = cfg_.hostKeyPolicy;
         p.retentionEnabled = cfg_.autoDeleteAfter7Days;
         p.noResyncDeleted = cfg_.noResyncDeleted;

@@ -1,0 +1,27 @@
+Log đang nhầm lẫn khi ghi phát hiện đường dẫn thay đổi 
+Ví dụ: đường dẫn cũ là D:\A 
+       đường dẫn mới là D:\A\TEST
+	cần ghi log là : 2026-12-11 15:20:30.901 [INFO] ip=192.168.0.97  Folder change [OLD] D:\A -> [NEW FOLDER] D:\A\TEST
+    Khi click đúp vào ô Note của Client Folder hiển thị lần lượt lịch sử thay đổi folder :    
+	 1: 2026-12-11 15:20:30.901 [INFO] ip=192.168.0.97  Folder change [OLD] D:\A -> [NEW FOLDER] D:\A\TEST
+	 2: 2026-1-11 15:20:30.901 [INFO] ip=192.168.0.97  Folder change [OLD] D:\A -> [NEW FOLDER] D:\A\TEST\TEST1
+	 
+2026-12-24 17:12:48.468 [INFO] ip=107.120.26.191 root="C:\NEWMODEL\6.WGO5_T_OIS_EVT1.1_Main2_261215" | SOURCE_DELETED_SKIP "TEST\NG_log\20261220_0410_1571CD45E570_PASS.rtf" phase=before_offer
+Hãy loại bỏ cả việc ghi log thông báo đồng bộ lỗi như ở trên  SOURCE_DELETE_OBSERVED và SOURCE_DELETE_SKIP
+
+
+Processed vẫn đang hiển thị sai . 
+Processed = số file đã đồng bộ được / tổng số file cần đồng bộ . 
+tổng số file cần đồng bộ khi thay đổi đường dẫn cần loading lại để đếm chính xác số file , giống như khi ấn button start , vì hiện tại có vẻ như vẫn đang cộng dồn số file đã đồng bộ + số file ở đường dẫn mới 
+
+
+7.  1.ASK5_TELE_SINGLE_OC_EVT1.1_MAIN_BUILD8_261113 
+ 1. là thứ tự công đoạn . 
+ 2. ASK5 là tên dự án 
+ 3. TELE là loại dự án 
+ 4. SINGLE là loại hình kiểm tra
+ 5. OC là công đoạn kiểm tra 
+ 6. EVT1.1 là giai đoạn kiểm tra
+ 7. MAIN là dự án đánh giá dạng chính hay phụ 
+ 8. BUILD8 là phiên bản xây dựng 
+ 9. 261113 là phiên bản phần mềm kiểm tra . 

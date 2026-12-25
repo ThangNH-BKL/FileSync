@@ -50,57 +50,107 @@ namespace {
 // Logical item 0 retains native ListView checkboxes on the folder.
 class PathHistoryDialog final:public CDialogEx{
     const std::wstring root_;
-    const std::string key_;
-    std::vector<LONGLONG> ends_;
-    LONGLONG previous_=0;
+    const std::string key_,original_;
+    const CStringW title_,folder_;
+    struct Page {LONGLONG offset;uint64_t first;};
+    std::vector<Page> ends_{{0,1}};
+    LONGLONG previous_=0,size_=0;
+    uint64_t nextNumber_=1;
+    void ShowLatest(moves::Log& file){
+        // Read just the last complete transition, independently of the visible page.
+        std::string data;
+        LONGLONG start=0;
+        if(!file.Read(file.size,data,start,16384))return;
+        data.pop_back();
+        if(!data.empty()&&data.back()=='\r')data.pop_back();
+        const auto split=data.rfind('\n');
+        const auto line=data.substr(split==std::string::npos?0:split+1);
+        const auto sep=line.find('\t',25);
+        if(sep==std::string::npos || line.find('\t')!=24 ||
+           moves::LocalStamp(line.substr(0,24)).size()!=23)return;
+        const auto prior=line.substr(25,sep-25),next=line.substr(sep+1);
+        if(!moves::Valid(prior)||!moves::Valid(next))return;
+        SetDlgItemText(IDC_PATH_OLD,Utf8ToWide(moves::CleanPath(prior)).c_str());
+        SetDlgItemText(IDC_PATH_NEW,Utf8ToWide(moves::CleanPath(next)).c_str());
+    }
     void ShowPage(){
+        CStringW heading;
+        heading.Format(L"Folder changes    |    Oldest first    |    Server local time    |    Page %u",
+            static_cast<unsigned>(ends_.size()));
+        SetDlgItemText(IDC_PATH_HEADING,heading);
         moves::Log file;
-        std::string page;
-        previous_=0;
-        if(file.Open(root_,key_,false)&&file.size){
-            if(ends_.empty())ends_.push_back(file.size);
-            if(!file.Read(ends_.back(),page,previous_)){page.clear();previous_=0;}
-        }
         CStringW text;
-        if(page.empty())text=L"Path history is unavailable. Check storage access.";
-        else {
-            // Most recent change first, keeping complete Unicode lines on each page.
-            size_t end=page.size();
-            while(end){
-                auto sep=page.rfind('\n',end-2);
-                const auto begin=sep==std::string::npos?0:sep+1;
-                auto line=page.substr(begin,end-begin);
-                auto t=line.find('\t');
-                if(t!=std::string::npos)line.replace(t,1,"  |  ");
-                t=line.find('\t');
-                if(t!=std::string::npos)line.replace(t,1,"  ->  ");
-                text+=Utf8ToWide(line).c_str();
-                end=begin;
+        previous_=0;
+        // Only an established source can supply a binding. A diagnostic row
+        // has no authority to select a file from the storage root.
+        const bool diagnostic=source_notes::Diagnostic(key_);
+        const bool opened=!diagnostic && !root_.empty() && file.Open(root_,key_,false);
+        if(opened&&file.size){
+            if(!size_){size_=file.size;ShowLatest(file);}
+            auto current=ends_.back();
+            const auto bytes=(std::min)(LONGLONG(24000),size_-current.offset);
+            std::string data;
+            DWORD got=0;
+            if(bytes>0&&file.size>=size_&&file.Seek(current.offset)){
+                data.resize(size_t(bytes));
+                if(!ReadFile(file.h,data.data(),DWORD(bytes),&got,nullptr)||got!=bytes)data.clear();
             }
+            size_t begin=0;
+            nextNumber_=current.first;
+            while(begin<data.size()){
+                auto end=data.find('\n',begin);
+                if(end==std::string::npos)break;
+                auto line=data.substr(begin,end-begin);
+                if(!line.empty()&&line.back()=='\r')line.pop_back();
+                const auto a=line.find('\t'),b=line.rfind('\t');
+                const auto stamp=moves::LocalStamp(line.substr(0,a));
+                if(a!=24 || a>=b || line.find('\t',a+1)!=b || stamp.size()!=23 ||
+                   !moves::Valid(line.substr(a+1,b-a-1)) || !moves::Valid(line.substr(b+1))){
+                    text+=L"Invalid folder history record. Check the history file.\r\n";
+                    begin=0;
+                    break;
+                }
+                const auto msg=moves::Message(key_,original_,line.substr(a+1,b-a-1),line.substr(b+1));
+                text+=Utf8ToWide(std::to_string(nextNumber_++)+": "+stamp+
+                    " [INFO] "+msg+"\r\n").c_str();
+                begin=end+1;
+                if(text.GetLength()>48000)break;
+            }
+            if(!text.IsEmpty()&&begin&&current.offset+LONGLONG(begin)<size_)previous_=current.offset+begin;
+        }
+        if(text.IsEmpty()){
+            if(diagnostic)text=L"No confirmed folder history for this diagnostic entry.";
+            else if(opened && !file.size && !size_)text=L"No folder change history recorded.";
+            else text=L"Cannot read folder history. Check the storage path and permissions.";
         }
         SetDlgItemText(IDC_PATH_HISTORY,text);
         SendDlgItemMessage(IDC_PATH_HISTORY,EM_SETSEL,0,0);
-        GetDlgItem(IDC_PATH_OLDER)->EnableWindow(previous_>0);
-        GetDlgItem(IDC_PATH_NEWER)->EnableWindow(ends_.size()>1);
+        GetDlgItem(IDC_PATH_NEWER)->EnableWindow(previous_>0);
+        GetDlgItem(IDC_PATH_OLDER)->EnableWindow(ends_.size()>1);
     }
     BOOL OnInitDialog() override{
         CDialogEx::OnInitDialog();
-        SetWindowTextW((L"Client folder history - "+Utf8ToWide(key_)).c_str());
+        SetWindowTextW(title_);
+        SetDlgItemText(IDC_PATH_FOLDER,folder_);
+        SetDlgItemText(IDC_PATH_OLD,L"Not recorded");
+        SetDlgItemText(IDC_PATH_NEW,L"Not recorded");
         SendDlgItemMessage(IDC_PATH_HISTORY,EM_SETLIMITTEXT,100000);
         ShowPage();
         return TRUE;
     }
     BOOL OnCommand(WPARAM w,LPARAM l) override{
         switch(LOWORD(w)){
-        case IDC_PATH_OLDER:if(previous_){ends_.push_back(previous_);ShowPage();}return TRUE;
-        case IDC_PATH_NEWER:if(ends_.size()>1){ends_.pop_back();ShowPage();}return TRUE;
-        case IDC_PATH_DETAILS:EndDialog(IDC_PATH_DETAILS);return TRUE;
+        case IDC_PATH_NEWER:if(previous_){ends_.push_back({previous_,nextNumber_});ShowPage();}return TRUE;
+        case IDC_PATH_OLDER:if(ends_.size()>1){ends_.pop_back();ShowPage();}return TRUE;
         }
         return CDialogEx::OnCommand(w,l);
     }
 public:
-    PathHistoryDialog(CWnd* owner,std::wstring root,std::string key):
-        CDialogEx(IDD_PATH_HISTORY,owner),root_(std::move(root)),key_(std::move(key)){}
+    PathHistoryDialog(CWnd* owner,std::wstring root,const ClientPresence::Entry& entry,
+                      const CStringW& status):
+        CDialogEx(IDD_PATH_HISTORY,owner),root_(std::move(root)),key_(entry.hostKey),original_(entry.watchRoot),
+        title_(CStringW(L"Client folder history  |  ")+Utf8ToWide(entry.ip).c_str()+L"  |  "+status),
+        folder_(Utf8ToWide(source_notes::Line(entry.relocatedRoot.empty()?entry.watchRoot:entry.relocatedRoot)).c_str()){}
 };
 
 constexpr int kIpColumn=15, kHealthColumn=5;
@@ -1347,6 +1397,9 @@ void CFServerDlg::RefreshTransferProgress() {
     const auto& c=hostCounts_;
     CStringW headline;
     if(c.overflow)headline=L"Processed: counts out of range";
+    else if(c.loading)headline.Format(L"Processed: %s / %s+ files  |  Recounting %llu client folder(s)",
+        Utf8ToWide(host_report::Number(c.copied)).c_str(),Utf8ToWide(host_report::Number(c.total)).c_str(),
+        static_cast<unsigned long long>(c.loading));
     else if(c.unknownOffline)headline.Format(L"Processed: %s / %s%s files  |  OFF folders awaiting counts: %llu",
         Utf8ToWide(host_report::Number(c.copied)).c_str(),Utf8ToWide(host_report::Number(c.total)).c_str(),
         c.incomplete?L"+":L"",static_cast<unsigned long long>(c.unknownOffline));
@@ -1801,7 +1854,8 @@ void CFServerDlg::ReconcileSourceNotes() {
 }
 
 CStringW CFServerDlg::NoteLabel(const ClientPresence::Entry& entry) const {
-    if(!entry.relocatedRoot.empty())return L"Đường dẫn đã bị thay đổi";
+    if(!entry.relocatedRoot.empty())return moves::AtRegistration(entry.watchRoot,entry.relocatedRoot)
+        ?L"Đã trở về thư mục gốc":L"Đường dẫn đã bị thay đổi";
     if(pausedHosts_->IsPaused(entry.hostKey))return L"Paused by operator";
     const auto* history=sourceNotes_.Find(entry.hostKey);
     if(history){
@@ -1822,7 +1876,7 @@ CStringW CFServerDlg::NoteLabel(const ClientPresence::Entry& entry) const {
     return L"";
 }
 
-void CFServerDlg::ShowSourceNote(const ClientPresence::Entry& entry) {
+CStringW CFServerDlg::SourceNoteText(const ClientPresence::Entry& entry) const {
     const auto stamp=[](uint64_t when)->CStringW {
         if (!when || when>source_notes::MaxTime) return L"--";
         return CTime(static_cast<__time64_t>(when)).Format(L"%Y-%m-%d %H:%M:%S");
@@ -1859,7 +1913,11 @@ void CFServerDlg::ShowSourceNote(const ClientPresence::Entry& entry) {
             report+=L"\r\nPrevious reconnect  ";report+=field(entry.health.Reason());
         }
     }
-    MessageBox(report,L"Client folder diagnostics",MB_OK|MB_ICONINFORMATION);
+    return report;
+}
+
+void CFServerDlg::ShowSourceNote(const ClientPresence::Entry& entry) {
+    MessageBox(SourceNoteText(entry),L"Client folder diagnostics",MB_OK|MB_ICONINFORMATION);
 }
 
 CStringW CFServerDlg::ClientStatusLabel(const fsyn::ClientPresence::Entry& entry) const {
@@ -1965,16 +2023,40 @@ void CFServerDlg::RefreshClientList() {
         if(i&&e.ip!=entries[i-1].ip){alternate=!alternate;group=static_cast<unsigned>(i);}
         const bool diagnostic=source_notes::Diagnostic(e.hostKey);
         auto files=e.files;
+        // A throttled recovery can still deliver live paths from the new
+        // subtree. Hide provisional totals until the replacement inventory.
+        if(e.online && files.partial && h.known &&
+           (h.report.flags & client_health::kReconcile) &&
+           h.Status(true,healthNow)!=client_health::Level::Stale)
+            files=HostFileProgress::Loading();
         auto reason=WideToUtf8(NoteLabel(e).GetString());
         if(!diagnostic&&!e.online&&inventory_){
             if(running_)inventory_->Register(e.hostKey,e.watchRoot,e.files.known);
             const auto v=inventory_->Get(e.hostKey);
-            if(v.replacing)files=v.files;
-            if(v.uncertain)hostCounts_.incomplete=true;
-            if(!v.note.empty()){
-                if(reason.empty()||reason=="No disconnect reason"||reason=="Inventory incomplete")reason=v.note;
-                else reason=v.note+" | "+reason;
+            auto note=v.note;
+            if(v.replacing){
+                // A stable binding keeps historical files across moves. A physical
+                // recount can reduce confirmed OFF work after Retention, but it
+                // cannot add files outside a completed client inventory.
+                if(!e.relocatedRoot.empty()&&!e.files.known){
+                    files={};
+                    note="Waiting for client inventory";
+                }else if(e.files.known&&v.files.known){
+                    files=e.files;
+                    files.copied=(std::min)(files.copied,v.files.copied);
+                    files.updated=(std::min)(files.updated,files.copied);
+                    note="Last client inventory";
+                }else if(!e.files.known)files=v.files;
             }
+            if(v.uncertain)hostCounts_.incomplete=true;
+            if(!note.empty()){
+                if(reason.empty()||reason=="No disconnect reason"||reason=="Inventory incomplete")reason=note;
+                else reason=note+" | "+reason;
+            }
+        }
+        if(e.online&&e.syncState==HostSyncState::Done&&files.known&&files.copied<files.total){
+            if(!reason.empty())reason+=" | ";
+            reason+="Missing on Server: "+host_report::Number(files.total-files.copied);
         }
         if(!diagnostic)hostCounts_.Add(files,e.online);
         std::string label=repeat?e.ip+" - ":"";
@@ -2514,6 +2596,8 @@ void CFServerDlg::OnRClickClients(NMHDR*,LRESULT* result) {
     const auto target=fsyn::ClientPresence::Identity(entry);
     const auto menuRoot=loadedTreeRoot_;
     CMenu menu;menu.CreatePopupMenu();
+    menu.AppendMenu(MF_STRING,5004,L"Client diagnostics...");
+    menu.AppendMenu(MF_SEPARATOR);
     menu.AppendMenu(MF_STRING,5001,paused?L"Resume synchronization":L"Pause synchronization");
     menu.AppendMenu(MF_STRING | ((entry.online||paused)?MF_GRAYED:0),5002,
                      L"Delete OFFLINE history (keep data)");
@@ -2533,6 +2617,7 @@ void CFServerDlg::OnRClickClients(NMHDR*,LRESULT* result) {
     listClients_.SetItemState(current,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
     if(command==5001) OnBnClickedHostPause();
     else if(command==5002) OnBnClickedHostDelete();
+    else if(command==5004) ShowSourceNote(clientPresence_.Entries()[current]);
     else if(command==kLatestOnlyRelayMenu) ToggleLatestOnlyRelayIp(ip);
 }
 
@@ -2703,12 +2788,13 @@ void CFServerDlg::OnNmDblClickClients(NMHDR* pNMHDR, LRESULT* pResult) {
     if (activation->iSubItem==kIpColumn ||
         (activation->iSubItem==0 && (hit & LVHT_ONITEMSTATEICON))) return;
     const auto entry=entries[static_cast<size_t>(row)];
-    if(activation->iSubItem==1 && !entry.relocatedRoot.empty()){
-        PathHistoryDialog history(this,loadedTreeRoot_,entry.hostKey);
-        if(history.DoModal()==IDC_PATH_DETAILS)ShowSourceNote(entry);
+    if(activation->iSubItem==LogicalColumn(2)){
+        // Take a snapshot before the modal loop can reorder the live list.
+        PathHistoryDialog history(this,loadedTreeRoot_,entry,ClientStatusLabel(entry));
+        if(history.DoModal()==-1)AppendLog("Cannot open Client folder history dialog.");
         return;
     }
-    if(activation->iSubItem==1 || source_notes::Diagnostic(entry.hostKey)){
+    if(source_notes::Diagnostic(entry.hostKey)){
         ShowSourceNote(entry);
         return;
     }

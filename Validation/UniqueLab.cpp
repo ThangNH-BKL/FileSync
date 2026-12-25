@@ -46,11 +46,23 @@ void IndexTest(const fs::path& base){
     check(n,n-3000);
     for(int i=0;i<3000;i++)t.VerifiedAt(name(keys[i]),a,t.Ticket(),true);
     check(n,n);
-    Require(t.PageWrites()&&t.PageReads(),"page IO");
+    Require(t.Healthy(),"adaptive cache");
+    auto previous=t.Ticket();
     std::printf("PASS 60000 paths, 3000 random edits, %lld ms, page writes=%llu reads=%llu\n",
         (long long)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start).count(),t.PageWrites(),t.PageReads());
+    t.Open(base/"replacement");
+    check(0,0);
+    Require(!t.PageReads()&&!t.PageWrites()&&t.Ticket()>previous,"old index references");
+    t.Discover(name(1),a);t.VerifiedAt(name(1),a,previous,true);check(1,0);
+    t.VerifiedAt(name(1),a,t.Ticket(),false);check(1,1);
     t.Close();Require(!fs::exists(base/"tree.counts"),"close");
-    DistinctProgress broken;broken.Open(base/"not-created"/"test");
+    std::puts("PASS replacement inventory releases all 60000 old entries and starts at zero");
+    DistinctProgress small(0);small.Open(base/"small");
+    for(int i=0;i<10000;i++)small.Discover(name(i),a);
+    for(int i=0;i<10000;i++)small.VerifiedAt(name(i),a,small.Ticket(),false);
+    Require(small.Healthy()&&small.PageWrites()&&small.PageReads()&&small.Snapshot(true).copied==10000,"small RAM paging");
+    std::puts("PASS 10000 entries under restricted cache, stale previous inventory ACK ignored");
+    DistinctProgress broken(0);broken.Open(base/"not-created"/"test");
     for(int i=0;i<10000;i++)broken.Discover(name(i),a);
     Require(!broken.Healthy()&&!broken.Snapshot(true).known,"unavailable");
     std::puts("PASS spill failure reports unknown, temporary file removed on close");

@@ -62,7 +62,10 @@ bool ServerEngine::Start() {
         return false;
     }
     log_->Log(LogLevel::Info,"SERVERROOT_READY: "+WideToUtf8(cfg_.serverRootUtf16));
-    if(cfg_.autoDeleteAfter7Days || cfg_.noResyncDeleted) {
+    if(cfg_.autoDeleteAfter7Days&&!cfg_.inventory)
+        cfg_.inventory=std::make_shared<inventory::Coordinator>(cfg_.serverRootUtf16);
+    const auto proofDir=std::filesystem::path(cfg_.serverRootUtf16)/L".fsync_state"/L"latest_content_v1";
+    if(cfg_.autoDeleteAfter7Days || cfg_.noResyncDeleted || GetFileAttributesW(proofDir.c_str())!=INVALID_FILE_ATTRIBUTES) {
         // Keep a single writer/index instance shared by sweeper and sessions.
         deletionHistory_=std::make_shared<retention_history::History>(cfg_.serverRootUtf16);
         if(!deletionHistory_->Ready()) {
@@ -401,6 +404,10 @@ void ServerEngine::AdmitSocket(SOCKET client,const sockaddr_in& peer) {
         p.expectedToken = cfg_.token;
         p.filter = filter_;
         p.transferControl = transferControl_;
+        if(cfg_.inventory){
+            p.tracker=cfg_.inventory;
+            p.expired=std::make_shared<inventory::LiveDeletes>();
+        }
         if(cfg_.inventory)p.inventoryConnection=[tracker=cfg_.inventory](const std::string& key,bool online){
             tracker->Connection(key,online);
         };

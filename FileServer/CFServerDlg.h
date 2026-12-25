@@ -113,6 +113,7 @@ private:
     void ReconcileSourceNotes();
     void SaveSourceNotes(bool force);
     CStringW NoteLabel(const fsyn::ClientPresence::Entry&) const;
+    CStringW SourceNoteText(const fsyn::ClientPresence::Entry&) const;
     void ShowSourceNote(const fsyn::ClientPresence::Entry&);
     CStringW ClientStatusLabel(const fsyn::ClientPresence::Entry&) const;
     afx_msg void OnClientGroupClick(NMHDR*,LRESULT*);

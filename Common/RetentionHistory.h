@@ -31,7 +31,9 @@ inline std::wstring Key(const std::wstring& root,const std::wstring& physical,co
 class History {
 public:
     explicit History(std::filesystem::path root):root_(std::move(root)),
-        index_(root_,ServerLsmBaselineIndex::Namespace::RetentionHistory) {}
+        index_(root_,ServerLsmBaselineIndex::Namespace::RetentionHistory),
+        content_(root_,ServerLsmBaselineIndex::Namespace::LatestContent) {}
+    bool Tracking() const {return tracking_;}
     bool Ready() {
 #ifdef _WIN32
         const auto valid=[](const std::filesystem::path& p,bool directory,bool allowMissing) {
@@ -44,10 +46,12 @@ public:
                 ((attrs&FILE_ATTRIBUTE_DIRECTORY)!=0)==directory;
         };
         const auto privateRoot=root_/L".fsync_state";
-        const auto dir=privateRoot/L"retention_history_v8620";
+        tracking_=GetFileAttributesW((privateRoot/L"latest_content_v1").c_str())!=INVALID_FILE_ATTRIBUTES;
+        for(const auto& dir:{privateRoot/L"retention_history_v8620",privateRoot/L"latest_content_v1"}){
         if(!valid(privateRoot,true,false)||!valid(dir,true,true)||!valid(dir/L"runs",true,true))return false;
         for(const auto* name:{L"baseline.wal",L"manifest.bin",L"writer.lock",L"ACTIVE_V85"})
             if(!valid(dir/name,false,true))return false;
+        }
 #endif
         std::string ignored;
         return index_.Find(State(),L"__retention_history_health_probe__",ignored)&&ignored.empty();
@@ -55,6 +59,14 @@ public:
     bool Remember(const std::wstring& physical,const std::string& id) {
         const auto key=Key(root_.wstring(),physical,id);
         return !key.empty() && index_.Reserve(State(),key,id);
+    }
+    // Store exactly one current (length, SHA-256) value per physical generation.
+    // The shared group commit journal coalesces concurrent updates. Unlike an
+    // "ever seen" digest set, A -> B -> expiry -> A must restore A.
+    bool Content(const std::wstring& physical,const std::string& id,std::string& value,bool record) {
+        const auto key=Key(root_.wstring(),physical,id);
+        if(key.empty())return false;
+        return record?content_.Reserve(State(),key,value):content_.Find(State(),key,value);
     }
     bool Known(const std::wstring& physical,const std::string& id,bool& known) {
         known=false;std::string found;
@@ -66,7 +78,8 @@ public:
 private:
     std::filesystem::path State()const {return root_/L".fsync_state"/L"retention_history_v8620"/L"records";}
     std::filesystem::path root_;
-    ServerLsmBaselineIndex index_;
+    bool tracking_=false;
+    ServerLsmBaselineIndex index_,content_;
 };
 // Reverse the exact NumberedFilePath suffix, never infer from arbitrary '(n)'.
 inline bool NumberedSource(const std::wstring& physical,std::wstring& logical,uint32_t& number) {

@@ -219,6 +219,18 @@ void Watcher::AddPending(const std::string& relPath, FileAction action,
     msg.size       = 0;
     msg.mtimeNs    = 0;
 
+    // A directory rename only reports the two parent names, not removals
+    // for every descendant. Reconcile once through the existing bounded
+    // recovery path. Never synthesize delete intents for a renamed tree.
+    if (action == FileAction::Renamed && !newRelPath.empty() && onRecovery_ &&
+        !log_folder::ExcludedSyncDirectory(relPath)) {
+        const auto destination = JoinPath(rootNorm_, Utf8ToWide(newRelPath));
+        const DWORD attributes = GetFileAttributesW(destination.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)
+            && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            RequestRecovery();
+        }
+    }
     if (!log_folder::NormalizeEvent(msg)) return;
     // Stat target cua event (deleted: file may already be absent).
     std::wstring targetRel = Utf8ToWide(log_folder::Target(msg));

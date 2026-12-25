@@ -323,6 +323,29 @@ void ClientSession::ThreadProc() {
     sessionActivity_.ReadyToRead();
 
     while (!stop_.load()) {
+        if(params_.expired&&params_.expired->ready.load()){
+            auto& box=*params_.expired;
+            std::deque<std::wstring> batch;
+            {
+                std::lock_guard<std::mutex> lock(box.mu);
+                if(box.overflow){distinct_.Invalidate();box.overflow=false;}
+                while(!box.paths.empty()&&batch.size()<128){
+                    batch.push_back(std::move(box.paths.front()));box.paths.pop_front();
+                }
+                box.ready=!box.paths.empty();
+            }
+            for(const auto& path:batch){
+                if(path.size()<=clientRoot_.size()+1)continue;
+                // Do not invalidate a replacement already committed after the sweep.
+                if(GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES)continue;
+                auto rel=path.substr(clientRoot_.size()+1);
+                distinct_.Expired(WideToUtf8(rel),0);
+                std::wstring logical;uint32_t n=0;
+                if(retention_history::NumberedSource(rel,logical,n))
+                    distinct_.Expired(WideToUtf8(logical),n);
+            }
+            PublishProgress();
+        }
         if(!SendPendingExitForCopy(fc))break;
         if (params_.hostKeyPolicy && params_.hostKeyPolicy->IsPaused(HostKey())) {
             LogSession(LogLevel::Info,"session: paused HostKey="+HostKey());
@@ -548,7 +571,9 @@ bool ClientSession::DoHandshake() {
         metadataRoot_ = std::move(metadataRoot);
     }
     if(params_.inventoryConnection){
-        try{params_.inventoryConnection(key,true);}catch(...){}
+        try{params_.inventoryConnection(key,true);
+            if(params_.tracker)params_.tracker->Attach(key,clientRoot_,params_.expired);
+        }catch(...){}
     }
     LogSession(LogLevel::Info,"LAYOUT accepted HostKey="+key+
         " dest="+compact_log::Quote(WideToUtf8(clientRoot_)));
@@ -584,8 +609,11 @@ bool ClientSession::DoHandshake() {
     HelloAckMsg ack;
     ack.ok = 1;
     sourceTimes_=hello.hostname.rfind(kTimeOffer,0)==0;
+    supportsProof_=hello.hostname.rfind(std::string(kLocationOffer)+"|VP2|",0)==0 ||
+                   hello.hostname.rfind(std::string(kTimeOffer)+"|VP2|",0)==0;
     ack.sourceTimes=sourceTimes_;
     ack.sourceLocation=hello.hostname.rfind(kLocationOffer,0)==0;
+    ack.moveHistory=ack.sourceLocation&&supportsProof_;
     if(!sourceTimes_)LogSession(LogLevel::Warn,"Legacy Client: no original timestamps supplied");
     ack.skipLogFiles = params_.filter.SkipLog() ? 1 : 0;
     ack.extensionSpec=params_.filter.Spec();
@@ -601,17 +629,28 @@ bool ClientSession::DoHandshake() {
                       5000, stop_, err)) return false;
 
     if(ack.sourceLocation){
-        if(!fc.RecvFrame(type,payload,10000,stop_,err,4096)||type!=MsgType::SOURCE_LOCATION)return false;
+        bool deferredHistory=false;
+        for(;;){
+            if(!fc.RecvFrame(type,payload,10000,stop_,err,4121)||type!=MsgType::SOURCE_LOCATION)return false;
+            if(!ack.moveHistory||payload.size()<26||payload[24]!='\t')break;
+            const std::string record(payload.begin(),payload.end());
+            std::string display,change,stamp;
+            const uint8_t saved=moves::Observe(params_.serverRootUtf16,key,clientWatchRoot_,
+                record.substr(25),display,change,&stamp,record.substr(0,24))?1:0;
+            if(!saved)deferredHistory=true;
+            if(saved&&!change.empty())log_->LogFolderChange(stamp,change);
+            if(!fc.SendFrame(MsgType::SOURCE_LOCATION,&saved,1,5000,stop_,err))return false;
+        }
         const std::string actual(payload.begin(),payload.end());
-        std::string display,change;
+        std::string display,change,changeStamp;
         if(!moves::Valid(actual)){
             LogSession(LogLevel::Warn,"Invalid source location ignored");
         }else{
-            if(!moves::Observe(params_.serverRootUtf16,key,clientWatchRoot_,actual,display,change)){
+            if(deferredHistory||!moves::Observe(params_.serverRootUtf16,key,clientWatchRoot_,actual,display,change,&changeStamp)){
                 LogSession(LogLevel::Warn,"Cannot persist source path history");
                 if(actual!=clientWatchRoot_)display=actual;
             }
-            if(!change.empty())LogSession(LogLevel::Info,change);
+            if(!change.empty())log_->LogFolderChange(changeStamp,change);
             std::lock_guard<std::mutex> guard(metaMu_);
             relocatedRoot_=std::move(display);
         }
@@ -653,7 +692,9 @@ void ClientSession::HandleFrame(MsgType type, const std::vector<uint8_t>& payloa
         case MsgType::FILE_CHUNK:     HandleFileChunk(payload); break;
         case MsgType::FILE_DONE:      HandleFileDone(payload); break;
         case MsgType::FILE_DEFERRED:  HandleFileDeferred(payload); break;
-        case MsgType::SOURCE_MISSING_NOTICE: HandleSourceMissingNotice(payload); break;
+        case MsgType::SOURCE_MISSING_NOTICE:
+            // Advisory only. Without a generation it cannot invalidate an offer or a recreated file.
+            break;
         case MsgType::V5_BEGIN:      HandleV5Begin(payload); break;
         case MsgType::V5_COPY:       HandleV5Copy(payload); break;
         case MsgType::V5_CHECK:      HandleV5Check(payload); break;
@@ -783,7 +824,9 @@ void ClientSession::PublishProgress() {
     {
         std::lock_guard<std::mutex> guard(progressMu_);
         publishedProgress_ = progressCounters_;
-        publishedFiles_ = distinct_.Snapshot(inventoryComplete);
+        // Only publish the new denominator after the entire inventory has arrived.
+        publishedFiles_ = snapshotComplete_ ? distinct_.Snapshot(inventoryComplete)
+                                            : HostFileProgress::Loading();
         publishedSyncState_ = state;
         publishedFileInventoryComplete_ = inventoryComplete;
     }
@@ -947,6 +990,7 @@ void ClientSession::TryFinishVerification(){
     uint64_t readBytes=0;
     size_t readCount=0;
     std::vector<uint8_t> ack(verifyBatch_.size(),0);
+    std::vector<uint32_t> physical(ack.size());
     std::vector<std::pair<std::wstring,std::string>> evidence;
     uint64_t matched=0,cacheHits=0,fallback=0,verifiedBytes=0;
     for(size_t i=0;i<verifyBatch_.size();++i){
@@ -986,8 +1030,9 @@ void ClientSession::TryFinishVerification(){
                             evidence.emplace_back(key,item.instanceId);
                     }
                     if(same){
+                        physical[i]=plan.index;
                         // Preserve prior retention semantics. A verification cache is not a deletion tombstone.
-                        if(!RememberVerified(plan.destination,item.instanceId))return;
+                        if(!RememberVerified(plan.destination,item.instanceId,item.size,hashes[i].sha.data()))return;
                         // The physical file was checked; UI gets the same tree update as ordinary Unchanged.
                         NotifyTreeUpdate(WideToUtf8(plan.destination.substr(clientRoot_.size()+1)));
                     }
@@ -1017,7 +1062,7 @@ void ClientSession::TryFinishVerification(){
     }
     // Snapshot accounting only; no FILE_COMMITTED or Client event WAL ACK is fabricated.
     for(size_t i=0;i<ack.size();++i)if(ack[i])
-        distinct_.VerifiedAt(verifyBatch_[i].relPath,verifyBatch_[i].instanceId,batchTicket_,false);
+        distinct_.VerifiedAt(verifyBatch_[i].relPath,verifyBatch_[i].instanceId,batchTicket_,false,physical[i]);
     progressCounters_.completed+=matched;progressCounters_.unchanged+=matched;
     fastVerified_+=matched;fastCacheHits_+=cacheHits;fastFallback_+=fallback;++fastBatches_;
     const auto batchUs=perf::Us(verifyStarted_,perf::Clock::now());fastWallUs_+=batchUs;
@@ -1192,7 +1237,7 @@ bool ClientSession::ProcessClientDeletion() {
     const auto queued = fileInstances_.find(event.relPath);
     if (queued != fileInstances_.end() && queued->second == event.instanceId) {
         if (transferQueue_.HasPending(event.relPath))
-            LogSourceSkipped(event.relPath, 0, 0);
+            ++progressCounters_.skipped;
         transferQueue_.RemovePending(event.relPath);
         fileInstances_.erase(queued);
         retryDelays_.Succeeded(event.relPath);
@@ -1208,28 +1253,6 @@ bool ClientSession::ProcessClientDeletion() {
     clientDeletions_.pop_front();
     PublishProgress();
     return true;
-}
-
-void ClientSession::LogSourceSkipped(const std::string& path, uint64_t stagedBytes, uint64_t receivedBytes) {
-    ++progressCounters_.skipped;
-    LogSession(LogLevel::Info, "SOURCE_DELETED_SKIP " + compact_log::Quote(path) +
-        " phase=" + (stagedBytes ? "partial_transfer" : "before_transfer") +
-        " staged_bytes=" + std::to_string(stagedBytes) +
-        " received_bytes=" + std::to_string(receivedBytes));
-}
-
-void ClientSession::HandleSourceMissingNotice(const std::vector<uint8_t>& payload) {
-    ResyncMsg notice;
-    std::wstring full;
-    if (snapshotComplete_ &&
-        Unmarshal(payload.data(), static_cast<uint32_t>(payload.size()), notice) &&
-        params_.filter.Accept(notice.relPath) &&
-        PathSanitizer::Validate(clientRoot_, notice.relPath, full)) {
-        // This path was never offered by this event. Log only; a path without
-        // a source generation cannot invalidate any queued or committed data.
-        LogSession(LogLevel::Info, "SOURCE_DELETED_SKIP " + compact_log::Quote(notice.relPath) +
-            " phase=before_offer");
-    }
 }
 
 void ClientSession::TryStartNextFile() {
@@ -1339,11 +1362,8 @@ void ClientSession::HandleFileDeferred(const std::vector<uint8_t>& payload) {
             syncState_.erase(it);
         }
     }
-    uint64_t stagedBytes = 0, receivedBytes = 0;
     std::wstring discardedStage;
     if (v5_.active && v5_.path == msg.relPath) {
-        stagedBytes = v5_.cursor;
-        receivedBytes = v5_.transferredBytes;
         if (v5_.stage) v5_.stage->Close();
         if (sourceDeleted) discardedStage = std::move(v5_.stagePath);
         v5_ = V5SessionState{}; // transient deferrals retain private resume bytes
@@ -1360,8 +1380,6 @@ void ClientSession::HandleFileDeferred(const std::vector<uint8_t>& payload) {
             server_layout_binding::IsSafeExistingParent(discardedStage, params_.serverRootUtf16)) {
             WIN32_FILE_ATTRIBUTE_DATA stage{};
             if (GetFileAttributesExW(discardedStage.c_str(), GetFileExInfoStandard, &stage)) {
-                if (!stagedBytes)
-                    stagedBytes = (static_cast<uint64_t>(stage.nFileSizeHigh) << 32) | stage.nFileSizeLow;
                 if (!DeleteFileW(discardedStage.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
                     LogSession(LogLevel::Warn, "SOURCE_DELETED_STAGE_CLEANUP_FAILED " + compact_log::Quote(msg.relPath));
             }
@@ -1376,7 +1394,7 @@ void ClientSession::HandleFileDeferred(const std::vector<uint8_t>& payload) {
         deletedGenerations_[msg.relPath] = v5AdvertisedInstanceId_;
         retryDelays_.Succeeded(msg.relPath);
         ReleaseTransferSlot();
-        LogSourceSkipped(msg.relPath, stagedBytes, receivedBytes);
+        ++progressCounters_.skipped;
         PublishProgress();
         TryStartNextFile();
         return;
@@ -1433,7 +1451,7 @@ bool ClientSession::SendCommitted(const FileDoneMsg& committed, bool changed) {
     retryDelays_.Succeeded(committed.relPath);
     // A re-queued change to this path must retain its new instance identity.
     if(!transferQueue_.HasPending(committed.relPath)) fileInstances_.erase(committed.relPath);
-    distinct_.VerifiedAt(committed.relPath,v5AdvertisedInstanceId_,activeTicket_,changed);
+    distinct_.VerifiedAt(committed.relPath,v5AdvertisedInstanceId_,activeTicket_,changed,physicalIndex_);
     ++progressCounters_.completed;
     if (changed) ++progressCounters_.updated;
     else ++progressCounters_.unchanged;
@@ -1953,17 +1971,19 @@ bool ClientSession::SendV5Signatures(const std::string& path) {
         LogSession(LogLevel::Error, "versioning: cannot reserve destination for " + path);
         return false;
     }
-    if(params_.noResyncDeleted && !plan.destinationExisted) {
+    deletionProof_.clear();skipIdentical_=false;
+    if(params_.noResyncDeleted && supportsProof_ && !plan.destinationExisted) {
         const DWORD attrs=GetFileAttributesW(plan.destination.c_str());
         const DWORD error=attrs==INVALID_FILE_ATTRIBUTES?GetLastError():ERROR_SUCCESS;
         // An inaccessible file is NOT a deleted file.
         if(attrs==INVALID_FILE_ATTRIBUTES &&
            (error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND)) {
-            bool known=false;
-            if(!params_.deletionHistory || !params_.deletionHistory->Known(plan.destination,id->second,known)) {
-                LogSession(LogLevel::Error,"RETENTION_HISTORY lookup failed: "+path);return false;
-            }
-            if(known)return SendRetentionSkip(path,id->second);
+            std::string proof;
+            if(params_.deletionHistory&&params_.deletionHistory->Content(plan.destination,id->second,proof,false)
+               &&proof.size()==40)deletionProof_=std::move(proof);
+            // A generation can keep growing after its prior copy expired.
+            // An empty base forces a complete source digest, even with a numbered sibling.
+            if(!deletionProof_.empty())plan.base.clear();
         }
     }
     const auto beforeSig=perf::Clock::now();
@@ -2003,6 +2023,7 @@ bool ClientSession::SendV5Signatures(const std::string& path) {
     if(perf::Enabled()) perfSignatureBuildUs_+=perf::Us(beforeSig,perf::Clock::now());
     v5AdvertisedPath_ = path;
     v5AdvertisedBasePath_ = plan.base;
+    physicalIndex_=plan.index;
     v5AdvertisedDestination_ = plan.destination;
     v5AdvertisedDestinationExisted_ = plan.destinationExisted;
     v5AdvertisedLegacyAdoption_ = plan.legacyAdoption;
@@ -2025,11 +2046,17 @@ bool ClientSession::SendV5Signatures(const std::string& path) {
     return true;
 }
 
-bool ClientSession::RememberVerified(const std::wstring& destination,const std::string& id) {
-    if(!params_.noResyncDeleted)return true;
-    if(params_.deletionHistory && params_.deletionHistory->Remember(destination,id))return true;
-    LogSession(LogLevel::Error,"RETENTION_HISTORY cannot persist verified generation: "+WideToUtf8(destination));
-    CancelSession();return false;
+bool ClientSession::RememberVerified(const std::wstring& destination,const std::string& id,uint64_t size,const uint8_t* sha) {
+    if(!params_.deletionHistory||(!params_.noResyncDeleted&&!params_.deletionHistory->Tracking()))return true;
+    std::string proof(reinterpret_cast<const char*>(&size),8);
+    proof.append(reinterpret_cast<const char*>(sha),32);
+    if(params_.deletionHistory&&params_.deletionHistory->Content(destination,id,proof,true))return true;
+    // A broken optional cache must never block a successful data commit.
+    if(!digestWarned_){
+        digestWarned_=true;
+        LogSession(LogLevel::Warn,"Content history unavailable. Restore missing files conservatively.");
+    }
+    return true;
 }
 
 bool ClientSession::SendRetentionSkip(const std::string& path,const std::string& id) {
@@ -2096,6 +2123,9 @@ void ClientSession::HandleV5Begin(const std::vector<uint8_t>& payload) {
     v5_.destination = v5AdvertisedDestination_;
     v5_.basePath = v5AdvertisedBasePath_;
     v5_.destinationExistedAtStart = v5AdvertisedDestinationExisted_;
+    skipIdentical_=deletionProof_.size()==40 && !v5_.baseSize && v5_.basePath.empty() &&
+        !memcmp(deletionProof_.data(),&m.size,8)&&!memcmp(deletionProof_.data()+8,m.targetSha.data(),32);
+    if(skipIdentical_){v5_.active=true;return;}
     if (!PrepareTransferStage(v5_.destination, true, v5_.stagePath)) {
         FailV5("cannot access private staging path"); return;
     }
@@ -2143,8 +2173,8 @@ void ClientSession::HandleV5Check(const std::vector<uint8_t>& payload) {
         m.dest > v5_.finalSize || m.length > v5_.finalSize - m.dest) {
         FailV5("invalid literal CHECK");return;
     }
-    bool need = true;
-    if (v5_.stage->Size() >= m.dest + m.length) {
+    bool need = !skipIdentical_;
+    if (need && v5_.stage->Size() >= m.dest + m.length) {
         std::vector<uint8_t> old(m.length);
         std::array<uint8_t,32> sha{};
         if (v5_.stage->ReadAt(m.dest, old.data(), m.length) == m.length &&
@@ -2217,6 +2247,16 @@ void ClientSession::HandleV5Finish(const std::vector<uint8_t>& payload) {
         std::memcmp(done.sha256, v5_.finalSha.data(), 32) != 0) {
         FailV5("FINISH before complete delta or wrong file hash");return;
     }
+    if(skipIdentical_){
+        const auto attrs=GetFileAttributesW(v5_.destination.c_str());
+        const auto error=GetLastError();
+        if(attrs!=INVALID_FILE_ATTRIBUTES||(error!=ERROR_FILE_NOT_FOUND&&error!=ERROR_PATH_NOT_FOUND)){
+            CancelSession();return;
+        }
+        v5_=V5SessionState{};skipIdentical_=false;deletionProof_.clear();
+        if(!SendRetentionSkip(done.relPath,v5AdvertisedInstanceId_))CancelSession();
+        return;
+    }
     const bool truncated=v5_.stage->TruncateTo(v5_.finalSize);
     const auto beforeFinalFlush=perf::Clock::now();
     const bool finalFlushed=truncated && v5_.stage->Flush(); // ALWAYS durable before commit.
@@ -2278,7 +2318,7 @@ void ClientSession::HandleV5Finish(const std::vector<uint8_t>& payload) {
     const std::wstring savedPath = v5_.destination;
     const std::string savedRel = savedPath.size() > clientRoot_.size()+1
         ? WideToUtf8(savedPath.substr(clientRoot_.size()+1)) : v5_.path;
-    if(!RememberVerified(v5_.destination,v5AdvertisedInstanceId_))return;
+    if(!RememberVerified(v5_.destination,v5AdvertisedInstanceId_,done.finalSize,done.sha256))return;
     if(!sameRelayContent && !perf::QuietSuccess()) {
         auto line=compact_log::Done(v5_.path,v5_.finalSize,v5_.transferredBytes)+retention::CompletionUtc();
         if(savedRel!=v5_.path)line+=" saved="+compact_log::Quote(savedRel);
@@ -2326,8 +2366,9 @@ void ClientSession::HandleV5Unchanged(const std::vector<uint8_t>& payload) {
             !FileVersionStore::AdoptIdenticalLegacy(params_.serverRootUtf16,clientRoot_,logical,v5AdvertisedInstanceId_,metadataRoot_)) {
             FailV5("cannot adopt identical legacy generation"); return;
         }
+        physicalIndex_=0;
         if(!RestoreTimes(logical,done))return;
-        if(!RememberVerified(logical,v5AdvertisedInstanceId_))return;
+        if(!RememberVerified(logical,v5AdvertisedInstanceId_,done.finalSize,done.sha256))return;
         NotifyTreeUpdate(done.relPath);
         SendCommitted(done,false);
         return;
@@ -2357,7 +2398,7 @@ void ClientSession::HandleV5Unchanged(const std::vector<uint8_t>& payload) {
         if(!RestoreTimes(v5AdvertisedDestination_,done))return;
         NotifyTreeUpdate(done.relPath); // unchanged: deliberately no success log
     }
-    if(!RememberVerified(v5AdvertisedDestination_,v5AdvertisedInstanceId_))return;
+    if(!RememberVerified(v5AdvertisedDestination_,v5AdvertisedInstanceId_,done.finalSize,done.sha256))return;
     if(newVersion) LogSession(LogLevel::Info, compact_log::Done(done.relPath,done.finalSize,0)+retention::CompletionUtc()+" saved="+
         compact_log::Quote(WideToUtf8(v5AdvertisedDestination_.substr(clientRoot_.size()+1))));
     SendCommitted(done,newVersion);

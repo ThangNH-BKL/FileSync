@@ -52,6 +52,12 @@ class FileVersionStore {
         uint32_t archiveNumber = 0;
         std::string physicalId;
     };
+    // FILETIME creation is mutable. The first 24 digits identify the volume
+    // and non-zero file reference. Never merge on that prefix alone.
+    static bool SameReference(const std::string& a,const std::string& b){
+        return a.size()==40&&b.size()==40&&a.compare(0,24,b,0,24)==0&&
+               a.find_first_not_of('0',8)<24;
+    }
     static bool Archived(uint32_t n) { return n > kArchiveOffset; }
     static std::wstring Physical(const std::wstring& logical, uint32_t index) {
         return Archived(index) ? ClientDeletedFilePath(logical, index-kArchiveOffset) :
@@ -577,8 +583,8 @@ public:
             if(id==kRelayPrimaryId)return false;
             if(index==0&&!baseline.empty() && !std::any_of(entries.begin(), entries.end(),
                 [](const auto& e) {return Archived(e.second);})) {
-                if(!id.empty()&&id!=baseline)return false;
-                id=baseline;
+                if(!id.empty()&&id!=baseline&&!SameReference(id,baseline))return false;
+                if(id.empty())id=baseline;
             }
             if(!id.empty()&&!retention_history::ValidIdentity(id))return false;
             return true;
@@ -671,7 +677,8 @@ public:
         }
 
         // Generation 0 from an old manifest can be collapsed to baseline.
-        if (entries.size()==1 && entries[0].second==0 && entries[0].first!=kRelayPrimaryId) {
+        if (entries.size()==1 && entries[0].second==0 && entries[0].first!=kRelayPrimaryId &&
+            !(hasBaseline&&entries[0].first!=baselineId&&SameReference(baselineId,entries[0].first))) {
             if (!hasBaseline) {
                 if (!RecordBaseline(indexPath,key,entries[0].first,serverRoot) || !HideStateRoot(serverRoot)) return false;
                 baselineId=entries[0].first; hasBaseline=true;
@@ -740,7 +747,7 @@ public:
         out.destination=NumberedFilePath(logical,index);
         out.destinationExisted=Exists(out.destination);
         out.legacyAdoption=index!=0 && !out.destinationExisted && !IsClientDeletedFileName(logical) &&
-            entries.size()==2 && entries[0].first==LegacyId() &&
+            entries.size()==2 && (entries[0].first==LegacyId() || SameReference(entries[0].first,identity)) &&
             entries[0].second==0 && entries[1].first==identity &&
             entries[1].second==index;
         if (out.destinationExisted) out.base=out.destination;
@@ -774,10 +781,16 @@ public:
             !StateManifestPath(indexPath,key,manifest,keyHex)) return false;
         Entries entries;
         if (!Load(manifest,entries,keyHex,false) || entries.size()!=2 ||
-            entries[0].first!=LegacyId() || entries[0].second!=0 ||
+            (entries[0].first!=LegacyId()&&!SameReference(entries[0].first,identity)) || entries[0].second!=0 ||
             entries[1].first!=identity || entries[1].second==0 ||
             !Exists(logical) || Exists(NumberedFilePath(logical,entries[1].second)))
             return false;
+        if(entries[0].first!=LegacyId()){
+            // Preserve the immutable baseline. Replace the active mapping only
+            // after verified identical content, never on a different File ID.
+            entries.resize(1);entries.front().first=identity;
+            return Save(manifest,entries,keyHex);
+        }
         if (!RecordBaseline(indexPath,key,identity,serverRoot) || !HideStateRoot(serverRoot)) return false;
         // A crash here is safe: Resolve() detects the adopted ID in baseline
         // and discards the stale V5 reservation without making A (1).

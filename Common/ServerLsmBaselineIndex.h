@@ -44,13 +44,14 @@ public:
 #else
     static constexpr size_t kMemtableLimit = 16384;
 #endif
-    enum class Namespace { Baseline, RetentionHistory, VerifiedIndex };
+    enum class Namespace { Baseline, RetentionHistory, VerifiedIndex, LatestContent };
     explicit ServerLsmBaselineIndex(std::filesystem::path serverRoot,
                                     Namespace kind=Namespace::Baseline)
       :root_(std::move(serverRoot)),dir_(root_/L".fsync_state"/
           (kind==Namespace::Baseline?L"baseline_lsm_v85":
-           kind==Namespace::RetentionHistory?L"retention_history_v8620":L"verified_index_v8624")),
-       wal_(dir_/L"baseline.wal"),manifest_(dir_/L"manifest.bin"),isVerified_(kind==Namespace::VerifiedIndex) {}
+           kind==Namespace::RetentionHistory?L"retention_history_v8620":
+           kind==Namespace::LatestContent?L"latest_content_v1":L"verified_index_v8624")),
+       wal_(dir_/L"baseline.wal"),manifest_(dir_/L"manifest.bin"),isVerified_(kind==Namespace::VerifiedIndex),latest_(kind==Namespace::LatestContent) {}
     ~ServerLsmBaselineIndex(){ ReleaseWriterLock(); }
     ServerLsmBaselineIndex(const ServerLsmBaselineIndex&)=delete;
     ServerLsmBaselineIndex& operator=(const ServerLsmBaselineIndex&)=delete;
@@ -63,7 +64,7 @@ public:
     }
     bool Reserve(const std::filesystem::path& clientState,const std::wstring& key,const std::string& id){
         if(id.size()!=40)return false;
-        for(char c:id)if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;
+        if(!latest_)for(char c:id)if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;
         const auto k=FullKey(clientState,key);
         if(k.empty())return false;
         std::vector<uint8_t> record=Encode(k,id);
@@ -75,7 +76,7 @@ public:
             if(unhealthy_)return false;
             std::string old;
             if(!Lookup(k,old))return false;
-            if(!old.empty())return old==id;
+            if(!old.empty()&&(!latest_||old==id))return old==id;
             pending_.insert(k);
         }
         // WAL flush is outside the index lock, allowing concurrent sessions
@@ -159,7 +160,7 @@ private:
     struct Ref{uint64_t hash=0,offset=0;};
     struct Run{uint32_t level=0;uint64_t id=0,count=0,minHash=0,maxHash=0;uint32_t crc=0;};
     std::filesystem::path root_,dir_,wal_,manifest_;
-    bool isVerified_=false;
+    bool isVerified_=false,latest_=false;
     std::mutex mu_;
     std::condition_variable cv_;
     std::map<std::wstring,MemEntry> mem_;
@@ -203,7 +204,7 @@ private:
         a.insert(a.end(),id.begin(),id.end());U32(a,Crc(a.data(),a.size()));
         return a;
     }
-    static bool ReadWal(std::ifstream& in,uint64_t pos,std::wstring& key,std::string& id,uint64_t& end){
+    bool ReadWal(std::ifstream& in,uint64_t pos,std::wstring& key,std::string& id,uint64_t& end){
         in.clear();in.seekg(static_cast<std::streamoff>(pos));if(!in)return false;
         uint8_t h[8]{};if(!in.read(reinterpret_cast<char*>(h),8))return false;
         auto bytes=R16(h+4),len=R16(h+6);
@@ -216,7 +217,7 @@ private:
         key.clear();key.reserve(bytes/2);
         for(size_t i=0;i<bytes;i+=2)key.push_back(static_cast<wchar_t>(R16(body.data()+i)));
         id.assign(reinterpret_cast<const char*>(body.data()+bytes),40);
-        for(char c:id)if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;
+        if(!latest_)for(char c:id)if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;
         end=pos+8+body.size();return true;
     }
     std::filesystem::path RunPath(const Run& r)const{
@@ -482,7 +483,9 @@ private:
         if(m!=mem_.end()){out=m->second.id;return true;}
         uint64_t hash=Hash(key);
         std::ifstream wal(wal_,std::ios::binary);if(!wal)return false;
-        // Newest run first. Keys are immutable; any duplicate must have same id.
+        // Only the isolated content index is mutable. Compaction can put
+        // older entries in a later run. The largest WAL offset wins.
+        uint64_t newest=0;
         for(auto i=runs_.rbegin();i!=runs_.rend();++i){
             if(hash<i->minHash||hash>i->maxHash)continue;
             std::ifstream idx(RunPath(*i),std::ios::binary);if(!idx)return false;
@@ -501,7 +504,10 @@ private:
                 std::wstring found;std::string id;uint64_t end=0;
                 if(e.offset<8||e.offset>=liveEnd_||!ReadWal(wal,e.offset,found,id,end)||
                    end>liveEnd_)return false;
-                if(found==key){out=id;return true;}
+                if(found==key&&e.offset>newest){
+                    out=id;newest=e.offset;
+                    if(!latest_)return true;
+                }
             }
         }
         return true;
@@ -529,7 +535,7 @@ private:
             std::wstring key;std::string id;uint64_t next=0;
             if(!ReadWal(in,p,key,id,next)||next>size){unhealthy_=true;return false;}
             std::string old;
-            if(!Lookup(key,old)||(!old.empty()&&old!=id)){
+            if(!latest_&&(!Lookup(key,old)||(!old.empty()&&old!=id))){
                 unhealthy_=true;return false;
             }
             if(old.empty())mem_[key]={id,p};

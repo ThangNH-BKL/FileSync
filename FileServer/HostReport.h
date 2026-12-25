@@ -26,20 +26,17 @@ inline std::string Number(uint64_t n) {
     return v;
 }
 inline std::string Files(const HostFileProgress& f){
+    if(f.loading)return "Loading...";
     return f.known ? Number(f.total)+(f.partial?"+ / ":" / ")+Number(f.copied) : "-- / --";
 }
 struct Counts {
     uint64_t copied=0,total=0;
     bool incomplete=false,overflow=false;
-    size_t unknownOffline=0;
+    size_t unknownOffline=0,loading=0;
     void Add(const HostFileProgress& f,bool online=true){
-        // An offline source contributes only verified work, never its unsent backlog.
-        if(!online){
-            if(!f.known){++unknownOffline;return;}
-            if(!f.copied)return;
-            if(f.copied>f.total||f.copied>(std::numeric_limits<uint64_t>::max)()-total){overflow=true;return;}
-            copied+=f.copied;total+=f.copied;return;
-        }
+        // Preserve a known Client denominator through disconnects, including zero successes.
+        if(!online&&!f.known){++unknownOffline;return;}
+        if(f.loading){++loading;incomplete=true;return;}
         if(!f.known){incomplete=true;return;}
         incomplete|=f.partial;
         if(f.copied>f.total || f.total>(std::numeric_limits<uint64_t>::max)()-total){overflow=true;return;}

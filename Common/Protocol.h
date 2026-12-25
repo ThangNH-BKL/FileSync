@@ -150,6 +150,7 @@ struct HelloAckMsg {
     std::string excludedFolders, excludedFiles; // sent only to capable clients
     bool sourceTimes=false;
     bool sourceLocation=false;
+    bool moveHistory=false;
 };
 
 struct TreeEntry {

@@ -45,10 +45,13 @@ struct HostFileProgress {
     bool known = false;
     bool partial = false;
     uint64_t updated = 0; // committed file transfers, excluding unchanged confirmations
+    bool loading = false; // session-local only, until TREE_END
+    static HostFileProgress Loading() { return {0,0,false,true,0,true}; }
     static HostFileProgress From(const TransferProgress& p, bool complete) {
         return {p.Total(), p.completed, true, !complete, p.updated};
     }
     std::string Label() const {
+        if (loading) return "Loading...";
         if (!known) return "--/--";
         return std::to_string(total) + (partial ? "+/" : "/") + std::to_string(copied);
     }

@@ -132,7 +132,8 @@ public:
             const bool samePath=(client.watchRoot.empty() || entry.watchRoot==client.watchRoot) &&
                 (client.relocatedRoot.empty() || client.relocatedRoot==entry.relocatedRoot);
             if(!client.relocatedRoot.empty())entry.relocatedRoot=client.relocatedRoot;
-            entry.files=client.files;
+            // Never persist a partial list from an interrupted scan as a completed count.
+            entry.files=client.files.loading ? HostFileProgress{} : client.files;
             if(noInventory && samePath && entry.lastOffline.known){
                 entry.files=entry.lastOffline;
                 entry.files.partial=true;

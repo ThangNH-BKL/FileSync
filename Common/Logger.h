@@ -24,6 +24,7 @@ public:
 
     // Ghi 1 dòng. Nếu file chưa Open → ghi ra stderr.
     void Log(LogLevel lv, const std::string& msg);
+    void LogFolderChange(const std::string& stamp,const std::string& message);
 
     // Log lỗi Win32 kèm mã lỗi.
     void LogWin32(LogLevel lv, const std::string& msg, DWORD err);
@@ -40,7 +41,7 @@ public:
 private:
     bool OpenFile_();
     void RotateIfNeeded_();
-    void WriteLine_(LogLevel lv, const std::string& msg);
+    void WriteLine_(LogLevel lv, const std::string& msg,const std::string& stamp={});
 
     std::mutex  mu_;
     FILE*       fp_        = nullptr;

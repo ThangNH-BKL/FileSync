@@ -29,6 +29,7 @@
 #include <windows.h>
 #include <winsock2.h>
 #include <string>
+#include "OfflineInventory.h"
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -65,6 +66,8 @@ public:
         bool fastUnchangedEnabled=true;
         bool comparisonLogEnabled=false;
         std::function<void(const std::string&,bool)> inventoryConnection;
+        std::shared_ptr<inventory::Coordinator> tracker;
+        std::shared_ptr<inventory::LiveDeletes> expired;
     };
 
     ClientSession(Params params, IUiCallbacks* ui, Logger* log);
@@ -135,15 +138,15 @@ private:
     void HandleFileChunk(const std::vector<uint8_t>& payload);
     void HandleFileDone(const std::vector<uint8_t>& payload);
     void HandleFileDeferred(const std::vector<uint8_t>& payload);
-    void HandleSourceMissingNotice(const std::vector<uint8_t>& payload);
-    void LogSourceSkipped(const std::string& path, uint64_t stagedBytes, uint64_t receivedBytes);
     bool ProcessClientDeletion();
     bool ResolveDestination(const std::wstring& logical, const std::string& id, VersionPlan& plan) const;
     std::deque<FileEventMsg> clientDeletions_;
     std::unordered_map<std::string, std::string> deletedGenerations_;
     bool SendV5Signatures(const std::string& path);
     bool SendRetentionSkip(const std::string& path,const std::string& id);
-    bool RememberVerified(const std::wstring& destination,const std::string& id);
+    bool RememberVerified(const std::wstring& destination,const std::string& id,uint64_t size,const uint8_t* sha);
+    bool supportsProof_=false,skipIdentical_=false,digestWarned_=false;
+    std::string deletionProof_;
     void HandleV5Begin(const std::vector<uint8_t>&);
     void HandleV5Copy(const std::vector<uint8_t>&);
     void HandleV5Check(const std::vector<uint8_t>&);
@@ -239,6 +242,7 @@ private:
     bool v5AdvertisedLegacyAdoption_ = false;
     std::string v5AdvertisedInstanceId_;
     std::unordered_map<std::string, std::string> fileInstances_;
+    uint32_t physicalIndex_=0;
     uint64_t v5AdvertisedSize_ = 0;
     std::array<uint8_t,32> v5AdvertisedSha_{};
     SequentialTransferQueue                       transferQueue_;
@@ -272,7 +276,7 @@ private:
     // Only session thread mutates these; UI reads the published copy under lock.
     TransferProgress                             progressCounters_;
     DistinctProgress distinct_;
-    HostFileProgress publishedFiles_{0,0,true,true,0};
+    HostFileProgress publishedFiles_ = HostFileProgress::Loading();
     uint64_t activeTicket_=0,batchTicket_=0;
     bool countWarning_=false;
     mutable std::mutex                           progressMu_;

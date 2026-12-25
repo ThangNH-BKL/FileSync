@@ -11,6 +11,8 @@
 #include <array>
 #include <cstring>
 #include <list>
+#include <atomic>
+#include <unordered_map>
 #include <string>
 #include <vector>
 #include <utility>
@@ -24,6 +26,7 @@ class DistinctProgress {
         std::array<char,40> generation{};
         uint64_t version=0; // child page for an internal separator
         State state=Removed;
+        uint32_t physical=0;
         bool Matches(const std::string& id)const {
             return id.size()==generation.size() && !memcmp(id.data(),generation.data(),id.size());
         }
@@ -37,7 +40,7 @@ class DistinctProgress {
         bool leaf=true,dirty=true;
         size_t used=Header;
         std::vector<Record> items;
-        size_t Bytes(const Record& r)const{return 2+r.key.size()+8+(leaf?41:0);}
+        size_t Bytes(const Record& r)const{return 2+r.key.size()+8+(leaf?45:0);}
         auto Lower(const std::string& k){
             return std::lower_bound(items.begin(),items.end(),k,
                 [](const Record& r,const std::string& key){return r.key<key;});
@@ -45,7 +48,27 @@ class DistinctProgress {
     };
     struct Fault{};
     static void Require(bool ok){if(!ok)throw Fault{};}
+    // Loan additional pages only while physical memory has headroom.
+    // Keep the original small window available even with hundreds of sources.
+    static inline std::atomic<size_t> borrowed_{0};
+    static constexpr size_t GlobalBonus=3072,PerSourceBonus=768;
+    size_t bonus_=0;
+    ULONGLONG retryGrowth_=0;
+    const size_t maxBonus_;
+    bool Grow(){
+        if(bonus_>=maxBonus_||borrowed_.load()>=GlobalBonus)return false;
+        if(GetTickCount64()<retryGrowth_)return false;
+        MEMORYSTATUSEX m{};m.dwLength=sizeof(m);
+        if(!GlobalMemoryStatusEx(&m)||m.dwMemoryLoad>=80||m.ullAvailPhys<512ull*1024*1024){retryGrowth_=GetTickCount64()+5000;return false;}
+        auto room=(std::min)({size_t(32),maxBonus_-bonus_,GlobalBonus});
+        auto old=borrowed_.load();
+        while(old+room<=GlobalBonus){
+            if(borrowed_.compare_exchange_weak(old,old+room)){bonus_+=room;return true;}
+        }
+        return false;
+    }
     std::list<Page> cache_;
+    std::unordered_map<uint64_t,std::list<Page>::iterator> resident_;
     std::wstring fileName_;
     HANDLE file_=INVALID_HANDLE_VALUE;
     uint64_t root_=0,pageCount_=0,serial_=0,writes_=0,reads_=0;
@@ -79,7 +102,7 @@ class DistinctProgress {
         for(const auto& item:p.items){
             auto n=static_cast<uint16_t>(item.key.size());
             put(&n,2);put(item.key.data(),n);put(&item.version,8);
-            if(p.leaf){put(item.generation.data(),40);put(&item.state,1);}
+            if(p.leaf){put(item.generation.data(),40);put(&item.state,1);put(&item.physical,4);}
         }
         Require(off==p.used);
         const auto crc=Crc32(bytes.data()+4,PageSize-4);memcpy(bytes.data(),&crc,4);
@@ -109,7 +132,7 @@ class DistinctProgress {
             get(&n,2);Require(n<=4096);item.key.resize(n);
             get(item.key.data(),n);get(&item.version,8);
             if(p.leaf){
-                get(item.generation.data(),40);get(&item.state,1);
+                get(item.generation.data(),40);get(&item.state,1);get(&item.physical,4);
                 Require(item.state<=Skipped&&!item.key.empty());
             }else Require(item.version&&item.version<=pageCount_);
             Require(p.items.empty()||p.items.back().key<item.key);
@@ -119,16 +142,18 @@ class DistinctProgress {
     }
     Page& Get(uint64_t number=0){
         if(number){
-            for(auto i=cache_.begin();i!=cache_.end();++i)if(i->number==number){
-                cache_.splice(cache_.begin(),cache_,i);return cache_.front();
+            auto found=resident_.find(number);
+            if(found!=resident_.end()){
+                cache_.splice(cache_.begin(),cache_,found->second);return cache_.front();
             }
         }
-        if(cache_.size()>=CachePages){
+        if(cache_.size()>=CachePages+bonus_&&!Grow()){
             if(cache_.back().dirty)Store(cache_.back());
-            cache_.pop_back();
+            resident_.erase(cache_.back().number);cache_.pop_back();
         }
         cache_.emplace_front();
         auto& page=cache_.front();page.number=number?number:++pageCount_;
+        resident_.emplace(page.number,cache_.begin());
         if(number)Load(page);
         return page;
     }
@@ -176,9 +201,9 @@ class DistinctProgress {
         counts_.copied+=next==Verified||next==Updated;
         counts_.updated+=next==Updated;
     }
-    enum Action { Inventory, Change, Remove, Finish, Skip };
-    void Apply(const std::string& path,const std::string& id,Action op,uint64_t cutoff,bool changed){
-        Require(id.size()==40);
+    enum Action { Inventory, Change, Remove, Finish, Skip, Expire };
+    void Apply(const std::string& path,const std::string& id,Action op,uint64_t cutoff,bool changed,uint32_t physical){
+        Require(op==Expire||id.size()==40);
         auto k=Key(path);
         std::vector<uint64_t> parents;
         if(!root_)root_=Get().number;
@@ -202,10 +227,17 @@ class DistinctProgress {
                 it->version=++serial_;
                 memcpy(it->generation.data(),id.data(),40);
                 Transition(*it,Pending);
+            }else if(op==Expire){
+                if((it->state!=Verified&&it->state!=Updated)||it->physical!=physical)return;
+                it->version=++serial_;
+                Transition(*it,Skipped);
             }else{
                 if(!it->Matches(id)||it->version>cutoff||it->state==Removed)return;
                 if(op==Remove)Transition(*it,Removed);
-                else if(it->state==Pending)Transition(*it,op==Skip?Skipped:changed?Updated:Verified);
+                else if(it->state==Pending){
+                    it->physical=physical;
+                    Transition(*it,op==Skip?Skipped:changed?Updated:Verified);
+                }
                 else return;
             }
             node.dirty=true;
@@ -213,20 +245,28 @@ class DistinctProgress {
             return;
         }
     }
-    void Update(const std::string& path,const std::string& id,Action op,uint64_t cutoff=UINT64_MAX,bool changed=false)noexcept{
+    void Update(const std::string& path,const std::string& id,Action op,uint64_t cutoff=UINT64_MAX,bool changed=false,uint32_t physical=0)noexcept{
         if(!healthy_)return;
-        try{Apply(path,id,op,cutoff,changed);}
+        try{Apply(path,id,op,cutoff,changed,physical);}
         catch(...){healthy_=false;Close();}
     }
 public:
-    DistinctProgress()=default;
+    explicit DistinctProgress(size_t maxBonus=PerSourceBonus):maxBonus_((std::min)(PerSourceBonus,maxBonus)){}
     DistinctProgress(const DistinctProgress&)=delete;
     ~DistinctProgress(){Close();}
     void Open(const std::filesystem::path& path)noexcept{
+        // Never carry verified entries or page addresses into a replacement snapshot.
+        Close();
+        // A late ticket from a previous inventory cannot validate the replacement.
+        ++serial_;
+        root_=pageCount_=writes_=reads_=0;
+        counts_={0,0,true,true,0};
+        healthy_=true;
         try{fileName_=path.wstring()+L".counts";}catch(...){healthy_=false;}
     }
     void Close()noexcept{
-        cache_.clear();
+        resident_.clear();cache_.clear();
+        if(bonus_){borrowed_.fetch_sub(bonus_);bonus_=0;}
         if(file_!=INVALID_HANDLE_VALUE){CloseHandle(file_);file_=INVALID_HANDLE_VALUE;}
     }
     uint64_t Ticket()const noexcept{return serial_;}
@@ -240,7 +280,9 @@ public:
     void Discover(const std::string& p,const std::string& id)noexcept{Update(p,id,Inventory);}
     void Dirty(const std::string& p,const std::string& id)noexcept{Update(p,id,Change);}
     void Erase(const std::string& p,const std::string& id,uint64_t t=UINT64_MAX)noexcept{Update(p,id,Remove,t);}
-    void VerifiedAt(const std::string& p,const std::string& id,uint64_t t,bool changed)noexcept{Update(p,id,Finish,t,changed);}
+    void VerifiedAt(const std::string& p,const std::string& id,uint64_t t,bool changed,uint32_t physical=0)noexcept{Update(p,id,Finish,t,changed,physical);}
+    void Expired(const std::string& p,uint32_t physical)noexcept{Update(p,{},Expire,0,false,physical);}
+    void Invalidate()noexcept{healthy_=false;Close();}
     void PolicySkip(const std::string& p,const std::string& id,uint64_t t)noexcept{Update(p,id,Skip,t);}
 };
 } // namespace fsyn

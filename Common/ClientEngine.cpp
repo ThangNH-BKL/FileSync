@@ -1,6 +1,7 @@
 ﻿#include "pch.h"
 #include "ExitAuthorization.h"
 #include "ClientEngine.h"
+#include "SourceMoves.h"
 #include "ReportTransport.h"
 #include "Watcher.h"
 #include "Logger.h"
@@ -25,12 +26,54 @@
 #include "AdaptiveVerification.h"
 #include "SourceBatchVerification.h"
 #include "SourceRootGuard.h"
+#include "ServerDataLayout.h"
 #include "ClientReportPolicy.h"
 #include <chrono>
 #include <algorithm>
 
 namespace fsyn {
 namespace {
+// Display data only. Never resolve a client path on the server, change HELLO's
+// binding, move the WAL or replace the actual directory used by the watcher.
+std::wstring LocationSpelling(std::wstring path){
+    for(auto& c:path)if(c==L'/')c=L'\\';
+    while(path.size()>3&&path.back()==L'\\')path.pop_back();
+    return path;
+}
+bool SameSpelling(const std::wstring& a,const std::wstring& b){
+    return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,TRUE)==CSTR_EQUAL;
+}
+bool VerifiedLongName(const std::wstring& path,const std::wstring& folderId,std::wstring& result){
+    std::vector<std::wstring> parts;
+    if(!server_data_layout::ParseWatchRoot(path,parts))return false;
+    // Only the managed local directory is eligible. Check both spellings
+    // against the registered NTFS identity, including creation time.
+    if(source_retry::ProbeDirectory(path,folderId)!=ERROR_SUCCESS)return false;
+    wchar_t buf[1025]{};
+    const auto n=GetLongPathNameW(path.c_str(),buf,_countof(buf));
+    if(!n||n>=_countof(buf))return false;
+    std::wstring expanded(buf,n);
+    if(!server_data_layout::ParseWatchRoot(expanded,parts)||
+       (!SameSpelling(path,expanded)&&source_retry::ProbeDirectory(expanded,folderId)!=ERROR_SUCCESS))return false;
+    result=std::move(expanded);
+    return true;
+}
+std::string ReportLocation(const ClientEngine::Config& cfg,const std::string& fallback){
+    try{
+        const auto current=LocationSpelling(cfg.watchRootUtf16);
+        const auto original=LocationSpelling(cfg.stableWatchRoot);
+        if(SameSpelling(current,original))return WideToUtf8(original);
+        std::wstring expanded,registered;
+        if(!VerifiedLongName(current,cfg.managedFolderId,expanded))return fallback;
+        // The registered path can be missing or occupied by a different folder.
+        // Only a verified alias can count as a return to the registered path.
+        if(VerifiedLongName(original,cfg.managedFolderId,registered)&&SameSpelling(registered,expanded))
+            return WideToUtf8(original);
+        auto result=WideToUtf8(expanded);
+        if(!result.empty()&&result.size()<=4096&&Utf8ToWide(result)==expanded)return result;
+    }catch(...){/* Optional spelling normalization must never block sync. */}
+    return fallback;
+}
 constexpr uint32_t kWorkerRecvTimeoutMs = 500;
 // Diagnostic deadline only: long waits with a live peer must not tear down TCP.
 auto CommitDeadline(uint64_t size) {
@@ -135,6 +178,8 @@ bool ClientEngine::Start() {
             log_->Log(LogLevel::Error,"V8 queue is locked by another running client");
             WSACleanup();return false;
         }
+        if(!cfg_.stableWatchRoot.empty()&&!cfg_.managedFolderId.empty())
+            moveJournal_=wal.wstring()+L".moves";
         durableQueue_=std::make_unique<SegmentedEventLog>(wal);
         if(!durableQueue_->Open()) {
             log_->Log(LogLevel::Error,"V8 durable queue WAL corrupt/unavailable; fail closed. Backup and investigate: "+WideToUtf8(wal.wstring()));
@@ -232,6 +277,13 @@ void ClientEngine::Stop(const char* reason) {
 void ClientEngine::TrackSourceIdentity(const std::string& path, const std::string& identity) {
     std::lock_guard<std::mutex> guard(sourceIdentitiesMu_);
     sourceIdentities_[path] = identity;
+    // Deleted directories arrive without attributes. Only recover for ancestors
+    // of eligible files, never for arbitrary disappearing temporary files.
+    auto pos=path.find_last_of("\\/");
+    while(pos!=std::string::npos&&pos){
+        if(!sourceParents_.insert(path.substr(0,pos)).second)break;
+        pos=path.find_last_of("\\/",pos-1);
+    }
 }
 
 void ClientEngine::OnWatcherEvent(const FileEventMsg& incoming) {
@@ -248,7 +300,10 @@ void ClientEngine::OnWatcherEvent(const FileEventMsg& incoming) {
     if (ev.action == FileAction::Deleted) {
         std::lock_guard<std::mutex> guard(sourceIdentitiesMu_);
         const auto id = sourceIdentities_.find(ev.relPath);
-        if (id == sourceIdentities_.end()) return;
+        if (id == sourceIdentities_.end()) {
+            if(sourceParents_.erase(ev.relPath)&&inventoryStarted_.load())queue_->RequireReconciliation();
+            return;
+        }
         ev.instanceId = id->second;
         sourceIdentities_.erase(id);
     }
@@ -333,6 +388,7 @@ void ClientEngine::WorkerThreadProc() {
     using client_health::ReconnectReason;
     uint32_t backoffMs = 1000;
     uint64_t reconnectAttempts=0;bool attempted=false;
+    bool recorded=false;
     auto lastReason=ReconnectReason::None;
     std::string err;
     source_retry::Policy policy;
@@ -380,6 +436,10 @@ void ClientEngine::WorkerThreadProc() {
             SetState(ConnStateUi::ReconnectWait);
             pauseAfterFailure();
             continue;
+        }
+        if(!recorded&&!moveJournal_.empty()){
+            recorded=moves::Outbox{}.Record(moveJournal_,ReportLocation(cfg_,WideToUtf8(cfg_.watchRootUtf16)));
+            if(!recorded)log_->Log(LogLevel::Warn,"Cannot persist folder history. Sync continues.");
         }
         if(cfg_.publishReady && cfg_.publishReady())cfg_.publishReady={};
         // A persistently denied subfolder is rechecked locally before any
@@ -474,6 +534,10 @@ void ClientEngine::WorkerThreadProc() {
         nextRetrySweep_ = {};
         // The fresh full inventory reconciles any watcher events lost earlier.
         // Do not clear events here: changes DURING traversal still need delivery.
+        {
+            std::lock_guard<std::mutex> guard(sourceIdentitiesMu_);
+            sourceParents_.clear();
+        }
         inventoryStarted_.store(true);
         if (queue_->ConsumeOverflow())
             log_->Log(LogLevel::Info, "Watcher requested reconciliation by full snapshot");
@@ -677,7 +741,7 @@ bool ClientEngine::DoHandshake(FrameCodec& fc, std::string& err) {
     const auto actual=WideToUtf8(cfg_.watchRootUtf16);
     const bool reportLocation=!cfg_.stableWatchRoot.empty() && !cfg_.managedFolderId.empty() &&
         !actual.empty() && actual.size()<=4096;
-    const std::string offer=reportLocation?kLocationOffer:kTimeOffer;
+    const std::string offer=std::string(reportLocation?kLocationOffer:kTimeOffer)+"|VP2|";
     hello.hostname=offer+hello.hostname.substr(0,kMaxHostnameLen-offer.size());
     hello.ip        = kNamedExclusionsCapability;
     hello.watchRoot = WideToUtf8(cfg_.stableWatchRoot.empty()?cfg_.watchRootUtf16:cfg_.stableWatchRoot);
@@ -725,8 +789,21 @@ bool ClientEngine::DoHandshake(FrameCodec& fc, std::string& err) {
     }
     if(ack.sourceLocation){
         if(!reportLocation||!CheckSourceRoot()){err="Watch folder identity unavailable";return false;}
-        if(!fc.SendFrame(MsgType::SOURCE_LOCATION,reinterpret_cast<const uint8_t*>(actual.data()),
-            static_cast<uint32_t>(actual.size()),5000,connectionStop_,err))return false;
+        const auto display=ReportLocation(cfg_,actual);
+        moves::Outbox outbox;
+        if(ack.moveHistory&&!moveJournal_.empty()&&outbox.Load(moveJournal_)){
+            while(!outbox.queue.empty()){
+                auto end=outbox.queue.find('\n');
+                if(!fc.SendFrame(MsgType::SOURCE_LOCATION,reinterpret_cast<const uint8_t*>(outbox.queue.data()),
+                        static_cast<uint32_t>(end),5000,connectionStop_,err)||
+                   !fc.RecvFrame(type,resp,10000,connectionStop_,err,8)||type!=MsgType::SOURCE_LOCATION||resp.size()!=1)return false;
+                if(resp.front()!=1){log_->Log(LogLevel::Warn,"Folder history pending on Server");break;}
+                outbox.queue.erase(0,end+1);
+                if(!outbox.Save(moveJournal_)){log_->Log(LogLevel::Warn,"Cannot save folder history ACK");break;}
+            }
+        }
+        if(!fc.SendFrame(MsgType::SOURCE_LOCATION,reinterpret_cast<const uint8_t*>(display.data()),
+            static_cast<uint32_t>(display.size()),5000,connectionStop_,err))return false;
     }
     sourceTimes_=ack.sourceTimes;
     if(!sourceTimes_)log_->Log(LogLevel::Warn,"Legacy Server: source timestamps are not preserved");
@@ -970,6 +1047,7 @@ bool ClientEngine::SendFileEvent(FrameCodec& fc, const FileEventMsg& ev, bool* s
     // Includes replay of an old durable WAL: a skipped event is not sent,
     // and the worker retires its WAL record using the existing AckMissing path.
     if (!log_folder::NormalizeEvent(current, skipLogFiles_.load()) || !serverFilter_.Accept(log_folder::Target(current))) {
+        if(ev.action==FileAction::Renamed&&serverFilter_.Accept(ev.relPath))queue_->RequireReconciliation();
         sourceRetries_.erase(log_folder::Target(ev));
         return true;
     }
@@ -1219,12 +1297,22 @@ void ClientEngine::HandleFrame(FrameCodec& fc, MsgType type, const std::vector<u
         case MsgType::FILE_SKIPPED: {
             FileEventMsg skipped{};
             std::wstring source;
-            if(!awaitingCommit_.empty() || !Unmarshal(payload.data(),static_cast<uint32_t>(payload.size()),skipped) ||
+            if(!Unmarshal(payload.data(),static_cast<uint32_t>(payload.size()),skipped) ||
+               (!awaitingCommit_.empty() && (awaitingCommit_!=skipped.relPath||
+                    v5_.expectedInstanceId!=skipped.instanceId)) ||
                skipped.action!=FileAction::Created || skipped.size || skipped.mtimeNs ||
                !IsValidFileInstanceId(skipped.instanceId) ||
                !PathSanitizer::Validate(cfg_.watchRootUtf16,skipped.relPath,source)) {
                 log_->Log(LogLevel::Error,"Invalid FILE_SKIPPED policy ACK");
                 CancelConnection();break;
+            }
+            if(!awaitingCommit_.empty()){
+                // The source was hashed under the V5 read lease. Never retire a later edit.
+                if(durableQueue_&&!durableQueue_->AckCommittedThrough(skipped.relPath,commitThrough_))
+                    durableQueue_->RequireReconciliation();
+                awaitingCommit_.clear();awaitingUnchanged_=false;
+                fullLiteralPaths_.erase(skipped.relPath);
+                break;
             }
             bool removed=false;
             if(durableQueue_ && !durableQueue_->AckSkippedGeneration(skipped.relPath,skipped.instanceId,&removed)) {

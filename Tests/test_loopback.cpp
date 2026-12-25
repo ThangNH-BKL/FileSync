@@ -1090,9 +1090,15 @@ TEST(source_deleted_skips_pending_and_partial_transfer_on_same_session) {
     receive(MsgType::HELLO_ACK);
     REQUIRE_TRUE(Marshal(entries, payload));
     send(MsgType::TREE_SNAPSHOT);
+    REQUIRE_TRUE(WaitFor([&]{
+        const auto list=server.ClientListDetails();
+        return list.size()==1 && list[0].files.loading && !list[0].files.known && !list[0].files.total;
+    },5000));
     payload = {1};
     send(MsgType::TREE_END);
 
+    REQUIRE_TRUE(Marshal(ResyncMsg{names[2]},payload));
+    send(MsgType::SOURCE_MISSING_NOTICE);
     const auto expectRequest = [&](size_t index) {
         receive(MsgType::V5_SIGNATURE_PAGE);
         V5SignaturePage page;
@@ -1186,8 +1192,11 @@ TEST(source_deleted_skips_pending_and_partial_transfer_on_same_session) {
     EXPECT_FALSE(fs::exists(destination / Utf8ToWide(names[1])));
     std::ifstream committed(destination / Utf8ToWide(names[2]), std::ios::binary);
     EXPECT_EQ(std::string(std::istreambuf_iterator<char>(committed), {}), data[2]);
-    EXPECT_EQ(ui.CountMatching("SOURCE_DELETED_SKIP", "before.txt", "phase=before_transfer"), size_t(1));
-    EXPECT_EQ(ui.CountMatching("SOURCE_DELETED_SKIP", names[1], "phase=partial_transfer"), size_t(1));
+    EXPECT_EQ(ui.CountMatching("SOURCE_DELETED_SKIP", "", "phase=before_offer"), size_t(0));
+    EXPECT_EQ(ui.CountMatching("SOURCE_DELETE_OBSERVED", "", ""), size_t(0));
+    EXPECT_EQ(ui.CountMatching("SOURCE_DELETE_SKIP", "", ""), size_t(0));
+    EXPECT_EQ(ui.CountMatching("SOURCE_DELETED_SKIP", "before.txt", "phase=before_transfer"), size_t(0));
+    EXPECT_EQ(ui.CountMatching("SOURCE_DELETED_SKIP", names[1], "phase=partial_transfer"), size_t(0));
     EXPECT_EQ(ui.CountMatching("WAITING_STABLE", "", ""), size_t(0));
     REQUIRE_TRUE(WaitFor([&] {
         const auto progress = server.GetProgress();
@@ -1510,7 +1519,7 @@ TEST(source_deleted_live_client_continues_after_delete_pending) {
     EXPECT_FALSE(fs::exists(destination / removed.filename()));
     std::ifstream committed(destination / following.filename(), std::ios::binary);
     EXPECT_EQ(std::string(std::istreambuf_iterator<char>(committed), {}), std::string("continue after deletion"));
-    EXPECT_EQ(ui.CountMatching("SOURCE_DELETED_SKIP", "remove-while-sending.txt", "phase=partial_transfer"), size_t(1));
+    EXPECT_EQ(ui.CountMatching("SOURCE_DELETED_SKIP", "remove-while-sending.txt", "phase=partial_transfer"), size_t(0));
     EXPECT_EQ(ui.CountMatching("WAITING_STABLE", "remove-while-sending.txt", ""), size_t(0));
     EXPECT_EQ(ui.CountMatching("RECONNECT:", "", ""), size_t(0));
     EXPECT_EQ(server.ClientListDetails().size(), size_t(1));

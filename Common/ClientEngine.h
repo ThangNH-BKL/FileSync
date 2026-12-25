@@ -14,6 +14,7 @@
 #include <array>
 #include <unordered_map>
 #include <unordered_set>
+#include <unordered_set>
 #include <chrono>
 #include <functional>
 #include "SourceRetryPolicy.h"
@@ -78,6 +79,8 @@ private:
     void TrackSourceIdentity(const std::string& path, const std::string& identity);
     std::mutex sourceIdentitiesMu_;
     std::unordered_map<std::string, std::string> sourceIdentities_;
+    std::unordered_set<std::string> sourceParents_;
+    std::wstring moveJournal_;
     void OnWatcherEvent(const FileEventMsg& ev);
 
     bool DoConnect(std::string& err);

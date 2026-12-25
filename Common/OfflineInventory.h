@@ -38,6 +38,13 @@ struct Policy {
         return speed;
     }
 };
+// Single consumer on the session thread. The sweeper never touches its index.
+struct LiveDeletes {
+    std::mutex mu;
+    std::deque<std::wstring> paths;
+    bool overflow=false;
+    std::atomic<bool> ready{false};
+};
 class Coordinator {
     struct Slot {
         std::string key,source;
@@ -46,6 +53,7 @@ class Coordinator {
         bool online=false,queued=false,manual=false,plain=false;
         std::string saved;
         View view;
+        std::weak_ptr<LiveDeletes> live;
     };
     std::wstring root_;
     std::function<Load()> sensor_;
@@ -64,6 +72,10 @@ public:
     void Register(const std::string& key,const std::string& source,bool known,const std::string& saved={},bool manual=false);
     View Get(const std::string& key)const;
     void Connection(const std::string& key,bool online);
+    void Attach(const std::string& key,const std::wstring& physical,const std::shared_ptr<LiveDeletes>& live){
+        std::lock_guard<std::mutex> guard(mu_);
+        auto& s=slots_[Fold(key)];s.physical=physical;s.live=live;
+    }
     void Sweep(bool active);
     void Offer(const std::wstring& root,void* pinned,uint64_t count);
     void Deleted(const std::wstring& root,const std::wstring& path);

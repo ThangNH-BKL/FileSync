@@ -88,10 +88,15 @@ void Logger::RotateIfNeeded_() {
     OpenFile_();
 }
 
-void Logger::WriteLine_(LogLevel lv, const std::string& msg) {
+void Logger::LogFolderChange(const std::string& stamp,const std::string& message){
+    std::lock_guard<std::mutex> g(mu_);
+    WriteLine_(LogLevel::Info,message,stamp);
+}
+
+void Logger::WriteLine_(LogLevel lv, const std::string& msg,const std::string& stamp) {
     std::string line;
     line.reserve(msg.size() + 32);
-    line += TimestampMs();
+    line += stamp.empty()?TimestampMs():stamp;
     line += " [";
     line += LvStr(lv);
     line += "] ";

@@ -21,7 +21,7 @@ dlg=dlg.replace('    fsyn::win_instance::ServerGuard().DetachWindow(GetSafeHwnd(
 dlg=dlg.replace('BOOL CFServerDlg::OnInitDialog()', 'static std::vector<fsyn::ClientConnectionInfo> fixture;\nBOOL CFServerDlg::OnInitDialog()')
 start=dlg.index('    const std::vector<fsyn::ClientConnectionInfo> live = engine_')
 dlg=dlg[:start]+'    const auto live=fixture;\n'+dlg[dlg.index('    bool unhid=',start):]
-dlg=dlg.replace('#include "pch.h"','#include "pch.h"\n#include <fstream>\n#include <stdexcept>')
+dlg=dlg.replace('#include "pch.h"','#include "pch.h"\n#include <fstream>\n#include <stdexcept>\n#include "Logger.h"')
 dlg=dlg[:dlg.index('    LoadSettings();')]+r'''
     KillTimer(kTreeTimerId);
     std::ofstream report("results.txt");
@@ -65,7 +65,7 @@ dlg=dlg[:dlg.index('    LoadSettings();')]+r'''
     check(hostRows_.size()==6 && hostRows_[2].cells[3].find("OFF ")==0 &&
         hostRows_[3].cells[3]=="DONE"&&hostRows_[4].groupStart==4,"groups, syncing, off, done");
     check(hostRows_[2].cells[2]=="Watch folder not found"&&hostRows_[5].cells[2]=="Stopped by operator","specific reasons");
-    check(hostCounts_.total==7850 && hostCounts_.copied==6300 && hostCounts_.Scale(100)==80,"aggregate includes OFF once");
+    check(hostCounts_.total==7900 && hostCounts_.copied==6300 && hostCounts_.Scale(100)==79,"aggregate includes OFF once");
     check(hostRows_[2].cells[4]=="500 / 450"&&hostRows_[2].cells[1]==a+" - D:\\MODEL_C","offline last known and IP");
     auto save=[&](std::vector<host_report::Row> rows,const std::wstring& name){
         check(!SaveClientReport(name+L".xlsx",host_report::Xlsx(rows)),"write xlsx");
@@ -141,17 +141,17 @@ dlg=dlg[:dlg.index('    LoadSettings();')]+r'''
     check(lastHeadline_.Find(L"OFF folders awaiting counts: 1")>=0&&lastHeadline_.Find(L"100%")<0,"unknown OFF is visible");
     hostCounts_=oldCounts;
     RefreshTransferProgress();
-    check(lastHeadline_.Find(L"6,300 / 7,850 unique files")>=0,"headline uses verified files");
+    check(lastHeadline_.Find(L"6,300 / 7,900 unique files")>=0,"headline uses verified files");
     fixture.push_back({"128.0.0.101\\MODEL_C",a,"D:\\MODEL_C",HostSyncState::Syncing,{10,2,true,true,2}});
     RefreshClientList();
-    check(hostRows_.size()==6&&hostCounts_.total==oldCounts.total-440&&hostCounts_.copied==oldCounts.copied-448
+    check(hostRows_.size()==6&&hostCounts_.total==oldCounts.total-490&&hostCounts_.copied==oldCounts.copied-448
           &&hostCounts_.incomplete,"reconnect replaces history, partial inventory");
     host_report::Counts sample;
     sample.Add({1000,850,true,false,0},true);
     sample.Add({500,450,true,false,0},false);
     sample.Add({3000,0,true,false,0},false);
     sample.Add({},false);
-    check(sample.copied==1300&&sample.total==1450&&!sample.incomplete,"OFF completed only; zero and unknown excluded");
+    check(sample.copied==1300&&sample.total==4500&&!sample.incomplete,"OFF includes known totals");
     loadedTreeRoot_=(std::filesystem::current_path()/std::to_wstring(GetTickCount64())).wstring();
     const auto& moved=fixture.back().hostKey;
     const auto log=moves::File(loadedTreeRoot_,moved);
@@ -160,16 +160,31 @@ dlg=dlg[:dlg.index('    LoadSettings();')]+r'''
     for(int i=0;i<1700;++i)file<<"2026-12-24 00:00:00.000Z\tD:\\Path"<<i<<"\tD:\\Path"<<i+1<<"\r\n";
     file.close();
     fixture.back().relocatedRoot=moves::Latest(loadedTreeRoot_,moved);
-    fixture.back().files={0,0,true,true,0};
+    fixture.back().files=HostFileProgress::Loading();
     RefreshClientList();
     int changedRow=-1;
     for(int i=0;i<6;++i)if(hostRows_[i].cells[1]=="D:\\Path1700")changedRow=i;
     check(changedRow>=0&&hostRows_[changedRow].cells[2]==u8"Đường dẫn đã bị thay đổi" &&
-        hostCounts_.total==oldCounts.total-450&&hostCounts_.copied==oldCounts.copied-450,"new location resets stale counts");
+        hostCounts_.total==oldCounts.total-500&&hostCounts_.copied==oldCounts.copied-450,"new location resets stale counts");
+    RefreshTransferProgress();
+    check(hostCounts_.loading==1&&hostRows_[changedRow].cells[4]=="Loading..."&&
+          lastHeadline_.Find(L"Processed: 5,850 / 7,400+")==0&&progressFiles_.GetPos()>0,"recount retains unaffected totals");
+    fixture.back().files={456,452,true,true,0};
+    fixture.back().health.known=true;
+    fixture.back().health.receivedMs=client_health::NowMs();
+    fixture.back().health.report.flags=client_health::kWalEnabled|client_health::kWalHealthy|client_health::kReconcile;
+    RefreshClientList();
+    check(hostCounts_.loading==1&&hostCounts_.total==oldCounts.total-500&&hostRows_[changedRow].cells[4]=="Loading...",
+          "pending watcher reconciliation hides overlapping paths");
+    fixture.back().health={};
+    fixture.back().files={6,2,true,false,0};
+    RefreshClientList();RefreshTransferProgress();
+    check(!hostCounts_.loading&&hostCounts_.total==oldCounts.total-500+6&&hostCounts_.copied==oldCounts.copied-450+2
+          &&hostRows_[changedRow].cells[4]=="6 / 2","new inventory replaces 500 OFF files; other clients retained");
     NMITEMACTIVATE act{};act.iSubItem=1;act.iItem=changedRow;
     CRect noteRect;listClients_.GetSubItemRect(changedRow,1,LVIR_BOUNDS,noteRect);act.ptAction=noteRect.CenterPoint();
     LRESULT result=0;OnNmDblClickClients(&act.hdr,&result);
-    check(pageTest,"NOTE double click, 1700 records paged newest to oldest and back");
+    check(pageTest,"NOTE double click, 1700 numbered records oldest to newest and back");
     ClientPresence hist;
     auto oldSource=fixture.back();
     const auto id=oldSource.hostKey;
@@ -184,6 +199,14 @@ dlg=dlg[:dlg.index('    LoadSettings();')]+r'''
     hist.ReconcileDetailed({oldSource});
     hist.ReconcileDetailed({},{{oldSource,1800000003}});
     check(hist.Entries().front().files.total==0&&!hist.Entries().front().files.partial,"real empty snapshot replaces counts");
+    oldSource.files={90,90,true,false,0};
+    hist.ReconcileDetailed({},{{oldSource,1800000004}});
+    oldSource.relocatedRoot=oldSource.watchRoot;
+    oldSource.files=HostFileProgress::Loading();
+    hist.ReconcileDetailed({oldSource});
+    hist.ReconcileDetailed({},{{oldSource,1800000005}});
+    check(!hist.Entries().front().files.known&&!hist.Entries().front().files.loading,
+          "interrupted return does not restore stale counts");
     auto r=hostRows_[0];r.cells[1]=u8"D:\\Dữ liệu & 한국어 <_x0041_>,\"";r.cells[2]="=1+1";r.state=HostRowState::Error;r.cells[3]="ERROR";
     save({r},L"Escape");
     std::vector<host_report::Row> stress;
@@ -228,32 +251,147 @@ dlg=dlg[:dlg.index('    LoadSettings();')]+r'''
         run(true);
         check(!hostCounts_.copied&&hostCounts_.unknownOffline==1&&inventory_->Get(key).note=="Waiting for disk",
               "unclean stop invalidates persisted result, partial scan hidden");
+        clientPresence_.Clear();
+        clientPresence_.RememberOffline(key,a,"D:\\Offline",{1700000001,{0,0,true,false,0}},true,"D:\\Moved");
+        run(false);
+        check(inventory_->Get(key).files.copied==1&&hostRows_[0].cells[4]=="0 / 0"&&
+              !hostCounts_.total&&!hostCounts_.copied&&!hostCounts_.unknownOffline,
+              "physical archive cannot inflate confirmed empty moved inventory");
+        clientPresence_.Clear();
+        clientPresence_.RememberOffline(key,a,"D:\\Offline",{1700000002,{}},true,"D:\\Moved");
+        run(false);
+        check(!hostCounts_.total&&!hostCounts_.copied&&hostCounts_.unknownOffline==1,
+              "interrupted moved inventory cannot recover from old archive");
         running_=false;inventory_.reset();
+    }
+    {
+        fixture.clear();clientPresence_.Clear();storedHostRoots_.clear();
+        displayedClientKeys_.clear();hostRows_.clear();listClients_.DeleteAllItems();
+        const std::string ip="192.168.0.97",key=ip+"\\test_A",orig="D:\\A";
+        const auto history=moves::File(loadedTreeRoot_,key);
+        std::filesystem::create_directories(std::filesystem::path(history).parent_path());
+        const auto logfile=std::filesystem::path(loadedTreeRoot_)/L"sample.log";
+        Logger logger;check(logger.Open(logfile.wstring()),"test logger");
+        std::string line,location,stamp;
+        auto observe=[&](const std::string& next,const std::string& expected){
+            check(moves::Observe(loadedTreeRoot_,key,orig,next,location,line,&stamp),"observe location");
+            if(expected.empty()){check(line.empty()&&stamp.empty(),"ignore duplicate alias/case");return;}
+            check(line=="ip="+ip+"  Folder change [OLD] "+expected&&stamp.size()==23,"exact folder message");
+            logger.LogFolderChange(stamp,line);
+        };
+        observe("d:/a/","");
+        observe("D:\\A\\TEST","D:\\A -> [NEW FOLDER] D:\\A\\TEST");
+        observe("d:/a/test/","");
+        observe("D:\\A\\TEST\\TEST1","D:\\A\\TEST -> [NEW FOLDER] D:\\A\\TEST\\TEST1");
+        observe("d:/a/","D:\\A\\TEST\\TEST1 -> [NEW FOLDER] D:\\A");
+        observe(orig,"");
+        logger.Close();
+        std::ifstream input(logfile,std::ios::binary);
+        char bom[3]{};input.read(bom,3);
+        check(std::string(bom,3)=="\xEF\xBB\xBF","UTF8 file signature");
+        int n=0;
+        while(std::getline(input,line)){
+            check(line.size()>34&&line.back()=='\r'&&line.substr(23,8)==" [INFO] ","CRLF and timestamp");
+            expectedReturnPage+=Utf8ToWide(std::to_string(++n)+": "+line+"\n").c_str();
+        }
+        check(n==3&&moves::Latest(loadedTreeRoot_,key)==orig,"three events and original restored");
+        storedHostRoots_[Utf8ToWide(key)]=Utf8ToWide(orig);
+        clientPresence_.RememberOffline(key,ip,orig,{1800000000,{7,7,true,false,0}},true,moves::Latest(loadedTreeRoot_,key));
+        RefreshClientList();
+        int index=-1;
+        for(size_t i=0;i<clientPresence_.Entries().size();++i)
+            if(clientPresence_.Entries()[i].hostKey==key)index=static_cast<int>(i);
+        check(index>=0&&hostRows_[index].cells[2]==u8"Đã trở về thư mục gốc"&&
+              hostCounts_.total==7&&hostCounts_.copied==7,"OFF return note preserves Processed");
+        pageTest=false;
+        NMITEMACTIVATE click{};click.iSubItem=1;click.iItem=index;
+        CRect rect;listClients_.GetSubItemRect(index,1,LVIR_BOUNDS,rect);click.ptAction=rect.CenterPoint();
+        LRESULT result=0;OnNmDblClickClients(&click.hdr,&result);
+        check(pageTest,"OFF NOTE exact match to numbered log including milliseconds and return");
+        // Same row state as the reported screenshot: no live relocation
+        // metadata and older connection errors, but a durable history exists.
+        clientPresence_.Clear();sourceNotes_={};
+        fixture.push_back({key,ip,orig,HostSyncState::Syncing,{7,2,true,false,0}});
+        SourceNote note{key,ip,orig,"CONNECTION_LOST","Disconnected","OFFLINE","",1800000010};
+        check(sourceNotes_.Accept(note),"setup connection loss");
+        note.when++;note.code="PATH_MISSING";note.action="AUTO PAUSED";note.error=2;
+        note.detail="Original directory has lost its source marker";
+        check(sourceNotes_.Accept(note),"setup path missing");
+        RefreshClientList();
+        check(clientPresence_.Entries().size()==1&&clientPresence_.Entries()[0].relocatedRoot.empty(),
+              "syncing without cached relocation");
+        auto diag=SourceNoteText(clientPresence_.Entries()[0]);
+        check(diag.Find(L"PATH_MISSING")>=0&&diag.Find(L"CONNECTION_LOST")>=0,"separate diagnostics retains both codes");
+        click.iItem=0;
+        auto openNote=[&](const char* test){
+            pageTest=false;
+            OnNmDblClickClients(&click.hdr,&result);
+            check(pageTest,test);
+        };
+        openNote("SYNCING reads durable history despite PATH_MISSING and CONNECTION_LOST, history only");
+        check(hostCounts_.total==7&&hostCounts_.copied==2,"opening NOTE leaves Processed unchanged");
+        fixture.clear();clientPresence_.Clear();RefreshClientList();
+        check(clientPresence_.Entries().size()==1&&source_notes::Diagnostic(clientPresence_.Entries()[0].hostKey),
+              "diagnostic-only fixture");
+        expectedReturnPage=L"No confirmed folder history for this diagnostic entry.";
+        openNote("diagnostic row does not use an untrusted path or invent a move");
+        fixture.push_back({key,ip,orig,HostSyncState::Syncing,{7,2,true,false,0}});
+        RefreshClientList();
+        std::filesystem::rename(history,history+L".backup");
+        expectedReturnPage=L"No folder change history recorded.";
+        openNote("no history after cleanup, diagnostics still available");
+        check(!std::filesystem::exists(history),"NOTE did not recreate missing history");
+        std::ofstream(std::filesystem::path(history),std::ios::binary)<<"bad\tpath\tentry\r\n";
+        expectedReturnPage=L"Invalid folder history record. Check the history file.\r\n";
+        openNote("corrupt history distinguished from empty history");
     }
     report<<"PASS complete"<<std::endl;
     EndDialog(IDOK);
     return FALSE;
 '''+dlg[dlg.index('}\n\nHBRUSH CFServerDlg::OnCtlColor'):]
-dlg=dlg.replace('class PathHistoryDialog final','static bool pageTest=false;\nclass PathHistoryDialog final')
+dlg=dlg.replace('class PathHistoryDialog final','static bool pageTest=false;\nstatic CStringW expectedReturnPage;\nclass PathHistoryDialog final')
 dlg=dlg.replace('        ShowPage();\n        return TRUE;',r'''
         ShowPage();
-        int n=1700;
+        if(!expectedReturnPage.IsEmpty()){
+            CStringW page;GetDlgItemText(IDC_PATH_HISTORY,page);
+            CStringW before,after;
+            GetDlgItemText(IDC_PATH_OLD,before);GetDlgItemText(IDC_PATH_NEW,after);
+            pageTest=page==expectedReturnPage&&!previous_;
+            if(page.Find(L"1: ")==0)pageTest=pageTest&&before==L"D:\\A\\TEST\\TEST1"&&after==L"D:\\A";
+            else pageTest=pageTest&&before==L"Not recorded"&&after==L"Not recorded";
+            CStringW caption,folder;
+            GetWindowText(caption);GetDlgItemText(IDC_PATH_FOLDER,folder);
+            pageTest=pageTest&&caption.Find(L"192.168.0.97")>=0&&folder==L"D:\\A"&&
+                (GetDlgItem(IDC_PATH_HISTORY)->GetStyle()&ES_READONLY);
+            CStringW heading;GetDlgItemText(IDC_PATH_HEADING,heading);
+            pageTest=pageTest&&heading.Find(L"Folder changes")==0&&!GetDlgItem(1085)&&
+                page.Find(L"PATH_MISSING")==-1&&page.Find(L"CONNECTION_LOST")==-1;
+            EndDialog(IDOK);return FALSE;
+        }
+        int n=1;
         for(;;){
             CStringW page;GetDlgItemText(IDC_PATH_HISTORY,page);
             int start=0;
             while(start<page.GetLength()){
                 auto next=page.Find(L"\r\n",start);
                 if(next<start)ExitProcess(32);
-                CStringW expected;expected.Format(L"2026-12-24 00:00:00.000Z  |  D:\\Path%d  ->  D:\\Path%d",n-1,n);
+                CStringW expected=Utf8ToWide(std::to_string(n)+": "+moves::LocalStamp("2026-12-24 00:00:00.000Z")+
+                    " [INFO] ip=128.0.0.101  Folder change [OLD] D:\\Path"+std::to_string(n-1)+" -> [NEW FOLDER] D:\\Path"+std::to_string(n)).c_str();
                 if(page.Mid(start,next-start)!=expected)ExitProcess(33);
-                start=next+2;--n;
+                start=next+2;++n;
             }
             if(!previous_)break;
-            OnCommand(IDC_PATH_OLDER,0);
+            OnCommand(IDC_PATH_NEWER,0);
+            CStringW lastPage;GetDlgItemText(IDC_PATH_HISTORY,lastPage);
+            SendMessage(WM_COMMAND,1085,0); // obsolete toggle must never replace the history
+            CStringW restored;GetDlgItemText(IDC_PATH_HISTORY,restored);
+            if(restored!=lastPage)ExitProcess(34);
         }
-        while(ends_.size()>1)OnCommand(IDC_PATH_NEWER,0);
+        while(ends_.size()>1)OnCommand(IDC_PATH_OLDER,0);
         CStringW recent;GetDlgItemText(IDC_PATH_HISTORY,recent);
-        pageTest=n==0&&recent.Find(L"Path1700")>=0;
+        CStringW before,after;
+        GetDlgItemText(IDC_PATH_OLD,before);GetDlgItemText(IDC_PATH_NEW,after);
+        pageTest=n==1701&&recent.Find(L"1: ")==0&&before==L"D:\\Path1699"&&after==L"D:\\Path1700";
         EndDialog(IDOK);return FALSE;''')
 (tmp/'App.cpp').write_text(app,encoding='utf-8')
 (tmp/'Dialog.cpp').write_text(dlg,encoding='utf-8')

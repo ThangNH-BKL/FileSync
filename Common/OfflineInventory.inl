@@ -168,7 +168,7 @@ View Coordinator::Get(const std::string& key)const{
 void Coordinator::Connection(const std::string& key,bool online){
     std::lock_guard<std::mutex> guard(mu_);
     auto& s=slots_[Fold(key)];
-    s.online=online;++s.generation;s.connectedEpoch=sweepEpoch_;
+    s.live.reset();s.online=online;++s.generation;s.connectedEpoch=sweepEpoch_;
     if(online){s.saved.clear();s.view={};s.queued=false;s.source.clear();s.plain=false;}
     changed_.notify_one();
 }
@@ -196,7 +196,16 @@ void Coordinator::Deleted(const std::wstring& root,const std::wstring& path){
     std::lock_guard<std::mutex> guard(mu_);
     for(auto& pair:slots_){
         auto& s=pair.second;
-        if(s.online||!layout::EqualPath(root,s.physical))continue;
+        if(!layout::EqualPath(root,s.physical))continue;
+        if(s.online){
+            if(auto live=s.live.lock()){
+                std::lock_guard<std::mutex> lock(live->mu);
+                if(live->paths.size()>=8192)live->overflow=true;
+                else live->paths.push_back(path);
+                live->ready=true;
+            }
+            continue;
+        }
         std::wstring logical;uint32_t index=0;
         if(!s.queued&&!s.manual&&s.plain&&s.view.files.known&&!s.view.uncertain&&s.view.files.copied&&
            !retention_history::NumberedSource(path,logical,index)){

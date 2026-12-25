@@ -4,6 +4,7 @@
 #include <shellapi.h>
 #include "Callbacks.h"
 #include "DashboardAppearance.h"
+#include "FluentUi.h"
 #include "DialogActivityLog.h"
 #include "ClientEngine.h"
 #include "ClientCopyGuard.h"
@@ -51,8 +52,7 @@ protected:
     afx_msg LRESULT OnCopyExit(WPARAM, LPARAM);
     afx_msg LRESULT OnTaskbarCreated(WPARAM, LPARAM);
     afx_msg LRESULT OnAppState(WPARAM, LPARAM);
-    afx_msg HBRUSH OnCtlColor(CDC* dc, CWnd* control, UINT type);
-    afx_msg void OnSettingChange(UINT flags, LPCTSTR section);
+    afx_msg void OnSize(UINT type, int cx, int cy);
     afx_msg void OnGetMinMaxInfo(MINMAXINFO* info);
     afx_msg void OnToggleToken();
 
@@ -80,7 +80,7 @@ private:
     void LoadSettings();
     void SaveSettings();
     void EnableConfig(bool enabled);
-    void UpdateStatus(const CString& s);
+    void UpdateStatus(const CString& s, bool busy = false);
     void RefreshManagedView();
     void ReadManagedLog();
 
@@ -93,7 +93,7 @@ private:
 
     std::unique_ptr<fsyn::ClientEngine> engine_;
     std::thread stopWorker_;
-    fsyn::DashboardAppearance appearance_;
+    fsyn::fluent::Surface surface_;
     fsyn::DialogActivityLog listLog_;
     CSize minTrackSize_{};
     CStringW queueLabel_;

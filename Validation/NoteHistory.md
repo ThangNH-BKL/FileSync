@@ -1,15 +1,13 @@
-﻿# FileServer x64 — Lịch sử tại cột NOTE
+# FileServer x64 – Căn trái cột IP và bỏ hộp thoại NOTE
 
-Bản sửa giao diện dựa trên FileSync VerifiedProgress. Dừng và thoát hẳn FileServer, sao lưu EXE đang dùng, thay Server\FileServer.exe và mở lại với kho cũ. Giữ nguyên .fsync_state và cấu hình. Riêng thay đổi giao diện này không yêu cầu thay Client, Control hoặc cài lại service.
+Đóng FileServer theo cách thông thường, sao lưu EXE hiện tại, thay FileServer.exe rồi mở lại với đúng kho cũ. Giữ cấu hình, dữ liệu và .fsync_state. Bản này chỉ cập nhật Server. Giữ nguyên Client, Control và service đang dùng.
 
-Nhấp đúp ô NOTE khi Client đang đồng bộ hoặc OFF. Hộp thoại mở ở trang lịch sử với IP, trạng thái và đường dẫn. Các lần đổi thư mục được đánh số từ 1, theo thứ tự được ghi, cũ nhất trước. Giờ hiển thị theo giờ địa phương của Server. Ví dụ
+- Tiêu đề IP, ô chọn nhóm và địa chỉ IP căn trái. Chọn theo nhóm IP hoặc từng Client Folder như trước.
+- NOTE chỉ hiển thị trạng thái. Nhấp đúp không mở hộp thoại hay thư mục. Đã bỏ phần đọc và phân trang lịch sử của hộp thoại cùng bộ hẹn giờ. Nhấp chuột phải để xem Client diagnostics. Có thể tìm Folder change trong server_conn.log.
+- Ghi nhận thay đổi nguồn, hàng đợi, Processed, kiểm tra dữ liệu, thời gian file và Retention giữ nguyên.
 
-    1: 2026-12-11 15:20:30.901 [INFO] ip=192.168.0.97  Folder change [OLD] D:\A -> [NEW FOLDER] D:\A\TEST
+## Kiểm tra
 
-- Older và Newer chuyển trang. Có thể chọn văn bản và nhấn Ctrl+C để sao chép.
-- NOTE chỉ mở lịch sử. Để xem lỗi, nhấp chuột phải vào một dòng Client và chọn Client diagnostics. Với dòng chỉ có chẩn đoán, nhấp chuột phải để xem trực tiếp.
-- Dữ liệu hiển thị tại thời điểm mở. Đóng và mở lại để cập nhật.
-- Nếu chưa ghi nhận thay đổi hoặc file lịch sử đã mất, Server không suy đoán đường dẫn từ báo cáo lỗi. Dòng chỉ có thông tin chẩn đoán và chưa xác nhận nguồn sẽ có thông báo riêng. Lỗi đọc lịch sử và bản ghi sai định dạng cũng được báo riêng.
-- File *.binding.paths.log thuộc .fsync_state lưu lịch sử. Giao diện không thể khôi phục các bản ghi đã xóa. Nếu dùng Client cũ, chỉ các thay đổi đã được ghi nhận trên Server mới hiển thị được.
+Đối chiếu mã nguồn với gói FileSync-NoteMove-Source-Tests.zip. Mã chạy chỉ thay đổi trong FileServer/CFServerDlg.cpp, FileServer/FileServer.rc và FileServer/resource.h.
 
-Đã thử trên Windows x64 với MFC dùng dữ liệu riêng. Xem thư mục Results trong gói mã nguồn. Chưa triển khai lên máy vận hành.
+Build Release x64 bằng Visual Studio 2022. Kiểm tra hộp thoại MFC ẩn với dữ liệu mẫu, chọn nhóm và từng dòng, xuất Excel và CSV. Chạy TimeLab trên NTFS qua hai chặng loopback, gồm kiểm tra thời gian file, khởi động lại, Fast unchanged và Retention. Xem kết quả trong Results. Chưa triển khai lên máy vận hành.

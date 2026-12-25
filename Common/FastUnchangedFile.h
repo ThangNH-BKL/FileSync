@@ -5,6 +5,7 @@
 // introducing a sharing violation in the production writer.
 #include "FastUnchangedPolicy.h"
 #include "Crypto.h"
+#include "DiskBudget.h"
 #include "FileInstanceId.h"
 #include "UsnJournalGuard.h"
 #include <windows.h>
@@ -19,6 +20,9 @@
 #include <cstring>
 namespace fsyn { namespace fast_unchanged {
 class ReadLease {
+public:
+private:
+    uint64_t position_=0;
 public:
     ReadLease()=default;
     ~ReadLease(){if(h_!=INVALID_HANDLE_VALUE)CloseHandle(h_);}
@@ -41,6 +45,14 @@ public:
         if(expected.compare(0,4,L"\\\\?\\")==0)expected.erase(0,4);
         if(_wcsicmp(actual.c_str(),expected.c_str())!=0)return false;
         path_=std::move(actual);return true;
+    }
+    // Only for a fresh destination lease opened with FILE_SHARE_READ.
+    // Signature generation visits every byte in increasing order.
+    uint64_t Next(uint64_t offset,void* out,DWORD n){
+        if(offset!=position_)return 0;
+        disk::Permit permit(n);DWORD got=0;
+        if(!ReadFile(h_,out,n,&got,nullptr))return 0;
+        position_+=got;return got;
     }
     SourceFileTimes Times()const{
         return {SourceFileTimes::Value(info_.ftCreationTime),SourceFileTimes::Value(info_.ftLastWriteTime)};
@@ -89,7 +101,8 @@ public:
         std::array<uint8_t,65536> buf;uint64_t left=Size();
         while(left){if(stop.load()||std::chrono::steady_clock::now()>=deadline)return r;
             DWORD n=static_cast<DWORD>((std::min)(left,uint64_t(buf.size()))),got=0;
-            if(!ReadFile(h_,buf.data(),n,&got,nullptr)||got!=n||!sha.Update(buf.data(),got))return r;
+            {disk::Permit permit(n);if(!ReadFile(h_,buf.data(),n,&got,nullptr)||got!=n)return r;}
+            if(!sha.Update(buf.data(),got))return r;
             left-=got;}
         r.times=Times();r.available=sha.Final(r.sha.data())&&StillAtPath()&&r.times.Valid();return r;
     }

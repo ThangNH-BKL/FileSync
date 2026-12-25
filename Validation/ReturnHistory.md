@@ -11,7 +11,7 @@
 
 ## Đọc lịch sử
 
-Nhấp đúp NOTE của nguồn có lịch sử, kể cả khi OFF. Xem các dòng theo thứ tự Server tiếp nhận, từ cũ đến mới. Newer xem trang kế, Older quay lại. Thời điểm đến mili giây là lúc Server phát hiện đường dẫn do Client báo khi kết nối. Khi Client không kết nối, Server không thể ghi nhận những bước di chuyển trung gian mà Client chưa báo.
+Xem các lần đổi đường dẫn trong server_conn.log bằng cách tìm Folder change. Thời điểm đến mili giây là lúc Server phát hiện đường dẫn do Client báo khi kết nối. Khi Client không kết nối, Server không thể ghi nhận những bước di chuyển trung gian mà Client chưa báo.
 
 Ví dụ cùng một nguồn đã đăng ký tại D:\A
 
@@ -21,7 +21,7 @@ Ví dụ cùng một nguồn đã đăng ký tại D:\A
 3: 2026-12-13 09:30:15.123 [INFO] ip=192.168.0.97  Folder change [OLD] D:\A\TEST\TEST1 -> [NEW FOLDER] D:\A
 ```
 
-Trong server_conn.log không có số thứ tự. Khi trở về, NOTE hiển thị “Đã trở về thư mục gốc”. Lịch sử từng bước vẫn được lưu riêng theo HostKey ở dạng UTC. Không viết lại dòng log cũ. Khi đổi múi giờ Windows, lịch sử hiển thị theo múi giờ Server lúc mở.
+Trong server_conn.log không có số thứ tự. Khi trở về, NOTE hiển thị “Đã trở về thư mục gốc”. Lịch sử từng bước vẫn được lưu riêng theo HostKey ở dạng UTC. Không viết lại dòng log cũ.
 
 Theo dõi yêu cầu Client được quản lý có đường dẫn đăng ký ổn định, ID thư mục và hỗ trợ gửi vị trí. Nếu Windows không cho đọc tên dài hoặc không xác minh được bí danh, phần báo vị trí dùng cách viết Client cung cấp. Với các nguồn đã di chuyển và lưu tên rút gọn từ phiên bản cũ, lần đầu báo tên đầy đủ sau nâng cấp có thể tạo thêm một dòng. Đường dẫn hiển thị không quyết định đích đồng bộ.
 

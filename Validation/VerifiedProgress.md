@@ -14,9 +14,9 @@ Bản cập nhật từ ProcessedReload. Hướng dẫn này thay thế các mô
 1. Khi bật No resync deleted, Server chỉ bỏ qua bản đã mất khi khớp đường dẫn đích, ID, kích thước và SHA-256 của lần xác nhận gần nhất. Nếu ID giữ nguyên nhưng dữ liệu tăng, thay đổi cùng độ dài hoặc trở về phiên bản cũ hơn, Server nhận lại nội dung. Khi thiếu bằng chứng cũ hoặc gặp Client chưa hỗ trợ xác nhận mới, Server ưu tiên nhận lại. Bản nâng cấp có thể tốn thêm dung lượng và băng thông ở lần đầu.
 2. Khi chỉ đổi giờ tạo, đối chiếu tham chiếu tệp và SHA-256 trước khi gắn lại ID của tệp chính. Vẫn giữ quy tắc phân biệt file bị xóa rồi tạo mới. Không tự động gộp hoặc xóa các bản đánh số đã tồn tại.
 3. Đối chiếu Date created và Date modified ở độ chính xác FILETIME trên NTFS qua hai chặng. Fast unchanged giữ kiểm tra nội dung và sửa giờ khác sau khi kết nối lại. Việc sửa riêng timestamp giữ mốc nhận hợp lệ trong ADS. Không đổi thời hạn Retention.
-4. Nhấp đúp NOTE để xem từng bước liên tiếp, cũ nhất trước, đánh số liên tục và có mili giây. Ví dụ
+4. Tìm Folder change trong server_conn.log để xem thời gian và đường dẫn.
 
-   `1: 2026-12-11 15:20:30.901 [INFO] ip=192.168.0.97  Folder change [OLD] D:\A -> [NEW FOLDER] D:\A\TEST`
+   `2026-12-11 15:20:30.901 [INFO] ip=192.168.0.97  Folder change [OLD] D:\A -> [NEW FOLDER] D:\A\TEST`
 
 5. Client được quản lý bằng ID thư mục và WAL lưu những vị trí quan sát được cả khi chưa kết nối. Khi hai đầu hỗ trợ, các thay đổi được gửi theo thứ tự, xác nhận sau khi Server lưu. Cùng một đường dẫn không tạo thêm dòng khi kết nối lại. Không thể dựng lại đường dẫn trung gian nếu không có tiến trình nào ghi nhận. Hàng đợi lịch sử giới hạn 4 MiB mỗi nguồn, lỗi lưu sẽ báo cảnh báo và đồng bộ file vẫn tiếp tục.
 6. Processed cộng số file đã xác nhận trên Server / tổng số thuộc danh sách cần đồng bộ. Nguồn OFF đã biết 80/100 vẫn đóng góp 80/100. Nguồn OFF có 0/20 vẫn tính 20. Nguồn cũ chưa từng có danh sách chỉ kiểm kê được những gì còn trên Server. Không thể suy ra số chưa từng gửi. Cột TOTAL / COPIED vẫn ghi tổng trước.
@@ -36,6 +36,6 @@ Thử nghiệm trên Windows x64 với thư mục tạm, TCP loopback và giao d
 
 - RunParallel kiểm tra 135 ca. RestartLab kiểm tra ngắt giữa chừng, khởi động lại, file thiếu, sai nội dung và ngưỡng 32 MiB. MultiSource so từng byte trên 12 nguồn, 3.000 file mỗi vòng, 6 vòng.
 - Proof1, Proof2, Proof3 kiểm tra di chuyển thư mục con, xóa do Retention, cập nhật cùng ID, thay đổi cùng kích thước, quay lại nội dung cũ và thời gian qua hai chặng. ProofIndex kiểm tra ghi lại nhật ký, gộp chỉ mục và khởi động lại.
-- ReturnLab và MoveLab kiểm tra đổi và quay về đường dẫn cũ, bí danh 8.3, lần đổi khi mất mạng, giữ HostKey và nội dung. HostUi kiểm tra cả 1.700 dòng lịch sử, NOTE, hiển thị và xuất báo cáo.
+- ReturnLab và MoveLab kiểm tra đổi và quay về đường dẫn cũ, bí danh 8.3, lần đổi khi mất mạng, giữ HostKey và nội dung. HostUi kiểm tra NOTE, hiển thị và xuất báo cáo.
 - CacheLab mô phỏng điều kiện còn dư RAM cho 60.000 đường dẫn và 3.000 sửa đổi ngẫu nhiên. Có 8.709 lần ghi trang chỉ mục khi giới hạn cache gốc và 0 lần khi cấp thêm RAM. UniqueLab dùng trạng thái RAM thực trong lúc chạy nhiều bài song song, ghi 8.058 trang. Các số này chỉ đo chỉ mục thống kê, không đo phần trăm Disk hay lượng ghi dữ liệu gốc.
 - Gói mã nguồn có kết quả trong Results. Build Release x64 với Visual Studio 2022. Chạy Validation/MoveLab.cmd trước các bài phụ thuộc MoveServer.obj. Chạy các tệp .cmd của từng bài trong Validation. Dùng RestartLab/Build.cmd normal relay limits baseline cho kiểm thử khởi động lại.

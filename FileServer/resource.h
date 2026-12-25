@@ -70,21 +70,20 @@
 #define IDC_CHECK_CLIENTS_ALL           1075
 #define IDC_BTN_CLIENTS_EXPORT          1076
 
-#define IDD_PATH_HISTORY 131
-#define IDC_PATH_HISTORY 1082
-#define IDC_PATH_OLDER 1083
-#define IDC_PATH_NEWER 1084
-#define IDC_PATH_HEADING 1087
-#define IDC_PATH_FOLDER 1088
-#define IDC_PATH_OLD 1089
-#define IDC_PATH_NEW 1090
+#define IDC_AUTO_DISK                   1091
+#define IDC_MAX_MIB                     1092
+#define IDC_DISK_STATUS                 1093
+#define IDC_DISK_DETAIL                 1094
 #define IDC_REPEAT_IP                   1081
 #define IDC_REBUILD_PROCESSED           1086
+#define IDC_SERVER_SPINNER              1095
+#define IDC_LIVE_RATE                   1096
+#define IDC_LIVE_ETA                    1097
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
 #define _APS_NEXT_RESOURCE_VALUE        132
 #define _APS_NEXT_COMMAND_VALUE         32771
-#define _APS_NEXT_CONTROL_VALUE         1091
+#define _APS_NEXT_CONTROL_VALUE         1098
 #define _APS_NEXT_SYMED_VALUE           101
 #endif
 #endif

@@ -22,7 +22,7 @@ public:
     using RecoveryFn = std::function<void()>;
 
     Watcher(const std::wstring& rootUtf16, EventFn onEvent, Logger* log, RecoveryFn onRecovery = {},
-            const std::wstring& expectedFolderId = {});
+            const std::wstring& expectedFolderId = {}, RecoveryFn onRootLost = {});
     ~Watcher();
     Watcher(const Watcher&) = delete;
     Watcher& operator=(const Watcher&) = delete;
@@ -49,6 +49,7 @@ private:
     std::wstring    expectedFolderId_;
     EventFn         onEvent_;
     RecoveryFn      onRecovery_;
+    RecoveryFn      onRootLost_;
     Logger*         log_;
 
     HANDLE          ovEvent_   = nullptr;

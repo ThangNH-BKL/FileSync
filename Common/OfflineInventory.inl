@@ -314,7 +314,7 @@ void Coordinator::Scan(const Slot& job,uint64_t epoch,const std::atomic<bool>& s
             const auto now=GetTickCount64();
             if(now>=nextSample){load=sensor_?sensor_():disk->Sample();nextSample=now+1000;credits=0;}
             if(credits){--credits;return;}
-            load.slowFlush=traffic.SlowFlushRecently();
+            load.slowFlush=traffic.SlowFlushRecently()||traffic.Status().mode==disk::Mode::Protect;
             load.active=traffic.Active();
             load.verifying=traffic.VerificationBusy();
             auto rate=policy.Rate(load,now);

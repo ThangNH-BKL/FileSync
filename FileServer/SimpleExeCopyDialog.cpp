@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "SimpleExeCopyDialog.h"
+#include "FluentUi.h"
 #include "Util.h"
 #include <afxdlgs.h>
 #include <set>
@@ -33,10 +34,17 @@ BOOL SimpleExeCopyDialog::OnInitDialog() {
         EndDialog(IDCANCEL);
         return FALSE;
     }
+    auto& surface=fsyn::fluent::Install(*this,IDC_COPY_START);
+    surface.Title(IDC_COPY_TITLE);
+    surface.List(IDC_COPY_TARGETS);
+    CRect targets(5,24,515,197),source(5,198,515,310);
+    MapDialogRect(targets);
+    MapDialogRect(source);
+    surface.Cards({targets,source});
     list_.SetExtendedStyle(LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT |
                            LVS_EX_LABELTIP | LVS_EX_DOUBLEBUFFER);
-    list_.InsertColumn(0, L"PC address", LVCFMT_LEFT, 210);
-    list_.InsertColumn(1, L"Destination", LVCFMT_LEFT, 300);
+    list_.InsertColumn(0, L"PC address", LVCFMT_LEFT, 148);
+    list_.InsertColumn(1, L"Destination", LVCFMT_LEFT, 362);
     list_.InsertColumn(2, L"Status", LVCFMT_LEFT, 150);
     list_.InsertColumn(3, L"Detail", LVCFMT_LEFT, 480);
     for(size_t i = 0; i < targets_.size(); ++i) {

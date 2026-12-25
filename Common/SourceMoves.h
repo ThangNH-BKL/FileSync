@@ -73,11 +73,6 @@ struct Log {
         return true;
     }
 };
-inline std::string Latest(const std::wstring& root,const std::string& key){
-    Log file;std::string path;
-    if(file.Open(root,key,false))file.Last(path);
-    return path;
-}
 inline std::string LocalStamp(const std::string& utc){
     unsigned y,m,d,h,min,s,ms;
     if(utc.size()!=24||utc.back()!='Z'||sscanf_s(utc.c_str(),"%u-%u-%u %u:%u:%u.%uZ",&y,&m,&d,&h,&min,&s,&ms)!=7)return utc;
@@ -152,6 +147,34 @@ struct Outbox {
         return Save(path);
     }
 };
+// A source binding already stores the original folder. Keep just the last
+// confirmed location of a moved source independently of the pageable log.
+// This is display metadata only. Never use it to open or select client data.
+inline std::wstring CurrentFile(const std::wstring& root,const std::string& key){
+    auto name=File(root,key);
+    if(name.empty()||!server_layout_binding::IsSafeExistingParent(name,root))return {};
+    return name+L".current";
+}
+inline std::string SavedLocation(const std::wstring& root,const std::string& key){
+    const auto path=CurrentFile(root,key);
+    Outbox saved;
+    if(!path.empty()&&saved.Load(path)&&saved.queue.empty())return saved.last;
+    return {};
+}
+inline std::string Latest(const std::wstring& root,const std::string& key){
+    Log file;std::string path;
+    if(file.Open(root,key,false)&&file.Last(path)&&!path.empty())return path;
+    return SavedLocation(root,key);
+}
+inline bool SaveLocation(const std::wstring& root,const std::string& key,const std::string& path){
+    const auto name=CurrentFile(root,key);
+    if(name.empty()||!Valid(path))return false;
+    Outbox saved;
+    if(!saved.Load(name)||!saved.queue.empty())return false;
+    if(saved.last==path)return true;
+    saved.last=path;
+    return saved.Save(name);
+}
 // The Server already holds the exclusive source lease at this point.
 inline bool Observe(const std::wstring& root,const std::string& key,const std::string& original,
                     const std::string& reported,std::string& display,std::string& change,std::string* time=nullptr,const std::string& observed={}){
@@ -162,11 +185,20 @@ inline bool Observe(const std::wstring& root,const std::string& key,const std::s
     const bool away=!AtRegistration(original,reported);
     const auto actual=away?CleanPath(reported):prior;
     Log file;
-    if(!file.Open(root,key,true,away)||!file.Last(prior))return false;
-    if(server_layout_binding::EqualPath(Utf8ToWide(prior),Utf8ToWide(actual))){
-        if(file.size)display=away?CleanPath(prior):actual;
+    if(!file.Open(root,key,true,false)||!file.Last(prior))return false;
+    bool saved=false;
+    if(!file.size){
+        auto confirmed=SavedLocation(root,key);
+        if(!confirmed.empty()){prior=std::move(confirmed);saved=true;}
+    }
+    if(AtRegistration(prior,actual)){
+        if(file.size||saved)display=away?CleanPath(prior):actual;
+        // Backfill state for an existing log once. A normal unchanged
+        // connection performs no metadata write.
+        if(file.size)SaveLocation(root,key,actual);
         return true;
     }
+    if(file.h==INVALID_HANDLE_VALUE && !file.Open(root,key,true,true))return false;
     display=actual;
     SYSTEMTIME now{};GetSystemTime(&now);
     char stamp[48]{};
@@ -185,6 +217,8 @@ inline bool Observe(const std::wstring& root,const std::string& key,const std::s
         return false;
     }
     if(!FlushFileBuffers(file.h))return false;
+    // The flushed log is authoritative even if the secondary copy fails.
+    SaveLocation(root,key,actual);
     change=Message(key,original,prior,actual);
     if(time)*time=LocalStamp(stamp);
     return true;

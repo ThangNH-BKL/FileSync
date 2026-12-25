@@ -55,6 +55,7 @@ public:
         std::shared_ptr<LatestOnlyRelayPolicy> latestOnlyRelayPolicy;
         uint64_t     inboundBytesPerSecond = 4ull * 1024 * 1024;
         bool         adaptiveServerFlow = true;
+        bool         autoDisk = true;
         uint64_t     adaptiveMaximumBytesPerSecond = 10ull * 1024 * 1024;
         uint64_t     maxInventorySpoolBytes = 64ull * 1024 * 1024 * 1024; // Admission limit; NOT proof of load capacity.
     };
@@ -75,6 +76,7 @@ public:
     // True means queued on one matching live session, never that Client exited.
     bool RequestClientExitForCopy(const std::string& hostKey,const std::string& peerIp,
         const std::string& watchRoot,const exe_copy::Record& request,std::string& error);
+    disk::Status DiskStatus() const {return transferControl_?transferControl_->Status():disk::Status{};}
     TransferProgress GetProgress() const; // aggregate of currently connected sessions
 
 private:

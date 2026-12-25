@@ -24,10 +24,11 @@ int64_t FiletimeToUnixNs(ULARGE_INTEGER u) {
 } // namespace
 
 Watcher::Watcher(const std::wstring& rootUtf16, EventFn onEvent, Logger* log, RecoveryFn onRecovery,
-                 const std::wstring& expectedFolderId)
+                 const std::wstring& expectedFolderId, RecoveryFn onRootLost)
     : root_(rootUtf16), expectedFolderId_(expectedFolderId),
       onEvent_(std::move(onEvent)),
       onRecovery_(std::move(onRecovery)),
+      onRootLost_(std::move(onRootLost)),
       log_(log),
       buf_(64 * 1024) {
     PathSanitizer::NormalizeRoot(root_, rootNorm_);
@@ -79,6 +80,12 @@ void Watcher::ThreadProc() {
             CloseHandle(directory);
         }
         if (WaitForSingleObject(stopEvent_, 0) != WAIT_TIMEOUT) break;
+        // A renamed folder can still have a perfectly readable old handle.
+        // Interrupt only its socket, including a blocked delta transfer.
+        if(verify&&onRootLost_&&source_retry::ProbeDirectory(root_,expectedFolderId_)!=ERROR_SUCCESS){
+            onRootLost_();
+            pending_.clear();hasPending_.store(false);
+        }
         if (!recovering && log_)
             log_->LogWin32(LogLevel::Warn, "Watcher: notifications unavailable; reopening folder", error);
         recovering = true;

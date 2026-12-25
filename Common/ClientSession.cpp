@@ -72,10 +72,12 @@ bool CopyStageBytes(const std::wstring& source, HANDLE target) {
     for (uint64_t offset = 0; offset < size;) {
         const auto bytes = static_cast<DWORD>((std::min)(size-offset, uint64_t(buffer.size())));
         DWORD written = 0;
-        if (reader.ReadAt(offset, buffer.data(), bytes) != bytes ||
-            !WriteFile(target, buffer.data(), bytes, &written, nullptr) || written != bytes) return false;
+        if (reader.ReadAt(offset, buffer.data(), bytes) != bytes)return false;
+        disk::Permit permit(bytes);
+        if(!WriteFile(target, buffer.data(), bytes, &written, nullptr) || written != bytes) return false;
         offset += bytes;
     }
+    disk::Permit commit;
     return FlushFileBuffers(target) != FALSE;
 }
 
@@ -259,6 +261,7 @@ void ClientSession::CloseSession() {
         ::closesocket(params_.sock);params_.sock = INVALID_SOCKET;
     }}
     if (v5_.stage) v5_.stage->Close();
+    v5_.copyReader.reset();
     v5_.active = false;
     // Đóng mọi tmp file đang mở
     {
@@ -286,6 +289,7 @@ void ClientSession::CloseSession() {
 }
 
 void ClientSession::ThreadProc() {
+    disk::Scope io(params_.transferControl?params_.transferControl->DiskGate():nullptr);
     std::string err;
 
     if (!DoHandshake()) {
@@ -323,6 +327,11 @@ void ClientSession::ThreadProc() {
     sessionActivity_.ReadyToRead();
 
     while (!stop_.load()) {
+        // Bound the dirty window by time as well as by bytes. A stalled
+        // sender may not deliver another literal or FINISH for a long time.
+        if(v5_.active&&v5_.window&&v5_.dirty&&GetTickCount64()-v5_.dirtySinceMs>=450){
+            if(!FlushDeltaWindow()){FailV5("idle stage flush failed");break;}
+        }
         if(params_.expired&&params_.expired->ready.load()){
             auto& box=*params_.expired;
             std::deque<std::wstring> batch;
@@ -370,7 +379,7 @@ void ClientSession::ThreadProc() {
         // in-flight transfer. While queued, continue consuming watcher events.
         if(!verifyHashes_.empty())TryFinishVerification();
         if(stop_.load())break;
-        waitingProbe_=waitingMetadata_=false;
+        waitingTransfer_=waitingProbe_=waitingMetadata_=false;
         // Flush pending nếu đã vào window
         if (inWindow_.load()) {
             FlushPendingEvents();
@@ -384,11 +393,12 @@ void ClientSession::ThreadProc() {
         // Wake the next FIFO waiter on release, without shortening a frame
         // read timeout. Check the socket first so heartbeats and newer events
         // keep flowing even when a slow disk holds all permits.
-        if((waitingProbe_ || !verifyHashes_.empty()) && params_.transferControl &&
+        if((waitingTransfer_ || waitingProbe_ || !verifyHashes_.empty()) && params_.transferControl &&
            !sessionActivity_.ReceiveIdleExpired(SessionActivity::NowMs(),kHeartbeatTimeoutMs)){
             fd_set input; FD_ZERO(&input); FD_SET(params_.sock,&input);
             timeval zero{};
             if(::select(0,&input,nullptr,nullptr,&zero)==0){
+                if(waitingTransfer_&&params_.transferControl->WaitForSlot(this))continue;
                 const auto before=perf::Clock::now();
                 if(params_.transferControl->WaitForVerification(this,waitingMetadata_ || !verifyHashes_.empty())){
                     if(waitingProbe_)probeWaitUs_+=perf::Us(before,perf::Clock::now());
@@ -644,7 +654,8 @@ bool ClientSession::DoHandshake() {
         const std::string actual(payload.begin(),payload.end());
         std::string display,change,changeStamp;
         if(!moves::Valid(actual)){
-            LogSession(LogLevel::Warn,"Invalid source location ignored");
+            LogSession(LogLevel::Warn,"Invalid reported location. Inventory not started.");
+            return false;
         }else{
             if(deferredHistory||!moves::Observe(params_.serverRootUtf16,key,clientWatchRoot_,actual,display,change,&changeStamp)){
                 LogSession(LogLevel::Warn,"Cannot persist source path history");
@@ -889,7 +900,9 @@ void ClientSession::HandleTreeSnapshot(const std::vector<uint8_t>& payload) {
             return;
         }
         DiskSnapshotSpool::Entry item{e.relPath,e.instanceId,e.size,e.mtimeNs};
-        if(!snapshotSpool_.Append(item)) {
+        bool appended;
+        {disk::Permit permit(static_cast<uint32_t>(item.path.size()+64));appended=snapshotSpool_.Append(item);}
+        if(!appended) {
             LogSession(LogLevel::Error,"snapshot spool write failed (disk full?)");
             SendError(ErrorCode::Io,"snapshot spool write failed");
             CancelSession();
@@ -1303,7 +1316,10 @@ void ClientSession::TryStartNextFile() {
         params_.transferControl->CancelVerification(this);
     }
     if (!transferQueue_.HasEligible()) {if(params_.transferControl)params_.transferControl->Cancel(this);return;}
-    if (params_.transferControl && !params_.transferControl->TryEnter(this)) return;
+    if (params_.transferControl && !params_.transferControl->TryEnter(this)){
+        waitingTransfer_=true;return;
+    }
+    waitingTransfer_=false;
     activeTransferSlot_=true;
     SequentialTransferQueue::File candidate;
     if (!transferQueue_.BeginNext(candidate)) { ReleaseTransferSlot(); return; }
@@ -1998,12 +2014,18 @@ bool ClientSession::SendV5Signatures(const std::string& path) {
     pg.blockSize = blockSize;
     pg.baseSize = baseSize;
     std::vector<ByteSignature> all;
+    bool protectedScan=false;
     if (baseExists) {
+        fast_unchanged::ReadLease pinned;
+        int64_t before=0,after=0;
+        const bool singlePass=params_.transferControl&&params_.transferControl->AutoDisk()&&
+            pinned.Open(plan.base)&&pinned.Size()==baseSize&&pinned.ChangeStamp(before);
         Sha256 sha;
         if (!sha.IsValid()) return false;
         pg.prefix.resize(static_cast<size_t>((std::min)(baseSize, uint64_t(64))));
         const auto read = [&](uint64_t offset, void* bytes, uint32_t count) -> uint64_t {
-            const auto actual = committed.ReadAt(offset, bytes, count);
+            const auto actual = singlePass ? pinned.Next(offset,bytes,count) :
+                committed.ReadAt(offset, bytes, count);
             if (actual != count || !sha.Update(bytes, count)) return 0;
             if (offset == 0 && !pg.prefix.empty())
                 std::memcpy(pg.prefix.data(), bytes, pg.prefix.size());
@@ -2011,10 +2033,11 @@ bool ClientSession::SendV5Signatures(const std::string& path) {
         };
         if (!BuildByteSignatures(baseSize, read, blockSize, all) ||
             !sha.Final(pg.baseSha.data())) return false;
+        protectedScan=singlePass&&pinned.ChangeStamp(after)&&before==after&&pinned.StillAtPath();
     }
-    // Signatures represent ONE immutable base version. Detect even changes that
-    // retain file size and mtime before giving the client the catalogue.
-    if (baseExists) {
+    // If a deny-write/delete lease was unavailable, retain the full second
+    // pass. The pre-delta and pre-publish SHA checks always run independently.
+    if (baseExists && !protectedScan) {
         FileBlockReader after(plan.base);
         uint8_t finalHash[32];
         if (!ComputeFileSha256(after, finalHash) ||
@@ -2115,6 +2138,19 @@ void ClientSession::HandleV5Begin(const std::vector<uint8_t>& payload) {
         }
     }
     v5_ = V5SessionState{};
+    if(params_.transferControl&&params_.transferControl->AutoDisk()){
+        // The reservation is per admitted file, bounded even if the current
+        // admission limit shrinks while existing writers are finishing.
+        const auto cap=(std::max)(1u,params_.transferControl->Status().maxSlots);
+        v5_.window=(std::min)(disk::MiB,(16*disk::MiB/cap/65536)*65536);
+        // A local COPY can always be reconstructed from the published base.
+        // Do not force a separate flush for each MiB of a large reused prefix.
+        // The total includes the literal bytes, and remains bounded across
+        // all admitted files. Keep the smaller window under disk pressure.
+        const auto mode=params_.transferControl->DiskGate()->mode.load();
+        v5_.copyWindow=(mode==disk::Mode::Protect||mode==disk::Mode::Limited)?
+            v5_.window:(std::min)(8*disk::MiB,(64*disk::MiB/cap/65536)*65536);
+    }
     v5_.path = m.path;
     v5_.baseSize = v5AdvertisedSize_;
     v5_.baseSha = m.baseSha;
@@ -2149,16 +2185,25 @@ void ClientSession::HandleV5Copy(const std::vector<uint8_t>& payload) {
         m.length > v5_.baseSize - m.source) {
         FailV5("invalid COPY_RANGE");return;
     }
-    FileIo base;
-    if (!base.OpenForRead(v5_.basePath)) { FailV5("COPY base not found"); return; }
-    std::vector<uint8_t> buf(64u * 1024u);
+    if(!v5_.copyReader){
+        v5_.copyReader=std::make_unique<FileIo>();
+        if(!v5_.copyReader->OpenForRead(v5_.basePath)) { FailV5("COPY base not found"); return; }
+        v5_.copyBuffer.resize(64u*1024u);
+    }
+    auto& base=*v5_.copyReader;
+    auto& buf=v5_.copyBuffer;
     uint64_t count = 0;
     while (count < m.length) {
         uint32_t n = static_cast<uint32_t>((std::min)(uint64_t(buf.size()), uint64_t(m.length) - count));
+        if(v5_.window&&v5_.dirty+n>v5_.copyWindow&&!FlushDeltaWindow()){
+            FailV5("COPY flush failed");return;
+        }
         if (base.ReadAt(m.source + count, buf.data(), n) != n ||
             v5_.stage->WriteAt(m.dest + count, buf.data(), n) != n) {
             FailV5("COPY read/write failed");return;
         }
+        if(!v5_.dirty)v5_.dirtySinceMs=GetTickCount64();
+        v5_.dirty+=n;
         count += n;
     }
     v5_.cursor += m.length;
@@ -2197,6 +2242,16 @@ void ClientSession::HandleV5Check(const std::vector<uint8_t>& payload) {
     }
 }
 
+bool ClientSession::FlushDeltaWindow(){
+    auto start=perf::Clock::now();
+    const bool ok=v5_.stage->Flush();
+    auto us=perf::Us(start,perf::Clock::now());
+    if(params_.transferControl)params_.transferControl->ObserveStageFlush(us);
+    if(perf::Enabled()){perfStageFlushUs_+=us;++perfStageFlushCount_;}
+    if(ok){v5_.dirty=0;v5_.unflushedLiteralBytes=0;}
+    return ok;
+}
+
 void ClientSession::HandleV5Bytes(const std::vector<uint8_t>& payload) {
     V5Bytes m;
     if (!Unpack(payload.data(), (uint32_t)payload.size(), m) || !v5_.active ||
@@ -2210,7 +2265,12 @@ void ClientSession::HandleV5Bytes(const std::vector<uint8_t>& payload) {
         std::memcmp(sha, v5_.literal.sha.data(), 32) != 0) {
         FailV5("literal SHA mismatch");return;
     }
+    if(v5_.window&&(v5_.dirty+m.data.size()>v5_.copyWindow||
+        v5_.unflushedLiteralBytes+m.data.size()>v5_.window)&&!FlushDeltaWindow()){
+        FailV5("persist batch failed");return;
+    }
     const bool wrote=v5_.stage->WriteAt(m.dest,m.data.data(),(uint32_t)m.data.size())==m.data.size();
+    if(wrote){if(!v5_.dirty)v5_.dirtySinceMs=GetTickCount64();v5_.dirty+=m.data.size();}
     // EXPERIMENTAL: postpone stage flush until N MiB. No FILE_COMMITTED can
     // be emitted until the mandatory final Flush() succeeds. Resume must
     // revalidate each staged literal's SHA before reuse after a crash.
@@ -2221,16 +2281,10 @@ void ClientSession::HandleV5Bytes(const std::vector<uint8_t>& payload) {
         return end!=b && *end=='\0' && v>=1 && v<=16 ? uint64_t(v)*1024*1024 : 0;
     }();
     if(wrote) v5_.unflushedLiteralBytes+=m.data.size();
-    const bool shouldFlush=wrote && ShouldFlushStageLiteral(
-        v5_.unflushedLiteralBytes,batchThreshold);
-    const auto beforeFlush=perf::Clock::now();
-    const bool flushed=wrote && (!shouldFlush || v5_.stage->Flush());
-    if(shouldFlush) {
-        const uint64_t us=perf::Us(beforeFlush,perf::Clock::now());
-        if(params_.transferControl)params_.transferControl->ObserveStageFlush(us);
-        if(perf::Enabled()) {perfStageFlushUs_+=us;++perfStageFlushCount_;}
-        if(flushed)v5_.unflushedLiteralBytes=0;
-    }
+    // Auto mode budgets literal and total bytes. Flush a full window before
+    // the next write or on FINISH, avoiding two flushes at an exact boundary.
+    const bool flushed=wrote&&(v5_.window||!ShouldFlushStageLiteral(
+        v5_.unflushedLiteralBytes,batchThreshold)||FlushDeltaWindow());
     if (!flushed) {
         FailV5("persist literal failed");return;
     }
@@ -2258,13 +2312,8 @@ void ClientSession::HandleV5Finish(const std::vector<uint8_t>& payload) {
         return;
     }
     const bool truncated=v5_.stage->TruncateTo(v5_.finalSize);
-    const auto beforeFinalFlush=perf::Clock::now();
-    const bool finalFlushed=truncated && v5_.stage->Flush(); // ALWAYS durable before commit.
-    if(truncated) {
-        const uint64_t us=perf::Us(beforeFinalFlush,perf::Clock::now());
-        if(params_.transferControl)params_.transferControl->ObserveStageFlush(us);
-        if(perf::Enabled()) {perfStageFlushUs_+=us;++perfStageFlushCount_;}
-    }
+    v5_.copyReader.reset();
+    const bool finalFlushed=truncated&&FlushDeltaWindow(); // mandatory before digest and publication
     if(!finalFlushed) {
         FailV5("staged file flush failed");return;
     }

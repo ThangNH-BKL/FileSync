@@ -82,8 +82,8 @@ using InventorySummary=std::function<void(const std::wstring&,HANDLE,uint64_t)>;
 class Sweeper {
 public:
     Sweeper(const std::wstring& root,const std::atomic<bool>& stop,Logger* log,
-            BeforeDelete beforeDelete={}, BeforeDelete afterDelete={}, InventorySummary summary={})
-        : root_(root),stop_(stop),log_(log),beforeDelete_(std::move(beforeDelete)),afterDelete_(std::move(afterDelete)),summary_(std::move(summary)) {
+            BeforeDelete beforeDelete={}, BeforeDelete afterDelete={}, InventorySummary summary={},std::function<unsigned()> pause={})
+        : root_(root),stop_(stop),log_(log),beforeDelete_(std::move(beforeDelete)),afterDelete_(std::move(afterDelete)),summary_(std::move(summary)),pause_(std::move(pause)) {
         while(root_.filename().empty() && root_.has_parent_path() && root_!=root_.root_path())
             root_=root_.parent_path();
     }
@@ -189,7 +189,7 @@ private:
             if(name==L"." || name==L"..")continue;
             ++stats_.visited;
             // Bounded memory (DFS) and low duty cycle; no file content hashing.
-            if(stats_.visited%128==0) ::Sleep(20);
+            if(stats_.visited%128==0) ::Sleep(pause_?pause_():20);
             if(PrivateName(name) || !server_data_layout::SafeComponent(name) ||
                (fd.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)) {++stats_.skipped;continue;}
             const auto path=dir/name;
@@ -232,6 +232,7 @@ private:
     Logger* log_;
     BeforeDelete beforeDelete_,afterDelete_;
     InventorySummary summary_;
+    std::function<unsigned()> pause_;
     bool simple_=false;
     uint64_t managed_=0;
     SweepStats stats_{};

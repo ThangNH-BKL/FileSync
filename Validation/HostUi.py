@@ -32,7 +32,46 @@ dlg=dlg[:dlg.index('    LoadSettings();')]+r'''
     LoadSettings();
     CStringW port; GetDlgItemText(IDC_EDIT_PORT,port);
     check(port==L"9797","fresh port");
+    CStringW limit;GetDlgItemText(IDC_MAX_MIB,limit);
+    check(limit==L"40"&&IsDlgButtonChecked(IDC_AUTO_DISK)==BST_CHECKED,"auto mode and 40 MiB/s default");
+    CheckDlgButton(IDC_AUTO_DISK,BST_UNCHECKED);ToggleDisk();
+    check(!GetDlgItem(IDC_MAX_MIB)->IsWindowEnabled(),"disable automatic ceiling");
+    CheckDlgButton(IDC_AUTO_DISK,BST_CHECKED);ToggleDisk();
+    check(GetDlgItem(IDC_MAX_MIB)->IsWindowEnabled(),"enable automatic ceiling");
     layoutReady_=true;
+    LayoutDashboard();
+    disk::Status stats;stats.active=2;stats.slots=4;stats.maxSlots=12;
+    stats.sample={48,36.7,24.2,3.1,3.5,1.2,32,65,1};stats.rate=20*disk::MiB;stats.received=15.6;
+    for(auto m:{disk::Mode::Learning,disk::Mode::Normal,disk::Mode::Limited,disk::Mode::Protect,disk::Mode::Boost}){
+        stats.mode=m;ShowDisk(stats);
+        CStringW title;GetDlgItemText(IDC_DISK_STATUS,title);
+        check(title.Find(Utf8ToWide(disk::Label(m)).c_str())==0,"live disk mode and active slots");
+    }
+    CRect statsRect,above,below;GetDlgItem(IDC_DISK_DETAIL)->GetWindowRect(statsRect);
+    GetDlgItem(IDC_EDIT_EXCLUDE_FILES)->GetWindowRect(above);
+    GetDlgItem(IDC_STATIC_CLIENTS_HEADER)->GetWindowRect(below);
+    check(above.bottom<statsRect.top&&statsRect.bottom<below.top,"disk strip does not overlap filters or list");
+    CStringW statsText;GetDlgItemText(IDC_DISK_DETAIL,statsText);
+    CClientDC metrics(GetDlgItem(IDC_DISK_DETAIL));
+    auto oldFont=metrics.SelectObject(GetDlgItem(IDC_DISK_DETAIL)->GetFont());
+    check(metrics.GetTextExtent(statsText).cx<statsRect.Width(),"disk stats fit initial width");
+    metrics.SelectObject(oldFont);
+    { // Capture only the test controls, never a desktop or a live profile.
+        CRect frame;GetClientRect(frame);ScreenToClient(below);
+        int w=frame.Width(),h=below.top+36;
+        CClientDC dc(this);CDC mem;mem.CreateCompatibleDC(&dc);
+        CBitmap bmp;bmp.CreateCompatibleBitmap(&dc,w,h);
+        auto orig=mem.SelectObject(&bmp);
+        SendMessage(WM_PRINT,WPARAM(mem.m_hDC),PRF_CHILDREN|PRF_CLIENT|PRF_ERASEBKGND);
+        mem.SelectObject(orig);
+        BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth=w;info.bmiHeader.biHeight=-h;
+        info.bmiHeader.biBitCount=32;info.bmiHeader.biPlanes=1;
+        std::vector<char> pixels(w*h*4);
+        GetDIBits(dc.m_hDC,(HBITMAP)bmp.GetSafeHandle(),0,h,pixels.data(),&info,DIB_RGB_COLORS);
+        std::ofstream raw("metrics.bgra",std::ios::binary);raw<<w<<" "<<h<<"\n";
+        raw.write(pixels.data(),pixels.size());
+    }
     SetWindowPos(nullptr,0,0,2200,880,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOZORDER);
     LayoutDashboard();
     auto* head=listClients_.GetHeaderCtrl();
@@ -41,7 +80,7 @@ dlg=dlg[:dlg.index('    LoadSettings();')]+r'''
     check(font.lfWeight==FW_BOLD,"header bold");
     for(int i=0;i<16;++i){
         HDITEMW h{};h.mask=HDI_FORMAT;head->GetItem(i,&h);
-        check((h.fmt&HDF_JUSTIFYMASK)==(i<2?HDF_LEFT:HDF_CENTER),"body alignment");
+        check((h.fmt&HDF_JUSTIFYMASK)==((i<2||i==kIpColumn)?HDF_LEFT:HDF_CENTER),"body alignment");
     }
     loadedTreeRoot_=L"C:\\HostUiTest";
     const std::string a="128.0.0.101",b="128.0.0.105";
@@ -184,7 +223,8 @@ dlg=dlg[:dlg.index('    LoadSettings();')]+r'''
     NMITEMACTIVATE act{};act.iSubItem=1;act.iItem=changedRow;
     CRect noteRect;listClients_.GetSubItemRect(changedRow,1,LVIR_BOUNDS,noteRect);act.ptAction=noteRect.CenterPoint();
     LRESULT result=0;OnNmDblClickClients(&act.hdr,&result);
-    check(pageTest,"NOTE double click, 1700 numbered records oldest to newest and back");
+    check(result==0&&hostCounts_.total==oldCounts.total-500+6,"NOTE double click ignored for relocated folder");
+    check(!::FindResourceW(AfxGetResourceHandle(),MAKEINTRESOURCEW(131),RT_DIALOG),"obsolete dialog resource removed");
     ClientPresence hist;
     auto oldSource=fixture.back();
     const auto id=oldSource.hostKey;
@@ -292,7 +332,7 @@ dlg=dlg[:dlg.index('    LoadSettings();')]+r'''
         int n=0;
         while(std::getline(input,line)){
             check(line.size()>34&&line.back()=='\r'&&line.substr(23,8)==" [INFO] ","CRLF and timestamp");
-            expectedReturnPage+=Utf8ToWide(std::to_string(++n)+": "+line+"\n").c_str();
+            ++n;
         }
         check(n==3&&moves::Latest(loadedTreeRoot_,key)==orig,"three events and original restored");
         storedHostRoots_[Utf8ToWide(key)]=Utf8ToWide(orig);
@@ -303,13 +343,10 @@ dlg=dlg[:dlg.index('    LoadSettings();')]+r'''
             if(clientPresence_.Entries()[i].hostKey==key)index=static_cast<int>(i);
         check(index>=0&&hostRows_[index].cells[2]==u8"Đã trở về thư mục gốc"&&
               hostCounts_.total==7&&hostCounts_.copied==7,"OFF return note preserves Processed");
-        pageTest=false;
         NMITEMACTIVATE click{};click.iSubItem=1;click.iItem=index;
         CRect rect;listClients_.GetSubItemRect(index,1,LVIR_BOUNDS,rect);click.ptAction=rect.CenterPoint();
         LRESULT result=0;OnNmDblClickClients(&click.hdr,&result);
-        check(pageTest,"OFF NOTE exact match to numbered log including milliseconds and return");
-        // Same row state as the reported screenshot: no live relocation
-        // metadata and older connection errors, but a durable history exists.
+        check(result==0&&hostCounts_.copied==7,"NOTE double click ignored for OFF folder");
         clientPresence_.Clear();sourceNotes_={};
         fixture.push_back({key,ip,orig,HostSyncState::Syncing,{7,2,true,false,0}});
         SourceNote note{key,ip,orig,"CONNECTION_LOST","Disconnected","OFFLINE","",1800000010};
@@ -323,76 +360,34 @@ dlg=dlg[:dlg.index('    LoadSettings();')]+r'''
         auto diag=SourceNoteText(clientPresence_.Entries()[0]);
         check(diag.Find(L"PATH_MISSING")>=0&&diag.Find(L"CONNECTION_LOST")>=0,"separate diagnostics retains both codes");
         click.iItem=0;
-        auto openNote=[&](const char* test){
-            pageTest=false;
-            OnNmDblClickClients(&click.hdr,&result);
-            check(pageTest,test);
-        };
-        openNote("SYNCING reads durable history despite PATH_MISSING and CONNECTION_LOST, history only");
-        check(hostCounts_.total==7&&hostCounts_.copied==2,"opening NOTE leaves Processed unchanged");
+        OnNmDblClickClients(&click.hdr,&result);
+        check(hostCounts_.total==7&&hostCounts_.copied==2,"NOTE does not affect Processed");
         fixture.clear();clientPresence_.Clear();RefreshClientList();
         check(clientPresence_.Entries().size()==1&&source_notes::Diagnostic(clientPresence_.Entries()[0].hostKey),
               "diagnostic-only fixture");
-        expectedReturnPage=L"No confirmed folder history for this diagnostic entry.";
-        openNote("diagnostic row does not use an untrusted path or invent a move");
+        OnNmDblClickClients(&click.hdr,&result);
+        check(result==0,"NOTE double click ignored for diagnostics");
         fixture.push_back({key,ip,orig,HostSyncState::Syncing,{7,2,true,false,0}});
         RefreshClientList();
         std::filesystem::rename(history,history+L".backup");
-        expectedReturnPage=L"No folder change history recorded.";
-        openNote("no history after cleanup, diagnostics still available");
+        OnNmDblClickClients(&click.hdr,&result);
         check(!std::filesystem::exists(history),"NOTE did not recreate missing history");
-        std::ofstream(std::filesystem::path(history),std::ios::binary)<<"bad\tpath\tentry\r\n";
-        expectedReturnPage=L"Invalid folder history record. Check the history file.\r\n";
-        openNote("corrupt history distinguished from empty history");
+        fixture[0].relocatedRoot=u8"D:\\TRẠM";
+        RefreshClientList();
+        check(moves::Observe(loadedTreeRoot_,key,orig,fixture[0].relocatedRoot,location,line,&stamp),"seed last known location");
+        std::filesystem::rename(history,history+L".removed");
+        check(moves::Latest(loadedTreeRoot_,key)==fixture[0].relocatedRoot,"recover last folder independently of history");
+        check(moves::Observe(loadedTreeRoot_,key,orig,moves::Latest(loadedTreeRoot_,key),location,line,&stamp)&&line.empty(),"reconnect after change does not duplicate");
+        check(hostCounts_.total==7&&hostCounts_.copied==2,"source metadata does not schedule or recount");
     }
     report<<"PASS complete"<<std::endl;
     EndDialog(IDOK);
     return FALSE;
 '''+dlg[dlg.index('}\n\nHBRUSH CFServerDlg::OnCtlColor'):]
-dlg=dlg.replace('class PathHistoryDialog final','static bool pageTest=false;\nstatic CStringW expectedReturnPage;\nclass PathHistoryDialog final')
-dlg=dlg.replace('        ShowPage();\n        return TRUE;',r'''
-        ShowPage();
-        if(!expectedReturnPage.IsEmpty()){
-            CStringW page;GetDlgItemText(IDC_PATH_HISTORY,page);
-            CStringW before,after;
-            GetDlgItemText(IDC_PATH_OLD,before);GetDlgItemText(IDC_PATH_NEW,after);
-            pageTest=page==expectedReturnPage&&!previous_;
-            if(page.Find(L"1: ")==0)pageTest=pageTest&&before==L"D:\\A\\TEST\\TEST1"&&after==L"D:\\A";
-            else pageTest=pageTest&&before==L"Not recorded"&&after==L"Not recorded";
-            CStringW caption,folder;
-            GetWindowText(caption);GetDlgItemText(IDC_PATH_FOLDER,folder);
-            pageTest=pageTest&&caption.Find(L"192.168.0.97")>=0&&folder==L"D:\\A"&&
-                (GetDlgItem(IDC_PATH_HISTORY)->GetStyle()&ES_READONLY);
-            CStringW heading;GetDlgItemText(IDC_PATH_HEADING,heading);
-            pageTest=pageTest&&heading.Find(L"Folder changes")==0&&!GetDlgItem(1085)&&
-                page.Find(L"PATH_MISSING")==-1&&page.Find(L"CONNECTION_LOST")==-1;
-            EndDialog(IDOK);return FALSE;
-        }
-        int n=1;
-        for(;;){
-            CStringW page;GetDlgItemText(IDC_PATH_HISTORY,page);
-            int start=0;
-            while(start<page.GetLength()){
-                auto next=page.Find(L"\r\n",start);
-                if(next<start)ExitProcess(32);
-                CStringW expected=Utf8ToWide(std::to_string(n)+": "+moves::LocalStamp("2026-12-24 00:00:00.000Z")+
-                    " [INFO] ip=128.0.0.101  Folder change [OLD] D:\\Path"+std::to_string(n-1)+" -> [NEW FOLDER] D:\\Path"+std::to_string(n)).c_str();
-                if(page.Mid(start,next-start)!=expected)ExitProcess(33);
-                start=next+2;++n;
-            }
-            if(!previous_)break;
-            OnCommand(IDC_PATH_NEWER,0);
-            CStringW lastPage;GetDlgItemText(IDC_PATH_HISTORY,lastPage);
-            SendMessage(WM_COMMAND,1085,0); // obsolete toggle must never replace the history
-            CStringW restored;GetDlgItemText(IDC_PATH_HISTORY,restored);
-            if(restored!=lastPage)ExitProcess(34);
-        }
-        while(ends_.size()>1)OnCommand(IDC_PATH_OLDER,0);
-        CStringW recent;GetDlgItemText(IDC_PATH_HISTORY,recent);
-        CStringW before,after;
-        GetDlgItemText(IDC_PATH_OLD,before);GetDlgItemText(IDC_PATH_NEW,after);
-        pageTest=n==1701&&recent.Find(L"1: ")==0&&before==L"D:\\Path1699"&&after==L"D:\\Path1700";
-        EndDialog(IDOK);return FALSE;''')
+# Trip before any external window could be opened by a NOTE double-click.
+for method in ("OpenClientDataFolder","ShowSourceNote"):
+    start=dlg.index("{",dlg.index("void CFServerDlg::"+method+"("))+1
+    dlg=dlg[:start]+" ExitProcess(45);"+dlg[start:]
 (tmp/'App.cpp').write_text(app,encoding='utf-8')
 (tmp/'Dialog.cpp').write_text(dlg,encoding='utf-8')
 os.chdir(tmp)

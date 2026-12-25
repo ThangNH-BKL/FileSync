@@ -1,4 +1,5 @@
 ﻿#include "pch.h"
+#include "DiskSensor.h"
 #include "ExitAuthorization.h"
 #include "ClientEngine.h"
 #include "SourceMoves.h"
@@ -210,6 +211,7 @@ bool ClientEngine::Start() {
         }
     }
 
+    watchedId_=cfg_.managedFolderId.empty()?source_retry::SessionFolderId(cfg_.watchRootUtf16):cfg_.managedFolderId;
     // The watcher opens and retries the directory independently of TCP.
     inventoryStarted_.store(false);
     watcher_ = std::make_unique<Watcher>(
@@ -221,7 +223,11 @@ bool ClientEngine::Start() {
         [this]() {
             // An inventory that has yet to start already covers this gap.
             if (inventoryStarted_.load()) queue_->RequireReconciliation();
-        },cfg_.managedFolderId);
+        },watchedId_,[this]{
+            // Keep the WAL and all other sources alive. A fresh connection
+            // must validate the root and finish a complete inventory.
+            CancelConnection(client_health::ReconnectReason::SnapshotError);
+        });
     bool watcherStarted=false;
     try {watcherStarted=watcher_->Start();}catch(...){watcherStarted=false;}
     if (!watcherStarted) {
@@ -287,8 +293,9 @@ void ClientEngine::TrackSourceIdentity(const std::string& path, const std::strin
 }
 
 void ClientEngine::OnWatcherEvent(const FileEventMsg& incoming) {
-    if(!cfg_.managedFolderId.empty() &&
-       source_retry::ProbeDirectory(cfg_.watchRootUtf16,cfg_.managedFolderId)!=ERROR_SUCCESS){
+    if(!watchedId_.empty() &&
+       source_retry::ProbeDirectory(cfg_.watchRootUtf16,watchedId_)!=ERROR_SUCCESS){
+        CancelConnection(client_health::ReconnectReason::SnapshotError);
         // Never queue a deletion from a directory that replaced this source.
         // Reconcile the original root in full as soon as it is available.
         if(durableQueue_)durableQueue_->RequireReconciliation();
@@ -375,16 +382,31 @@ void ClientEngine::NoteDirectoryFailure(const std::wstring& path,DWORD error){
     if(error==ERROR_ACCESS_DENIED)code="ACCESS_DENIED";
     else if(root && (error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND))code="ROOT_MISSING";
     else if(root && (error==ERROR_DIRECTORY || error==ERROR_REPARSE_POINT_ENCOUNTERED))code="ROOT_INVALID";
-    else if(root && error==ERROR_FILE_INVALID && !cfg_.managedFolderId.empty())code="ROOT_REPLACED";
+    else if(root && error==ERROR_FILE_INVALID && !watchedId_.empty())code="ROOT_REPLACED";
     directoryProblem_={code,WideToUtf8(path),error};
 }
-bool ClientEngine::CheckSourceRoot(){
-    const DWORD e=source_retry::ProbeDirectory(cfg_.watchRootUtf16,cfg_.managedFolderId);
+bool ClientEngine::CheckSourceRoot(bool confirmBinding){
+    DWORD e=source_retry::ProbeDirectory(cfg_.watchRootUtf16,watchedId_);
+    if(e==ERROR_SUCCESS&&confirmBinding&&!cfg_.managedFolderId.empty()&&!cfg_.sourceId.empty()){
+        e=source_retry::CheckMarker(cfg_.watchRootUtf16,cfg_.sourceId);
+        if(e!=ERROR_SUCCESS){
+            directoryProblem_={"ROOT_REPLACED","Missing or mismatched .FileSyncIdentity",e};
+            return false;
+        }
+    }
     if(e==ERROR_SUCCESS)return true;
     NoteDirectoryFailure(cfg_.watchRootUtf16,e);
     return false;
 }
+bool ClientEngine::GuardTransferRoot(){
+    if(stop_.load()||connectionStop_.load())return false;
+    if(watchedId_.empty()||CheckSourceRoot())return true;
+    CancelConnection(client_health::ReconnectReason::SnapshotError);
+    return false;
+}
 void ClientEngine::WorkerThreadProc() {
+    disk::Relay relay(cfg_.watchRootUtf16);
+    disk::Scope io(&relay,&disk::Relay::ReadBudget);
     using client_health::ReconnectReason;
     uint32_t backoffMs = 1000;
     uint64_t reconnectAttempts=0;bool attempted=false;
@@ -431,7 +453,7 @@ void ClientEngine::WorkerThreadProc() {
         PublishQueueStatus();
         const auto previous=std::move(directoryProblem_);
         directoryProblem_={};
-        if(!CheckSourceRoot()){
+        if(!CheckSourceRoot(true)){
             failure(directoryProblem_);
             SetState(ConnStateUi::ReconnectWait);
             pauseAfterFailure();
@@ -542,7 +564,7 @@ void ClientEngine::WorkerThreadProc() {
         if (queue_->ConsumeOverflow())
             log_->Log(LogLevel::Info, "Watcher requested reconciliation by full snapshot");
         if(durableQueue_)durableQueue_->BeginInventory();
-        const bool snapshotOk=SendSnapshot(fc);
+        const bool snapshotOk=SendSnapshot(fc)&&GuardTransferRoot();
         if (!snapshotOk) {
             log_->Log(LogLevel::Warn, "Snapshot send failed; reconnect after backoff");
             CancelConnection(ReconnectReason::SnapshotError);
@@ -560,7 +582,7 @@ void ClientEngine::WorkerThreadProc() {
             auto now = std::chrono::steady_clock::now();
             if (heartbeatFailed.load()) break;
             if(now>=nextRootCheck){
-                if(!CheckSourceRoot()){CancelConnection(ReconnectReason::SnapshotError);break;}
+                if(!CheckSourceRoot(true)){CancelConnection(ReconnectReason::SnapshotError);break;}
                 nextRootCheck=now+std::chrono::seconds(5);
             }
             if(!awaitingCommit_.empty() && now>=commitDeadline_){
@@ -788,7 +810,7 @@ bool ClientEngine::DoHandshake(FrameCodec& fc, std::string& err) {
         return false;
     }
     if(ack.sourceLocation){
-        if(!reportLocation||!CheckSourceRoot()){err="Watch folder identity unavailable";return false;}
+        if(!reportLocation||!CheckSourceRoot(true)){err="Watch folder identity unavailable";return false;}
         const auto display=ReportLocation(cfg_,actual);
         moves::Outbox outbox;
         if(ack.moveHistory&&!moveJournal_.empty()&&outbox.Load(moveJournal_)){
@@ -802,6 +824,7 @@ bool ClientEngine::DoHandshake(FrameCodec& fc, std::string& err) {
                 if(!outbox.Save(moveJournal_)){log_->Log(LogLevel::Warn,"Cannot save folder history ACK");break;}
             }
         }
+        if(!GuardTransferRoot()){err="Watch folder changed during handshake";return false;}
         if(!fc.SendFrame(MsgType::SOURCE_LOCATION,reinterpret_cast<const uint8_t*>(display.data()),
             static_cast<uint32_t>(display.size()),5000,connectionStop_,err))return false;
     }
@@ -926,6 +949,12 @@ bool ClientEngine::SendSnapshot(FrameCodec& fc) {
         if (entries.empty()) return true;
         std::vector<uint8_t> payload;
         if (!Marshal(entries, payload)) return false;
+        if(!GuardTransferRoot())return false;
+        if(disk::current.relay){
+            auto* relay=static_cast<disk::Relay*>(disk::current.relay);
+            disk::Relay::ReadBudget(relay,0);
+            if(relay->Delay())Sleep(relay->Delay());
+        }
         const auto startSend=perf::Clock::now();
         const bool ok=fc.SendFrame(MsgType::TREE_SNAPSHOT, payload.data(),
                           static_cast<uint32_t>(payload.size()), 10000, connectionStop_, err);
@@ -1026,7 +1055,7 @@ bool ClientEngine::SendSnapshot(FrameCodec& fc) {
             return false;
         }
     }
-    if (stop_.load() || connectionStop_.load() || !CheckSourceRoot() || !flush()) { report(false); return false; }
+    if (stop_.load() || connectionStop_.load() || !flush() || !CheckSourceRoot(true)) { report(false); return false; }
     const auto beginEnd=perf::Clock::now();
     const uint8_t sourceStatusSupported = 1;
     const bool done=fc.SendFrame(MsgType::TREE_END, &sourceStatusSupported, 1, 10000, connectionStop_, err);
@@ -1037,10 +1066,7 @@ bool ClientEngine::SendSnapshot(FrameCodec& fc) {
 }
 
 bool ClientEngine::SendFileEvent(FrameCodec& fc, const FileEventMsg& ev, bool* sentOnWire, std::string* wireIdentity) {
-    if(!cfg_.managedFolderId.empty() && !CheckSourceRoot()){
-        CancelConnection(client_health::ReconnectReason::SnapshotError);
-        return false;
-    }
+    if(!GuardTransferRoot())return false;
     if(sentOnWire) *sentOnWire=false;
     if(wireIdentity)wireIdentity->clear();
     FileEventMsg current = ev;
@@ -1143,10 +1169,13 @@ void ClientEngine::HandleVerifyRequest(FrameCodec& fc,const std::vector<uint8_t>
     // never an identity or digest, across batches and reconnections.
     using Drive = AdaptiveVerification::Drive;
     thread_local const auto drive = AdaptiveVerification::DetectDrive(cfg_.watchRootUtf16);
-    const unsigned cap = drive == Drive::NVMe ? 3u : drive == Drive::SSD ? 2u : 1u;
+    auto* relay=static_cast<disk::Relay*>(disk::current.relay);
+    if(relay)disk::Relay::ReadBudget(relay,0);
+    const unsigned cap = relay&&relay->Delay()?1u:drive == Drive::NVMe ? 3u : drive == Drive::SSD ? 2u : 1u;
     const unsigned readers = (std::min)(cap, (std::max)(1u, std::thread::hardware_concurrency() / 2));
     auto hashes = SourceBatch(cfg_.watchRootUtf16, entries, stop_, connectionStop_, deadline).Run(readers);
     if (stop_.load() || connectionStop_.load()) return;
+    if(!GuardTransferRoot())return;
     verifyAckCount_ = hashes.size();
     if (!PublishSourceStatus(fc)) return;
     auto wire=Encode(hashes,sourceTimes_);std::string error;
@@ -1214,7 +1243,7 @@ void ClientEngine::HandleExitForCopy(const std::vector<uint8_t>& payload) {
 void ClientEngine::HandleFrame(FrameCodec& fc, MsgType type, const std::vector<uint8_t>& payload) {
     // Incoming file requests and receipts must never be applied to a different
     // directory that appeared at the registered path between periodic checks.
-    if(!cfg_.managedFolderId.empty() && type!=MsgType::HEARTBEAT && type!=MsgType::HEARTBEAT_ACK &&
+    if(!watchedId_.empty() && type!=MsgType::HEARTBEAT && type!=MsgType::HEARTBEAT_ACK &&
        !CheckSourceRoot()){
         CancelConnection(client_health::ReconnectReason::SnapshotError);
         return;
@@ -1402,7 +1431,7 @@ bool ClientEngine::SourceMissing(const std::wstring& path) const {
 
 bool ClientEngine::ReportMissingGeneration(FrameCodec& fc, const std::string& path,
                                            const std::string& id) {
-    if(!cfg_.managedFolderId.empty() && !CheckSourceRoot())return false;
+    if(!GuardTransferRoot())return false;
     if (!IsValidFileInstanceId(id)) return false;
     FileEventMsg deleted{};
     deleted.action = FileAction::Deleted;
@@ -1563,6 +1592,7 @@ void ClientEngine::HandleSyncRequestBlocks(FrameCodec& fc,
     if(sourceTimes_&&(!sourceMeta.GetSourceTimes(done.times)||!(done.times==beforeTimes))){
         DeferFile(fc,m.relPath,"source timestamps changed or unreadable");return;
     }
+    if(!GuardTransferRoot())return;
     if (!MarshalCompletion(done,sourceTimes_,payload)){CancelConnection();return;}
     std::string err;
     if (!fc.SendFrame(MsgType::FILE_DONE, payload.data(), (uint32_t)payload.size(),
@@ -1712,6 +1742,7 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
         if(sourceTimes_&&(!sourceMeta.GetSourceTimes(confirmed.times)||!(confirmed.times==beforeTimes))){
             deferUnavailable("source timestamps changed or unreadable");return;
         }
+        if(!GuardTransferRoot())return;
         if (!MarshalCompletion(confirmed,sourceTimes_,message) ||
             !fc.SendFrame(MsgType::V5_UNCHANGED,message.data(),
                  (uint32_t)message.size(),30000,connectionStop_,sendError)) {
@@ -1753,6 +1784,7 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
     begin.baseSha=v5_.baseSha;
     std::vector<uint8_t> payload;
     std::string err;
+    if(!GuardTransferRoot())return;
     if (!Pack(begin,payload) || !fc.SendFrame(MsgType::V5_BEGIN,payload.data(),
           (uint32_t)payload.size(),30000,connectionStop_,err)) {
         log_->Log(LogLevel::Warn,"SEMV: BEGIN send failed: "+err+" file="+compact_log::Quote(path));
@@ -1765,7 +1797,7 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
         if (stop_.load() || connectionStop_.load()) return;
         const auto now = std::chrono::steady_clock::now();
         if (now >= nextDeleteProbe) {
-            if (retireIfDeleted()) return;
+            if (!GuardTransferRoot() || retireIfDeleted()) return;
             nextDeleteProbe = now + std::chrono::milliseconds(500);
         }
         if (op.kind == ByteOp::Copy) {
@@ -1852,6 +1884,7 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
     if(sourceTimes_&&(!sourceMeta.GetSourceTimes(done.times)||!(done.times==beforeTimes))){
         deferUnavailable("source timestamps changed or unreadable");return;
     }
+    if(!GuardTransferRoot())return;
     if (!MarshalCompletion(done,sourceTimes_,payload) || !fc.SendFrame(MsgType::V5_FINISH,payload.data(),
           (uint32_t)payload.size(),30000,connectionStop_,err)) {
         log_->Log(LogLevel::Warn,"SEMV: FINISH failed: "+err+" file="+compact_log::Quote(path));

@@ -223,7 +223,9 @@ private:
         std::string path;
         std::wstring destination, basePath, stagePath;
         bool destinationExistedAtStart = false;
-        std::unique_ptr<FileIo> stage;
+        std::unique_ptr<FileIo> stage,copyReader;
+        std::vector<uint8_t> copyBuffer;
+        uint64_t dirty=0,window=0,copyWindow=0,dirtySinceMs=0;
         uint64_t baseSize = 0;
         uint64_t finalSize = 0;
         uint64_t cursor = 0;
@@ -236,6 +238,7 @@ private:
         uint64_t unflushedLiteralBytes = 0;
         V5Check literal;
     } v5_;
+    bool FlushDeltaWindow();
     std::string v5AdvertisedPath_;
     std::wstring v5AdvertisedBasePath_, v5AdvertisedDestination_;
     bool v5AdvertisedDestinationExisted_ = false;
@@ -260,7 +263,7 @@ private:
     std::vector<std::wstring> verifyPaths_;
     std::vector<fast_unchanged::HashResult> verifyHashes_;
     void TryFinishVerification();
-    bool waitingProbe_=false,waitingMetadata_=false;
+    bool waitingProbe_=false,waitingMetadata_=false,waitingTransfer_=false;
     fast_unchanged::BatchBudget batchBudget_;
     std::chrono::steady_clock::time_point hashesReceived_{};
     uint64_t probeWaitUs_=0,metadataUs_=0,diskWaitUs_=0,diskReadUs_=0,remoteUs_=0;

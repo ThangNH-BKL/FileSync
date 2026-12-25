@@ -2,8 +2,12 @@ from pathlib import Path
 import tempfile,subprocess,shutil,os,re
 here=Path(__file__).resolve().parent
 os.chdir(here)
+source=Path('../Common/ServerEngine.cpp').read_text(encoding='utf-8-sig')
+bind='addr.sin_addr.s_addr = INADDR_ANY;'
+assert source.count(bind)==1
+Path('SuiteServer.cpp').write_text(source.replace(bind,'addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);'),encoding='utf-8')
 objs=[str(x) for x in sorted(Path('../build/obj/Tests/x64/Release').glob('*.obj')) if x.name.lower()!='main.obj']
-subprocess.run(['cl','/nologo','/std:c++17','/EHsc','/utf-8','/O2','/DNDEBUG','/DUNICODE','/D_UNICODE','/MD','/I../Common','/I../Tests','SuiteRunner.cpp','MoveServer.obj',*objs,'/Fe:SuiteRunner.exe','/link','/LTCG','../build/x64/Release/Common.lib','Advapi32.lib'],check=True)
+subprocess.run(['cl','/nologo','/std:c++17','/EHsc','/utf-8','/O2','/DNDEBUG','/DUNICODE','/D_UNICODE','/MD','/I../Common','/I../Tests','SuiteRunner.cpp','SuiteServer.cpp',*objs,'/Fe:SuiteRunner.exe','/link','/LTCG','../build/x64/Release/Common.lib','Advapi32.lib'],check=True)
 jobs=[]
 count=4
 for i in range(count):

@@ -19,7 +19,7 @@ namespace {
 // other applications' traffic. No network sampling means conservative rate cap.
 class AdaptiveBandwidth {
 public:
-    bool BeforeChunk(uint32_t bytes, const std::atomic<bool>& stop) {
+    bool BeforeChunk(SOCKET peer,uint32_t bytes, const std::atomic<bool>& stop) {
         using clock = std::chrono::steady_clock;
         const bool trace=perf::Enabled();
         const auto entered=perf::Clock::now();
@@ -27,7 +27,7 @@ public:
         for (;;) {
             if (stop.load(std::memory_order_relaxed)) return false;
             auto now = clock::now();
-            if (now - sampledAt_ >= std::chrono::milliseconds(1000)) Sample(now);
+            if (!sampled_ || now - sampledAt_ >= std::chrono::milliseconds(1000)) Sample(now,peer);
             // Pause only for OTHER applications' traffic. Own FileSync traffic
             // must not cause self-triggered indefinite pauses.
             if (otherUtilization_ >= 0.50) {
@@ -39,11 +39,15 @@ public:
             // 100 MB/s absolute ceiling; on slower links leave room for others.
             const double bytesPerSec = (std::min)(100000000.0,
                 linkBytesPerSec_ > 0.0 ? linkBytesPerSec_ * 0.40 : 5000000.0);
-            if (now > nextSend_) nextSend_ = now;
+            // Preserve small scheduling overshoots, but never bank more than
+            // two frames of credit while idle. The process shares one budget.
+            const auto carry=std::chrono::duration_cast<clock::duration>(
+                std::chrono::duration<double>(131072./bytesPerSec));
+            if(now>nextSend_+carry)nextSend_=now-carry;
             const auto delay = std::chrono::duration<double>(bytes / bytesPerSec);
             auto due = nextSend_;
             if (due <= now) {
-                nextSend_ = now + std::chrono::duration_cast<clock::duration>(delay);
+                nextSend_ += std::chrono::duration_cast<clock::duration>(delay);
                 accountedBytes_ += bytes;
                 if(trace) {
                     statsBytes_.fetch_add(bytes,std::memory_order_relaxed);
@@ -68,7 +72,14 @@ public:
 private:
     std::atomic<uint64_t> statsBytes_{0},statsFrames_{0},statsWaitUs_{0};
     using clock = std::chrono::steady_clock;
-    void Sample(clock::time_point now) {
+    bool sampled_=false;
+    void Sample(clock::time_point now,SOCKET peer) {
+        sampled_=true;
+        sockaddr_in remote{};int length=sizeof(remote);
+        DWORD route=0;
+        const bool routed=!getpeername(peer,reinterpret_cast<sockaddr*>(&remote),&length)&&
+            remote.sin_family==AF_INET&&!GetBestInterface(remote.sin_addr.s_addr,&route);
+        linkBytesPerSec_=0;otherUtilization_=0;
         PMIB_IF_TABLE2 table = nullptr;
         const auto elapsed = std::chrono::duration<double>(now - sampledAt_).count();
         if (GetIfTable2(&table) == NO_ERROR && table) {
@@ -78,7 +89,9 @@ private:
                 const auto& r = table->Table[i];
                 if (r.OperStatus != IfOperStatusUp || r.Type == IF_TYPE_SOFTWARE_LOOPBACK) continue;
                 const double speed = static_cast<double>((std::min)(r.TransmitLinkSpeed, r.ReceiveLinkSpeed)) / 8.0;
-                if (speed <= 0.0) continue;
+                if (speed <= 0.0 || (routed && r.InterfaceIndex!=route)) continue;
+                // The route is valid even when external traffic is zero.
+                if(routed)activeSpeed=speed;
                 const uint64_t count = r.InOctets + r.OutOctets;
                 auto it = lastCounts_.find(r.InterfaceLuid.Value);
                 if (it != lastCounts_.end() && elapsed > 0.0 && count >= it->second) {
@@ -87,7 +100,7 @@ private:
                     // its contribution to avoid self-induced pause.
                     const double external = (std::max)(0.0, observed - accountedBytes_ / elapsed);
                     const double fraction = external / speed;
-                    if (fraction > maxOther) { maxOther = fraction; activeSpeed = speed; }
+                    if (fraction > maxOther) maxOther=fraction;
                 }
                 lastCounts_[r.InterfaceLuid.Value] = count;
             }
@@ -214,7 +227,7 @@ bool FrameCodec::SendFrame(MsgType type,
     // V8.4: preserve the original CLIENT adaptive limiter for upload payloads.
     // Signature pages travel Server->Client: they must not be throttled by the
     // Client's upload algorithm. TCP/network QoS still governs the socket.
-    if ((type == MsgType::FILE_CHUNK || type == MsgType::V5_BYTES || type == MsgType::CLIENT_REPORT_DATA) && !Bandwidth().BeforeChunk(payloadLen + kHeaderSize, stop)) {
+    if ((type == MsgType::FILE_CHUNK || type == MsgType::V5_BYTES || type == MsgType::CLIENT_REPORT_DATA) && !Bandwidth().BeforeChunk(sock_,payloadLen + kHeaderSize, stop)) {
         err = "stopped during bandwidth wait"; return false;
     }
 

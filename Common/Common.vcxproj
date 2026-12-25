@@ -106,6 +106,8 @@
     <ClInclude Include="Logger.h" />
     <ClInclude Include="PathSanitizer.h" />
     <ClInclude Include="FileIo.h" />
+    <ClInclude Include="DiskBudget.h" />
+    <ClInclude Include="DiskSensor.h" />
     <ClInclude Include="ExtensionFilter.h" />
     <ClInclude Include="LatestOnlyRelayPolicy.h" />
     <ClInclude Include="LogFolderPolicy.h" />

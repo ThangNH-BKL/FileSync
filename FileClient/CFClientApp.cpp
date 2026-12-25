@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "CFClientApp.h"
 #include "CFClientDlg.h"
+#include "ClientVisuals.h"
 #include "ClientService.h"
 #include "ManagedUpdateAgent.h"
 #include "ServiceInstaller.h"
@@ -38,6 +39,7 @@ public:
 private:
     BOOL OnInitDialog() override {
         CDialogEx::OnInitDialog();
+        fsyn::client_ui::Form(*this);
         GetDlgItem(IDC_EXIT_PASSWORD)->SendMessage(EM_LIMITTEXT, 128);
         const bool start = action_ == ServiceAction::Start;
         SetWindowTextW(start ? L"Start source services" : L"Stop source services");
@@ -153,6 +155,12 @@ private:
         if (fsyn::service_installer::FolderService) {
             GetDlgItem(IDC_SERVICE_COPY_EXE)->ShowWindow(SW_HIDE);
             GetDlgItem(IDC_SERVICE_COPY_FOLDERS)->ShowWindow(SW_HIDE);
+            // In the folder-only build the two Manager actions share this row.
+            CRect left(22, 40, 268, 61), right(276, 40, 522, 61);
+            ::MapDialogRect(m_hWnd, &left);
+            ::MapDialogRect(m_hWnd, &right);
+            GetDlgItem(IDC_SERVICE_CHECK_MANAGER)->MoveWindow(left);
+            GetDlgItem(IDC_SERVICE_MANAGER)->MoveWindow(right);
         }
         sources_.SetExtendedStyle(LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT |
             LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
@@ -166,6 +174,12 @@ private:
         sources_.InsertColumn(1, L"Server", LVCFMT_LEFT, serverWidth);
         sources_.InsertColumn(2, L"Client status", LVCFMT_LEFT, stateWidth);
         sources_.InsertColumn(3, L"Manager", LVCFMT_LEFT, managerWidth);
+        auto& surface = fsyn::fluent::Install(*this, IDC_SERVICE_START_SELECTED);
+        surface.Title(IDC_STATIC_TITLE);
+        surface.Heading(IDC_SOURCES_HEADING);
+        surface.Subtle(IDC_SOURCES_HINT);
+        surface.List(IDC_SERVICE_SOURCES);
+        fsyn::client_ui::TwoCards(*this, surface, 69);
         UpdateActions();
         InstallTray();
         BeginRefresh();

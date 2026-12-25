@@ -7,6 +7,7 @@
 #include "IocpAcceptLoop.h"
 #include "PerfDiagnostics.h"
 #include "ServerNetworkSampler.h"
+#include "DiskSensor.h"
 #include "DurabilityTelemetry.h"
 #include "DurableWalGroupCommit.h"
 #include "ServerLayoutBinding.h"
@@ -113,6 +114,7 @@ bool ServerEngine::Start() {
         char* end=nullptr; unsigned long v=std::strtoul(setting,&end,10);
         if(end!=setting && *end=='\0' && v>=1 && v<=64) cfg_.maxActiveTransfers=static_cast<unsigned>(v);
     }
+    const auto uiMax=cfg_.adaptiveMaximumBytesPerSecond;
     // An explicit legacy global limit selects fixed mode for A/B regression.
     n=GetEnvironmentVariableA("FILESYNC_GLOBAL_MIBPS",setting,sizeof(setting));
     if(n>0 && n<sizeof(setting)) {
@@ -125,8 +127,14 @@ bool ServerEngine::Start() {
     n=GetEnvironmentVariableA("FILESYNC_ADAPTIVE_MAX_MIBPS",setting,sizeof(setting));
     if(n>0 && n<sizeof(setting)) {
         char* end=nullptr; unsigned long v=std::strtoul(setting,&end,10);
-        if(end!=setting && *end=='\0' && v>=2 && v<=100)
+        if(end!=setting && *end=='\0' && v>=2 && v<=150)
             cfg_.adaptiveMaximumBytesPerSecond=uint64_t(v)*1024u*1024u;
+    }
+    if(cfg_.autoDisk&&cfg_.limitsFromDialog){
+        // The UI maximum remains a hard upper bound on the configured
+        // pacing rate, including inherited legacy environment settings.
+        cfg_.adaptiveMaximumBytesPerSecond=(std::min)(cfg_.adaptiveMaximumBytesPerSecond,uiMax);
+        cfg_.inboundBytesPerSecond=(std::min)(cfg_.inboundBytesPerSecond,cfg_.adaptiveMaximumBytesPerSecond);
     }
     n=GetEnvironmentVariableA("FILESYNC_SPOOL_LIMIT_GIB",setting,sizeof(setting));
     if(n>0 && n<sizeof(setting)) {
@@ -137,7 +145,7 @@ bool ServerEngine::Start() {
     transferControl_=std::make_shared<GlobalTransferControl>(
         cfg_.maxActiveTransfers,cfg_.inboundBytesPerSecond,cfg_.maxInventorySpoolBytes,
         cfg_.adaptiveServerFlow,cfg_.adaptiveMaximumBytesPerSecond,
-        verificationOptions_.fast ? cfg_.serverRootUtf16 : std::wstring{});
+        (verificationOptions_.fast||cfg_.autoDisk) ? cfg_.serverRootUtf16 : std::wstring{},cfg_.autoDisk);
     if(verificationOptions_.fast)
         log_->Log(LogLevel::Info,"FAST verification: independent probe and disk queues, initial disk limit="+
             std::to_string(transferControl_->VerificationLimit()));
@@ -186,7 +194,7 @@ bool ServerEngine::Start() {
     running_.store(true);
 
     acceptThread_ = std::thread(&ServerEngine::AcceptThreadProc, this);
-    if(cfg_.adaptiveServerFlow || verificationOptions_.fast)
+    if(cfg_.autoDisk || cfg_.adaptiveServerFlow || verificationOptions_.fast)
         flowMonitorThread_ = std::thread(&ServerEngine::FlowMonitorProc,this);
 
     schedThread_ = std::make_unique<SchedulerThread>(
@@ -291,7 +299,7 @@ void ServerEngine::RetentionThreadProc() {
                     return true;
                 },cfg_.inventory?retention::InventorySummary([this](const std::wstring& root,HANDLE h,uint64_t n){
                     cfg_.inventory->Offer(root,h,n);
-                }):retention::InventorySummary{});
+                }):retention::InventorySummary{},[this]{return transferControl_->SweepPause();});
             const auto s=sweep.Run();
             log_->Log(LogLevel::Info,"RETENTION_7D sweep visited="+std::to_string(s.visited)+
                 " deleted="+std::to_string(s.deleted)+" bytes="+std::to_string(s.bytes)+
@@ -312,21 +320,32 @@ void ServerEngine::RetentionThreadProc() {
 
 void ServerEngine::FlowMonitorProc() {
     ServerNetworkSampler sampler;
+    disk::Sensor sensor;
+    if(cfg_.autoDisk)sensor.Init(cfg_.serverRootUtf16);
+    uint64_t previous=0,tick=GetTickCount64();
     unsigned elapsed=0;
     while(!stop_.load()) {
         for(int i=0;i<10 && !stop_.load();++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         if(stop_.load()) break;
+        const auto now=GetTickCount64(),total=transferControl_->ReceivedBytes();
+        if(cfg_.autoDisk)transferControl_->SampleDisk(sensor.Read(),(total-previous)*1000./
+            (std::max)(1ull,now-tick)/disk::MiB);
+        previous=total;tick=now;
         if(verificationOptions_.fast)transferControl_->TickVerification();
         if(!cfg_.adaptiveServerFlow)continue;
         const double external=sampler.MeasureOtherFraction(
             transferControl_->ReceivedBytes(),cfg_.adaptiveMaximumBytesPerSecond);
-        transferControl_->UpdateAdaptive(external);
+        transferControl_->UpdateAdaptive(external,sampler.LinkBudget());
         if(perf::Enabled() && ++elapsed%10==0) {
             log_->Log(LogLevel::Info,"PERF server_flow mode=adaptive effective_bytes_per_sec="+
                 std::to_string(transferControl_->BytesPerSecond())+
                 " external_fraction="+std::to_string(external)+
-                " active="+std::to_string(transferControl_->Active()));
+                " active="+std::to_string(transferControl_->Active())+
+                " limit="+std::to_string(transferControl_->Limit())+
+                " disk="+disk::Label(transferControl_->Status().mode)+
+                " busy="+std::to_string(transferControl_->Status().sample.busy)+
+                " peak_flush_us="+std::to_string(transferControl_->Status().flushUs));
         }
     }
 }

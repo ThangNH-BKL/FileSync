@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "FileIo.h"
+#include "DiskBudget.h"
 #include "Util.h"
 #include <shlwapi.h>
 #pragma comment(lib, "Shlwapi.lib")
@@ -94,8 +95,13 @@ uint64_t FileIo::ReadAt(uint64_t offset, void* buf, uint32_t len) {
 
     DWORD got = 0;
     for (int i = 0; i < kRetryCount; ++i) {
-        if (::ReadFile(h_, buf, len, &got, &ov)) return got;
-        DWORD e = GetLastError();
+        DWORD e;
+        {
+            disk::Permit permit(len);
+            if (::ReadFile(h_, buf, len, &got, &ov)) return got;
+            e = GetLastError();
+        }
+        SetLastError(e);
         if (e == ERROR_HANDLE_EOF) return got;
         if (!IsRetryableIoError(e) || i == kRetryCount - 1) return (uint64_t)-1;
         Sleep(kRetrySleepMs);
@@ -114,8 +120,13 @@ uint64_t FileIo::WriteAt(uint64_t offset, const void* buf, uint32_t len) {
 
     DWORD written = 0;
     for (int i = 0; i < kRetryCount; ++i) {
-        if (::WriteFile(h_, buf, len, &written, &ov)) return written;
-        DWORD e = GetLastError();
+        DWORD e;
+        {
+            disk::Permit permit(len);
+            if (::WriteFile(h_, buf, len, &written, &ov)) return written;
+            e = GetLastError();
+        }
+        SetLastError(e);
         if (!IsRetryableIoError(e) || i == kRetryCount - 1) return (uint64_t)-1;
         Sleep(kRetrySleepMs);
         ov.Offset     = (DWORD)(offset & 0xFFFFFFFFull);
@@ -134,7 +145,13 @@ bool FileIo::TruncateTo(uint64_t size) {
 
 bool FileIo::Flush() {
     if (!IsOpen()) return false;
-    return FlushFileBuffers(h_) != 0;
+    DWORD error=0;
+    {
+        disk::Permit permit;
+        if(FlushFileBuffers(h_))return true;
+        error=GetLastError();
+    }
+    SetLastError(error);return false;
 }
 
 bool FileIo::GetMtimeNs(int64_t& outNs) {

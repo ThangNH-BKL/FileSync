@@ -48,111 +48,6 @@ static UINT WM_INSTANCE_EXIT = fsyn::win_instance::ExitMessage();
 using namespace fsyn;
 namespace {
 // Logical item 0 retains native ListView checkboxes on the folder.
-class PathHistoryDialog final:public CDialogEx{
-    const std::wstring root_;
-    const std::string key_,original_;
-    const CStringW title_,folder_;
-    struct Page {LONGLONG offset;uint64_t first;};
-    std::vector<Page> ends_{{0,1}};
-    LONGLONG previous_=0,size_=0;
-    uint64_t nextNumber_=1;
-    void ShowLatest(moves::Log& file){
-        // Read just the last complete transition, independently of the visible page.
-        std::string data;
-        LONGLONG start=0;
-        if(!file.Read(file.size,data,start,16384))return;
-        data.pop_back();
-        if(!data.empty()&&data.back()=='\r')data.pop_back();
-        const auto split=data.rfind('\n');
-        const auto line=data.substr(split==std::string::npos?0:split+1);
-        const auto sep=line.find('\t',25);
-        if(sep==std::string::npos || line.find('\t')!=24 ||
-           moves::LocalStamp(line.substr(0,24)).size()!=23)return;
-        const auto prior=line.substr(25,sep-25),next=line.substr(sep+1);
-        if(!moves::Valid(prior)||!moves::Valid(next))return;
-        SetDlgItemText(IDC_PATH_OLD,Utf8ToWide(moves::CleanPath(prior)).c_str());
-        SetDlgItemText(IDC_PATH_NEW,Utf8ToWide(moves::CleanPath(next)).c_str());
-    }
-    void ShowPage(){
-        CStringW heading;
-        heading.Format(L"Folder changes    |    Oldest first    |    Server local time    |    Page %u",
-            static_cast<unsigned>(ends_.size()));
-        SetDlgItemText(IDC_PATH_HEADING,heading);
-        moves::Log file;
-        CStringW text;
-        previous_=0;
-        // Only an established source can supply a binding. A diagnostic row
-        // has no authority to select a file from the storage root.
-        const bool diagnostic=source_notes::Diagnostic(key_);
-        const bool opened=!diagnostic && !root_.empty() && file.Open(root_,key_,false);
-        if(opened&&file.size){
-            if(!size_){size_=file.size;ShowLatest(file);}
-            auto current=ends_.back();
-            const auto bytes=(std::min)(LONGLONG(24000),size_-current.offset);
-            std::string data;
-            DWORD got=0;
-            if(bytes>0&&file.size>=size_&&file.Seek(current.offset)){
-                data.resize(size_t(bytes));
-                if(!ReadFile(file.h,data.data(),DWORD(bytes),&got,nullptr)||got!=bytes)data.clear();
-            }
-            size_t begin=0;
-            nextNumber_=current.first;
-            while(begin<data.size()){
-                auto end=data.find('\n',begin);
-                if(end==std::string::npos)break;
-                auto line=data.substr(begin,end-begin);
-                if(!line.empty()&&line.back()=='\r')line.pop_back();
-                const auto a=line.find('\t'),b=line.rfind('\t');
-                const auto stamp=moves::LocalStamp(line.substr(0,a));
-                if(a!=24 || a>=b || line.find('\t',a+1)!=b || stamp.size()!=23 ||
-                   !moves::Valid(line.substr(a+1,b-a-1)) || !moves::Valid(line.substr(b+1))){
-                    text+=L"Invalid folder history record. Check the history file.\r\n";
-                    begin=0;
-                    break;
-                }
-                const auto msg=moves::Message(key_,original_,line.substr(a+1,b-a-1),line.substr(b+1));
-                text+=Utf8ToWide(std::to_string(nextNumber_++)+": "+stamp+
-                    " [INFO] "+msg+"\r\n").c_str();
-                begin=end+1;
-                if(text.GetLength()>48000)break;
-            }
-            if(!text.IsEmpty()&&begin&&current.offset+LONGLONG(begin)<size_)previous_=current.offset+begin;
-        }
-        if(text.IsEmpty()){
-            if(diagnostic)text=L"No confirmed folder history for this diagnostic entry.";
-            else if(opened && !file.size && !size_)text=L"No folder change history recorded.";
-            else text=L"Cannot read folder history. Check the storage path and permissions.";
-        }
-        SetDlgItemText(IDC_PATH_HISTORY,text);
-        SendDlgItemMessage(IDC_PATH_HISTORY,EM_SETSEL,0,0);
-        GetDlgItem(IDC_PATH_NEWER)->EnableWindow(previous_>0);
-        GetDlgItem(IDC_PATH_OLDER)->EnableWindow(ends_.size()>1);
-    }
-    BOOL OnInitDialog() override{
-        CDialogEx::OnInitDialog();
-        SetWindowTextW(title_);
-        SetDlgItemText(IDC_PATH_FOLDER,folder_);
-        SetDlgItemText(IDC_PATH_OLD,L"Not recorded");
-        SetDlgItemText(IDC_PATH_NEW,L"Not recorded");
-        SendDlgItemMessage(IDC_PATH_HISTORY,EM_SETLIMITTEXT,100000);
-        ShowPage();
-        return TRUE;
-    }
-    BOOL OnCommand(WPARAM w,LPARAM l) override{
-        switch(LOWORD(w)){
-        case IDC_PATH_NEWER:if(previous_){ends_.push_back({previous_,nextNumber_});ShowPage();}return TRUE;
-        case IDC_PATH_OLDER:if(ends_.size()>1){ends_.pop_back();ShowPage();}return TRUE;
-        }
-        return CDialogEx::OnCommand(w,l);
-    }
-public:
-    PathHistoryDialog(CWnd* owner,std::wstring root,const ClientPresence::Entry& entry,
-                      const CStringW& status):
-        CDialogEx(IDD_PATH_HISTORY,owner),root_(std::move(root)),key_(entry.hostKey),original_(entry.watchRoot),
-        title_(CStringW(L"Client folder history  |  ")+Utf8ToWide(entry.ip).c_str()+L"  |  "+status),
-        folder_(Utf8ToWide(source_notes::Line(entry.relocatedRoot.empty()?entry.watchRoot:entry.relocatedRoot)).c_str()){}
-};
-
 constexpr int kIpColumn=15, kHealthColumn=5;
 constexpr int LogicalColumn(size_t visible) {return visible?static_cast<int>(visible)-1:kIpColumn;}
 constexpr wchar_t kLatestOnlyRelayIps[] = L"LatestOnlyRelayIpsV1";
@@ -244,6 +139,7 @@ BEGIN_MESSAGE_MAP(CFServerDlg, CDialogEx)
     ON_CONTROL_RANGE(BN_CLICKED, IDC_CHECK_FILTER_TXT, IDC_CHECK_FILTER_ALL, &CFServerDlg::OnBnClickedFilterOption)
     ON_NOTIFY(NM_CLICK, IDC_LIST_CLIENTS, &CFServerDlg::OnClientGroupClick)
     ON_BN_CLICKED(IDC_REBUILD_PROCESSED, &CFServerDlg::OnRebuildProcessed)
+    ON_BN_CLICKED(IDC_AUTO_DISK, &CFServerDlg::ToggleDisk)
     ON_BN_CLICKED(IDC_REPEAT_IP, &CFServerDlg::OnRepeatIp)
     ON_NOTIFY(NM_DBLCLK, IDC_LIST_CLIENTS, &CFServerDlg::OnNmDblClickClients)
     ON_NOTIFY(NM_CUSTOMDRAW, IDC_LIST_CLIENTS, &CFServerDlg::OnClientHealthDraw)
@@ -276,6 +172,25 @@ BOOL CFServerDlg::OnInitDialog() {
     CDialogEx::OnInitDialog();
     appearance_.Apply(*this, IDC_STATIC_TITLE, {IDC_STATIC_CLIENTS_HEADER,
         IDC_STATIC_TREE_HEADER, IDC_STATIC_PROGRESS, IDC_STATIC_LOG_HEADER, IDC_STATIC_STATUS});
+    surface_.Attach(*this,IDC_BTN_START);
+    surface_.Title(IDC_STATIC_TITLE);
+    surface_.Spinner(IDC_SERVER_SPINNER);
+    surface_.Heading(IDC_LIVE_RATE);
+    surface_.Heading(IDC_LIVE_ETA);
+    surface_.Heading(IDC_DISK_STATUS);
+    surface_.Subtle(IDC_DISK_DETAIL);
+    surface_.Subtle(IDC_STATIC_PROGRESS_DETAIL);
+    surface_.Subtle(IDC_STATIC_HOST_SYNC_COUNTS);
+    // Store each resource position once. Scaling from the original coordinates
+    // avoids accumulated rounding errors after repeated resize/maximize cycles.
+    CRect topBand(0,0,558,120);
+    MapDialogRect(topBand);
+    for(HWND h=::GetWindow(m_hWnd,GW_CHILD);h;h=::GetWindow(h,GW_HWNDNEXT)){
+        CRect r;
+        ::GetWindowRect(h,&r);
+        ScreenToClient(&r);
+        if(r.top<topBand.bottom) settingsFields_.push_back({h,r});
+    }
     if (!fsyn::win_instance::ServerGuard().AttachWindow(GetSafeHwnd())) {
         MessageBox(L"Cannot register the single-instance window. Replacement may be unavailable.",
                    L"FileServer", MB_OK | MB_ICONWARNING);
@@ -288,7 +203,7 @@ BOOL CFServerDlg::OnInitDialog() {
         const auto visual=(col+1)%16;
         order[visual]=col;
         listClients_.InsertColumn(col,Utf8ToWide(host_report::Headers[visual]).c_str(),
-            col<2?LVCFMT_LEFT:LVCFMT_CENTER,widths[visual]);
+            (col<2||col==kIpColumn)?LVCFMT_LEFT:LVCFMT_CENTER,widths[visual]);
     }
     listClients_.SetColumnOrderArray(16,order);
     if(auto* header=listClients_.GetHeaderCtrl()){
@@ -328,6 +243,7 @@ BOOL CFServerDlg::OnInitDialog() {
 
     // Numeric fields use explicit bounds in addition to ES_NUMBER, not _wtoi.
     SendDlgItemMessage(IDC_EDIT_MAX_CLIENTS, EM_LIMITTEXT, 4, 0);
+    SendDlgItemMessage(IDC_MAX_MIB, EM_LIMITTEXT, 3, 0);
     SendDlgItemMessage(IDC_EDIT_ACTIVE_TRANSFERS, EM_LIMITTEXT, 2, 0);
     LoadSettings();
     pausedHosts_->Deserialize(fsyn::WideToUtf8(static_cast<LPCWSTR>(
@@ -411,7 +327,7 @@ void CFServerDlg::OnGetMinMaxInfo(MINMAXINFO* info) {
     const int workW = mi.rcWork.right - mi.rcWork.left;
     const int workH = mi.rcWork.bottom - mi.rcWork.top;
     const int minW = (558 * fontUnits.right + 50)/100 + nonClientWidth;
-    const int minH = (266 * fontUnits.bottom + 50)/100 + nonClientHeight;
+    const int minH = (282 * fontUnits.bottom + 50)/100 + nonClientHeight;
     info->ptMinTrackSize.x = (std::min)(minW, (std::max)(1, workW - 16));
     info->ptMinTrackSize.y = (std::min)(minH, (std::max)(1, workH - 16));
 }
@@ -428,17 +344,53 @@ void CFServerDlg::LayoutDashboard() {
     GetClientRect(&client);
     RECT fontUnits{0, 0, 100, 100};
     if (!::MapDialogRect(GetSafeHwnd(), &fontUnits)) return;
-    const auto layout = fsyn::server_dialog_layout::Compute(
-        client.Width(), client.Height(), fontUnits.right, fontUnits.bottom);
+    const auto x=[&](int v){return MulDiv(v,fontUnits.right,100);};
+    const auto y=[&](int v){return MulDiv(v,fontUnits.bottom,100);};
+    // Keep the compact design usable on smaller monitors. At normal desktop
+    // sizes give the table most of the additional width and add row padding.
+    const int pad=(std::clamp)((int(client.Height())-y(347))/17,0,y(3));
+    const int extra=y(16)+6*pad;
+    auto layout = fsyn::server_dialog_layout::Compute(
+        client.Width(), client.Height()-extra-7*pad, fontUnits.right, fontUnits.bottom);
     if (!layout.fits) return;
-    HDWP batch = ::BeginDeferWindowPos(17);
+    const bool narrow=client.Width()<x(690);
+    const int treeWidth=(std::max)(x(narrow?180:195),int(client.Width())/4);
+    // Prioritize the live table over empty log space, keeping the log usable.
+    const int shift=(std::max)(0,(layout.log.h-y(29))/2);
+    layout.clients.h+=shift; layout.tree.h+=shift;
+    layout.headline.y+=shift; layout.progress.y+=shift; layout.detail.y+=shift;
+    layout.logHeader.y+=shift; layout.log.y+=shift; layout.log.h-=shift;
+    const int add=layout.tree.w-treeWidth;
+    layout.clients.w+=add;
+    layout.clientsHeader.w+=add;
+    layout.tree.x+=add; layout.tree.w-=add;
+    layout.treeHeader.x+=add; layout.treeHeader.w-=add;
+    layout.hostSyncCounts.y+=pad;
+    layout.exportAll.y+=pad;
+    layout.exportButton.y+=pad;
+    layout.clients.y+=2*pad; layout.tree.y+=2*pad;
+    layout.headline.y+=4*pad; layout.progress.y+=4*pad; layout.detail.y+=4*pad;
+    layout.logHeader.y+=5*pad; layout.log.y+=6*pad; layout.status.y+=7*pad;
+    HDWP batch = ::BeginDeferWindowPos(72);
     if (!batch) return;
+    const int usable=client.Width()-2*x(12);
+    for(const auto& field:settingsFields_){
+        if(!batch) return;
+        const CRect& r=field.original;
+        const int row=r.top<y(24)?0:1+(r.top-y(28))/y(18);
+        const int left=x(12)+MulDiv(r.left-x(12),usable,x(534));
+        const int right=x(12)+MulDiv(r.right-x(12),usable,x(534));
+        batch=::DeferWindowPos(batch,field.window,nullptr,left,r.top+pad*row,
+            right-left,r.Height(),SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER);
+    }
     const auto move = [&](UINT id, const fsyn::server_dialog_layout::Rect& r) {
         if (!batch) return;
         HWND child = ::GetDlgItem(GetSafeHwnd(), id);
         if (child) batch = ::DeferWindowPos(batch, child, nullptr,
-            r.x, r.y, r.w, r.h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            r.x, r.y+extra, r.w, r.h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     };
+    move(IDC_DISK_DETAIL,{layout.headline.x,y(121)+5*pad-extra,
+        layout.headline.w,MulDiv(12,fontUnits.bottom,100)});
     // Reserve the right part of the HostKey header for admin buttons.
     auto countArea=layout.clientsHeader;
     const int buttonWidth=(48*fontUnits.right+50)/100;
@@ -456,7 +408,7 @@ void CFServerDlg::LayoutDashboard() {
     move(IDC_BTN_HOST_DELETE,deleteButton);
     auto treeArea=layout.treeHeader;
     auto rebuildButton=pauseButton;
-    rebuildButton.w=MulDiv(109,fontUnits.right,100);
+    rebuildButton.w=x(narrow?91:109);
     rebuildButton.x=treeArea.x+treeArea.w-rebuildButton.w;
     treeArea.w=(std::max)(1,treeArea.w-rebuildButton.w-buttonGap);
     move(IDC_STATIC_TREE_HEADER,treeArea);
@@ -471,7 +423,14 @@ void CFServerDlg::LayoutDashboard() {
     move(IDC_BTN_CLIENTS_EXPORT, layout.exportButton);
     move(IDC_LIST_CLIENTS, layout.clients);
     move(IDC_TREE_FILES, layout.tree);
-    move(IDC_STATIC_PROGRESS, layout.headline);
+    auto summary=layout.headline;
+    auto elapsed=summary, rate=summary;
+    elapsed.w=x(87); elapsed.x=summary.x+summary.w-elapsed.w;
+    rate.w=x(86); rate.x=elapsed.x-x(6)-rate.w;
+    summary.w=rate.x-summary.x-x(6);
+    move(IDC_STATIC_PROGRESS, summary);
+    move(IDC_LIVE_RATE,rate);
+    move(IDC_LIVE_ETA,elapsed);
     move(IDC_PROGRESS_FILES, layout.progress);
     move(IDC_STATIC_PROGRESS_DETAIL, layout.detail);
     auto logHeader = layout.logHeader;
@@ -487,11 +446,20 @@ void CFServerDlg::LayoutDashboard() {
     move(IDC_STATIC_STATUS, layout.status);
     if (!batch) return; // Nothing applied if Windows rejected the batch.
     ::EndDeferWindowPos(batch);
+    const int left=x(5),right=client.Width()-left;
+    const int breakY=layout.headline.y+extra-y(3)-pad;
+    surface_.Cards({CRect(left,y(24),right,y(135)+5*pad),
+        CRect(left,y(136)+6*pad,right,breakY-pad),
+        CRect(left,breakY,right,layout.status.y+extra-y(1)-pad/2)});
     // Leave the diagnosis beside the path, even at narrow window sizes.
     const auto columnPixels = [&](int dialogUnits) { return MulDiv(dialogUnits, fontUnits.right, 100); };
-    const int ipWidth=columnPixels(78),statusWidth=columnPixels(120),filesWidth=columnPixels(80);
-    const int noteWidth=(std::clamp)(layout.clients.w/5,columnPixels(96),columnPixels(165));
-    const int hostWidth=(std::max)(columnPixels(157),
+    const bool compact=layout.clients.w<columnPixels(580);
+    const int ipWidth=columnPixels(narrow?69:compact?71:78);
+    const int statusWidth=columnPixels(narrow?94:compact?105:120);
+    const int filesWidth=columnPixels(narrow?68:compact?72:80);
+    const int noteWidth=compact?columnPixels(narrow?47:82):
+        (std::clamp)(layout.clients.w/5,columnPixels(96),columnPixels(165));
+    const int hostWidth=(std::max)(columnPixels(narrow?79:123),
         layout.clients.w-ipWidth-noteWidth-statusWidth-filesWidth-columnPixels(14));
     const std::pair<int,int> widths[]={{kIpColumn,ipWidth},{0,hostWidth},{1,noteWidth},
         {2,statusWidth},{3,filesWidth},{kHealthColumn,columnPixels(62)}};
@@ -500,11 +468,50 @@ void CFServerDlg::LayoutDashboard() {
     }
 }
 
+void CFServerDlg::ToggleDisk(){
+    GetDlgItem(IDC_MAX_MIB)->EnableWindow(GetDlgItem(IDC_AUTO_DISK)->IsWindowEnabled()&&
+        IsDlgButtonChecked(IDC_AUTO_DISK)==BST_CHECKED);
+    if(!running_){
+        SetDlgItemText(IDC_DISK_STATUS,L"Ready");
+        SetDlgItemText(IDC_LIVE_RATE,L"RX   -- MB/s");
+        SetDlgItemText(IDC_DISK_DETAIL,IsDlgButtonChecked(IDC_AUTO_DISK)==BST_CHECKED?
+            L"Active files sets the maximum. Disk metrics available after Start.":
+            L"Standard limits. Disk optimization is off.");
+    }
+}
+void CFServerDlg::ShowDisk(const disk::Status& d){
+    const auto& s=d.sample;
+    CStringW title,detail,device;
+    if(d.mode==disk::Mode::Off){
+        title.Format(L"OFF    Active %u / %u",d.active,d.slots);
+        detail.Format(L"Standard limits     Receive limit %.1f MiB/s",double(d.rate)/disk::MiB);
+    }else{
+        title.Format(L"%s    Active %u / %u    Max %u",Utf8ToWide(disk::Label(d.mode)).c_str(),
+            d.active,d.slots,d.maxSlots);
+        if(s.physical>=0)device.Format(L"Disk %d",s.physical);
+        else device=L"Volume";
+        auto unit=[](double n,int digits=0){
+            CStringW v;if(n<0)v=L"--";else v.Format(L"%.*f",digits,n);return v;
+        };
+        detail.Format(L"%s  %s%%   R %s   W %s MiB/s   Lat %s ms   Q %s   CPU %s%%   RAM free %s%%   RX %.1f  /  %.1f MiB/s",
+            device.GetString(),unit(s.busy).GetString(),unit(s.read,1).GetString(),unit(s.write,1).GetString(),
+            unit(s.Latency(),1).GetString(),unit(s.queue,1).GetString(),unit(s.cpu).GetString(),
+            unit(s.freePct).GetString(),d.received,double(d.rate)/disk::MiB);
+    }
+    CStringW speed=L"RX   -- MB/s";
+    if(d.mode!=disk::Mode::Off && d.received>=0.)
+        speed.Format(L"RX   %.2f MB/s", d.received*double(disk::MiB)/1000000.);
+    SetDlgItemText(IDC_LIVE_RATE,speed);
+    SetDlgItemText(IDC_DISK_STATUS,title);SetDlgItemText(IDC_DISK_DETAIL,detail);
+}
+
 void CFServerDlg::EnableConfig(bool enabled) {
     GetDlgItem(IDC_EDIT_PORT)->EnableWindow(enabled);
     GetDlgItem(IDC_EDIT_TOKEN)->EnableWindow(enabled);
     GetDlgItem(IDC_EDIT_MAX_CLIENTS)->EnableWindow(enabled);
     GetDlgItem(IDC_EDIT_ACTIVE_TRANSFERS)->EnableWindow(enabled);
+    GetDlgItem(IDC_AUTO_DISK)->EnableWindow(enabled);
+    ToggleDisk();
     GetDlgItem(IDC_EDIT_ROOT)->EnableWindow(enabled);
     GetDlgItem(IDC_BTN_BROWSE)->EnableWindow(enabled);
     GetDlgItem(IDC_CHECK_RETENTION_7D)->EnableWindow(enabled);
@@ -548,6 +555,8 @@ void CFServerDlg::LoadSettings() {
             stored = fallback;
         GetDlgItem(id)->SetWindowTextW(stored);
     };
+    readLimit(L"AdaptiveMaxMiB",L"40",2,150,IDC_MAX_MIB);
+    CheckDlgButton(IDC_AUTO_DISK,app->GetProfileInt(L"Server",L"AutoDiskV1",1)==1?BST_CHECKED:BST_UNCHECKED);
     readLimit(L"MaxClients", L"512", fsyn::ui_server_limits::kMinClients,
               fsyn::ui_server_limits::kMaxClients, IDC_EDIT_MAX_CLIENTS);
     readLimit(L"MaxActiveTransfers", L"12", fsyn::ui_server_limits::kMinTransfers,
@@ -641,6 +650,10 @@ void CFServerDlg::SaveSettings() {
     GetDlgItem(IDC_EDIT_TOKEN)->GetWindowTextW(s);       app->WriteProfileString(L"Server", L"Token", s);
     GetDlgItem(IDC_EDIT_MAX_CLIENTS)->GetWindowTextW(s); app->WriteProfileString(L"Server", L"MaxClients", s);
     GetDlgItem(IDC_EDIT_ACTIVE_TRANSFERS)->GetWindowTextW(s); app->WriteProfileString(L"Server", L"MaxActiveTransfers", s);
+    app->WriteProfileInt(L"Server",L"AutoDiskV1",IsDlgButtonChecked(IDC_AUTO_DISK)==BST_CHECKED);
+    GetDlgItem(IDC_MAX_MIB)->GetWindowTextW(s);
+    unsigned mb=0;
+    if(ui_server_limits::Parse(s.GetString(),2,150,mb))app->WriteProfileString(L"Server",L"AdaptiveMaxMiB",s);
     GetDlgItem(IDC_EDIT_ROOT)->GetWindowTextW(s);        app->WriteProfileString(L"Server", L"Root", s);
     CStringW filter, error;
     if (BuildSelectedFilter(filter, error)) app->WriteProfileString(L"Server", L"Filter", filter);
@@ -1053,6 +1066,17 @@ void CFServerDlg::BeginSchedule(bool autoLaunch) {
     cfg.hostKeyPolicy = pausedHosts_;
     cfg.latestOnlyRelayPolicy = latestOnlyRelayPolicy_;
     cfg.maxActiveTransfers = maxTransfers;
+    cfg.autoDisk=IsDlgButtonChecked(IDC_AUTO_DISK)==BST_CHECKED;
+    if(cfg.autoDisk){
+        CStringW ceiling;GetDlgItemText(IDC_MAX_MIB,ceiling);
+        unsigned value=0;
+        if(!ui_server_limits::Parse(ceiling.GetString(),2,150,value)){
+            UpdateStatus(L"Status: Max network must be 2-150 MiB/s");
+            if(!autoLaunch)GetDlgItem(IDC_MAX_MIB)->SetFocus();
+            return;
+        }
+        cfg.adaptiveMaximumBytesPerSecond=value*disk::MiB;
+    }
     cfg.limitsFromDialog = true; // GUI values win over legacy FILESYNC_MAX_CLIENTS / ACTIVE_TRANSFERS
     cfg.sched.mode = fsyn::SchedMode::Window;
     cfg.sched.windowStartMin = 0;
@@ -1351,6 +1375,9 @@ void CFServerDlg::OnTimer(UINT_PTR nIDEvent) {
         // Poll periodically because a session can end without an explicit
         // OnClientListChanged callback. The timer already serves UI batching.
         const ULONGLONG nowMs = ::GetTickCount64();
+        if(running_&&engine_&&nowMs-diskPollMs_>=1000){
+            diskPollMs_=nowMs;ShowDisk(engine_->DiskStatus());
+        }
         if (clientListDirty_.exchange(false, std::memory_order_relaxed) ||
             nowMs - clientLastPollMs_ >= 1000) {
             clientLastPollMs_ = nowMs;
@@ -1415,6 +1442,15 @@ void CFServerDlg::RefreshTransferProgress() {
         lastHeadline_=headline;
         progressFiles_.SetPos(position);
         SetDlgItemText(IDC_STATIC_PROGRESS,headline);
+    }
+    // Existing UI samples only. This never changes a count, job or transfer.
+    surface_.Busy(running_ && (current.active || current.pending || c.loading));
+    const auto eta=estimate_.Update(::GetTickCount64(),running_ && !c.loading && !c.overflow,current);
+    CStringW estimate=L"ETA   --";
+    if(eta) estimate.Format(L"ETA   ~%02u:%02u:%02u",eta/3600,(eta/60)%60,eta%60);
+    if(shownEstimate_!=estimate){
+        shownEstimate_=estimate;
+        SetDlgItemText(IDC_LIVE_ETA,estimate);
     }
     if (progressInitialized_ && current == lastProgress_) return;
     progressInitialized_ = true;
@@ -1704,13 +1740,14 @@ BOOL HostListControl::OnNotify(WPARAM w,LPARAM l,LRESULT* result){
             const auto saved=dc->SaveDC();
             CRect r(d.rc);
             dc->FillSolidRect(r,contrast?GetSysColor(COLOR_BTNFACE):RGB(229,238,248));
-            dc->FillSolidRect(r.right-1,r.top,1,r.Height(),GetSysColor(COLOR_3DSHADOW));
+            dc->FillSolidRect(r.right-1,r.top,1,r.Height(),contrast?GetSysColor(COLOR_3DSHADOW):fsyn::fluent::edge);
             dc->SetBkMode(TRANSPARENT);
             dc->SetTextColor(contrast?GetSysColor(COLOR_BTNTEXT):RGB(33,69,102));
             if(auto* f=GetHeaderCtrl()->GetFont())dc->SelectObject(f);
             const auto text=Utf8ToWide(host_report::Headers[(d.dwItemSpec+1)%16]);
-            r.DeflateRect(3,0);
-            dc->DrawText(text.c_str(),r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+            const bool ip=d.dwItemSpec==kIpColumn;
+            r.DeflateRect(ip?4:3,0);
+            dc->DrawText(text.c_str(),r,(ip?DT_LEFT:DT_CENTER)|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
             dc->RestoreDC(saved);
             *result=CDRF_SKIPDEFAULT;return TRUE;
         }
@@ -1722,7 +1759,11 @@ void CFServerDlg::OnClientHealthDraw(NMHDR* pNMHDR,LRESULT* pResult){
     auto* draw=reinterpret_cast<NMLVCUSTOMDRAW*>(pNMHDR);
     *pResult=CDRF_DODEFAULT;
     switch(draw->nmcd.dwDrawStage){
-    case CDDS_PREPAINT:*pResult=CDRF_NOTIFYITEMDRAW;return;
+    case CDDS_PREPAINT:
+        *pResult=CDRF_NOTIFYITEMDRAW|CDRF_NOTIFYPOSTPAINT;return;
+    case CDDS_POSTPAINT:
+        if(!appearance_.HighContrast())fsyn::fluent::DrawReportGrid(draw->nmcd.hdr.hwndFrom,draw->nmcd.hdc);
+        return;
     case CDDS_ITEMPREPAINT:*pResult=CDRF_NOTIFYSUBITEMDRAW;return;
     case CDDS_ITEMPREPAINT|CDDS_SUBITEM:break;
     default:return;
@@ -1732,7 +1773,7 @@ void CFServerDlg::OnClientHealthDraw(NMHDR* pNMHDR,LRESULT* pResult){
     if(row>=entries.size()||row>=hostRows_.size()||row>=displayedClientKeys_.size())return;
     const auto& data=hostRows_[row];
     const bool contrast=appearance_.HighContrast();
-    const COLORREF band=contrast?GetSysColor(COLOR_WINDOW):data.alternate?RGB(240,247,255):RGB(255,255,255);
+    const COLORREF band=contrast?GetSysColor(COLOR_WINDOW):((row&1)?fsyn::fluent::stripe:fsyn::fluent::paper);
     const auto index=static_cast<int>(row);
     if(draw->iSubItem==kIpColumn){
         CRect rect;
@@ -1748,16 +1789,16 @@ void CFServerDlg::OnClientHealthDraw(NMHDR* pNMHDR,LRESULT* pResult){
         const auto saved=dc->SaveDC();
         if(clientBold_.GetSafeHandle())dc->SelectObject(&clientBold_);
         const auto label=Utf8ToWide(data.cells[0]);
-        const auto size=dc->GetTextExtent(label.c_str(),static_cast<int>(label.size()));
+        dc->IntersectClipRect(rect);
         int side=(std::max)(10,(std::min)(GetSystemMetrics(SM_CXMENUCHECK),rect.Height()-2));
-        int x=rect.left+(std::max)(2,(rect.Width()-static_cast<int>(size.cx)-side-5)/2),y=rect.CenterPoint().y-side/2;
+        const int x=rect.left+4,y=rect.CenterPoint().y-side/2;
         CRect box(x,y,x+side,y+side);
         dc->DrawFrameControl(box,DFC_BUTTON,checked&&checked!=end-row?DFCS_BUTTON3STATE|DFCS_CHECKED:
             DFCS_BUTTONCHECK|(checked?DFCS_CHECKED:0));
         dc->SetBkMode(TRANSPARENT);
         dc->SetTextColor(contrast?GetSysColor(COLOR_WINDOWTEXT):RGB(23,79,135));
         rect.left=box.right+5;
-        dc->DrawText(label.c_str(),&rect,DT_SINGLELINE|DT_LEFT|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+        if(rect.left<rect.right)dc->DrawText(label.c_str(),&rect,DT_SINGLELINE|DT_LEFT|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
         dc->RestoreDC(saved);
         return;
     }
@@ -1765,13 +1806,44 @@ void CFServerDlg::OnClientHealthDraw(NMHDR* pNMHDR,LRESULT* pResult){
     draw->clrTextBk=band;
     draw->clrText=GetSysColor(COLOR_WINDOWTEXT);
     if(draw->iSubItem==2){
+        CRect box;
+        if(!listClients_.GetSubItemRect(index,2,LVIR_BOUNDS,box) || box.Width()<27)return;
+        // Keep the ListView's native text for accessibility, selection and
+        // high contrast. Render a compact status pill on unselected rows.
+        COLORREF color=RGB(70,89,111);
+        const wchar_t* symbol=L"●";
         switch(data.state){
-        case HostRowState::Syncing:draw->clrTextBk=RGB(255,244,201);draw->clrText=RGB(128,84,0);break;
-        case HostRowState::Done:draw->clrTextBk=RGB(218,245,231);draw->clrText=RGB(8,96,62);break;
-        case HostRowState::Error:draw->clrTextBk=RGB(255,224,224);draw->clrText=RGB(165,22,34);break;
-        case HostRowState::Paused:draw->clrTextBk=RGB(255,231,203);draw->clrText=RGB(156,67,2);break;
-        default:draw->clrTextBk=RGB(235,239,244);draw->clrText=RGB(32,37,43);break;
+        case HostRowState::Syncing: color=RGB(0,99,184);symbol=L"↻";break;
+        case HostRowState::Done:    color=RGB(0,115,76);symbol=L"✓";break;
+        case HostRowState::Error:   color=RGB(182,32,47);symbol=L"✕";break;
+        case HostRowState::Paused:  color=RGB(153,77,0);symbol=L"Ⅱ";break;
+        default:break;
         }
+        auto* dc=CDC::FromHandle(draw->nmcd.hdc);
+        const auto saved=dc->SaveDC();
+        dc->IntersectClipRect(box);
+        dc->FillSolidRect(box,band);
+        dc->SelectObject(listClients_.GetFont());
+        CStringW label(symbol);
+        label+=L"  ";
+        label+=Utf8ToWide(data.cells[3]).c_str();
+        const int width=(std::min)(box.Width()-4,int(dc->GetTextExtent(label).cx)+22);
+        CRect pill(box.CenterPoint().x-width/2,box.top+2,box.CenterPoint().x+(width+1)/2,box.bottom-2);
+        {
+            namespace gp=Gdiplus;
+            gp::Graphics graphics(dc->GetSafeHdc());
+            graphics.SetSmoothingMode(gp::SmoothingModeAntiAlias);
+            gp::GraphicsPath path;
+            fsyn::fluent::Round(path,float(pill.left),float(pill.top),float(pill.Width()),float(pill.Height()),12.f);
+            gp::SolidBrush fill(fsyn::fluent::Color(fsyn::fluent::Mix(fsyn::fluent::paper,color,10)));
+            graphics.FillPath(&fill,&path);
+        }
+        dc->SetBkMode(TRANSPARENT);
+        dc->SetTextColor(color);
+        pill.DeflateRect(4,0);
+        dc->DrawText(label,&pill,DT_VCENTER|DT_SINGLELINE|DT_CENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+        dc->RestoreDC(saved);
+        *pResult=CDRF_SKIPDEFAULT;
         return;
     }
     if(draw->iSubItem!=kHealthColumn)return;
@@ -2782,18 +2854,13 @@ void CFServerDlg::OnNmDblClickClients(NMHDR* pNMHDR, LRESULT* pResult) {
     const int row = activation ? activation->iItem : -1;
     const auto& entries = clientPresence_.Entries();
     if (row < 0 || static_cast<size_t>(row) >= entries.size()) return;
+    if (activation->iSubItem==LogicalColumn(2)) return; // NOTE is display-only.
     UINT hit = 0;
     listClients_.HitTest(activation->ptAction, &hit);
     // In full-row mode HitTest can return LVHT_ONITEM (all bits) over a subitem.
     if (activation->iSubItem==kIpColumn ||
         (activation->iSubItem==0 && (hit & LVHT_ONITEMSTATEICON))) return;
     const auto entry=entries[static_cast<size_t>(row)];
-    if(activation->iSubItem==LogicalColumn(2)){
-        // Take a snapshot before the modal loop can reorder the live list.
-        PathHistoryDialog history(this,loadedTreeRoot_,entry,ClientStatusLabel(entry));
-        if(history.DoModal()==-1)AppendLog("Cannot open Client folder history dialog.");
-        return;
-    }
     if(source_notes::Diagnostic(entry.hostKey)){
         ShowSourceNote(entry);
         return;

@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "ServiceInstaller.h"
+#include "ClientVisuals.h"
 #include "InstallationAcl.h"
 #include "../FileSyncManager/ManagerHost.h"
 #include "ClientLaunchProfile.h"
@@ -946,6 +947,7 @@ public:
 protected:
     BOOL OnInitDialog() override {
         CDialogEx::OnInitDialog();
+        fsyn::client_ui::Form(*this);
         GetDlgItem(IDC_INSTALL_TOKEN)->SendMessage(EM_LIMITTEXT, 4096);
         GetDlgItem(IDC_INSTALL_SERVER)->SendMessage(EM_LIMITTEXT, 15);
         GetDlgItem(IDC_INSTALL_PORT)->SendMessage(EM_LIMITTEXT, 5);
@@ -1847,6 +1849,10 @@ public:
 private:
     BOOL OnInitDialog() override {
         CDialogEx::OnInitDialog();
+        surface_.Attach(*this, IDOK);
+        surface_.Title(IDC_STATIC_TITLE);
+        surface_.Cards({fsyn::client_ui::Frame(*this)});
+        surface_.Spinner(IDC_ACTIVITY_SPINNER);
         SetWindowTextW(action_ == ManagerAction::CheckOnly ? L"Check Manager" : L"Enable Manager");
         GetDlgItem(IDC_MANAGER_DETAILS)->SendMessage(EM_SETLIMITTEXT, 0, 0);
         if (action_ == ManagerAction::CheckOnly) {
@@ -1879,6 +1885,7 @@ private:
             return;
         }
         running_ = true;
+        surface_.Busy(true);
         GetDlgItem(IDOK)->ShowWindow(SW_HIDE);
         GetDlgItem(IDCANCEL)->EnableWindow(FALSE);
         SetDlgItemTextW(IDCANCEL, L"Close");
@@ -1889,6 +1896,7 @@ private:
             KillTimer(1);
             running_ = false;
             finished_ = true;
+            surface_.Busy(false);
             const auto message = std::to_wstring(ok_) + L" of " + std::to_wstring(index_) +
                 (action_ == ManagerAction::CheckOnly ? L" passed. No settings or services changed." : L" enabled.") +
                 (ok_ == index_ ? L"" : L" Review the failed rows below.");
@@ -1929,6 +1937,7 @@ private:
     DECLARE_MESSAGE_MAP()
     const std::vector<client_service::SourceStatus>& sources_;
     ManagerAction action_;
+    fsyn::fluent::Surface surface_;
     std::future<ManagerResult> pending_;
     std::wstring report_;
     size_t index_ = 0, ok_ = 0;

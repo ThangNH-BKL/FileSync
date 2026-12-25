@@ -68,7 +68,9 @@ public:
 
 private:
     void WorkerThreadProc();
-    bool CheckSourceRoot();
+    bool CheckSourceRoot(bool confirmBinding=false);
+    bool GuardTransferRoot();
+    std::wstring watchedId_; // set before starting watcher and network threads
     void NoteDirectoryFailure(const std::wstring& path, DWORD error);
     source_retry::Issue directoryProblem_; // worker thread only
     void NoteConnectionFailure(client_health::ReconnectReason reason);

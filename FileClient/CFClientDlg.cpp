@@ -1,5 +1,6 @@
 ﻿#include "pch.h"
 #include "CFClientDlg.h"
+#include "ClientVisuals.h"
 #include "resource.h"
 #include "Util.h"
 #include "DefaultTokenPolicy.h"
@@ -58,6 +59,7 @@ public:
 protected:
     BOOL OnInitDialog() override {
         CDialogEx::OnInitDialog();
+        fsyn::client_ui::Form(*this);
         GetDlgItem(IDC_EXIT_PASSWORD)->SendMessage(EM_LIMITTEXT, 128);
         return TRUE;
     }
@@ -119,16 +121,21 @@ BEGIN_MESSAGE_MAP(CFClientDlg, CDialogEx)
     ON_MESSAGE(WM_APP_STATE_MSG, &CFClientDlg::OnAppState)
     ON_MESSAGE(WM_APP_CLIENT_STOP_COMPLETE, &CFClientDlg::OnStopComplete)
     ON_MESSAGE(WM_APP_COPY_EXIT, &CFClientDlg::OnCopyExit)
-    ON_WM_CTLCOLOR()
-    ON_WM_SETTINGCHANGE()
+    ON_WM_SIZE()
     ON_WM_GETMINMAXINFO()
     ON_BN_CLICKED(IDC_SHOW_TOKEN, &CFClientDlg::OnToggleToken)
 END_MESSAGE_MAP()
 
 BOOL CFClientDlg::OnInitDialog() {
     CDialogEx::OnInitDialog();
-    appearance_.Apply(*this, IDC_STATIC_TITLE, {IDC_STATIC_LOG_HEADER, IDC_STATIC_STATUS});
+    surface_.Attach(*this, IDC_BTN_START);
+    surface_.Title(IDC_STATIC_TITLE);
+    surface_.Heading(IDC_STATIC_LOG_HEADER);
+    surface_.Heading(IDC_STATIC_STATUS);
+    surface_.Subtle(IDC_STATIC_QUEUE);
+    surface_.Spinner(IDC_ACTIVITY_SPINNER);
     InitLayout();
+    fsyn::client_ui::TwoCards(*this, surface_, 119);
     if (managedStatus_) {
         listLog_.InitStorage(5000, 256);
         SetWindowTextW(L"FileSync Client - Source details");
@@ -176,17 +183,20 @@ BOOL CFClientDlg::OnInitDialog() {
 
 void CFClientDlg::InitLayout() {
     EnableDynamicLayout();
-    if (auto* layout = GetDynamicLayout()) {
+    // MFC needs a host window before it accepts any resize rules.
+    if (auto* layout = GetDynamicLayout(); layout && layout->Create(this)) {
         using Layout = CMFCDynamicLayout;
+        layout->AddItem(IDC_EDIT_TOKEN, Layout::MoveNone(), Layout::SizeHorizontal(100));
+        for (const auto id : {IDC_SHOW_TOKEN, IDC_BTN_START, IDC_BTN_STOP, IDC_BTN_BROWSE})
+            layout->AddItem(id, Layout::MoveHorizontal(100), Layout::SizeNone());
         layout->AddItem(IDC_EDIT_WATCH, Layout::MoveNone(), Layout::SizeHorizontal(100));
-        layout->AddItem(IDC_BTN_BROWSE, Layout::MoveHorizontal(100), Layout::SizeNone());
         layout->AddItem(IDC_STATIC_QUEUE, Layout::MoveNone(), Layout::SizeHorizontal(100));
         layout->AddItem(IDC_LIST_LOG, Layout::MoveNone(), Layout::SizeHorizontalAndVertical(100, 100));
-        layout->AddItem(IDC_STATIC_STATUS, Layout::MoveVertical(100), Layout::SizeHorizontal(100));
+        layout->AddItem(IDC_STATIC_STATUS, Layout::MoveNone(), Layout::SizeHorizontal(100));
     }
     CRect window;
     GetWindowRect(&window);
-    RECT minArea{0, 0, 544, 186};
+    RECT minArea{0, 0, 544, 217};
     CRect client;
     GetClientRect(&client);
     if (::MapDialogRect(GetSafeHwnd(), &minArea)) {
@@ -210,18 +220,10 @@ void CFClientDlg::OnGetMinMaxInfo(MINMAXINFO* info) {
     if (minTrackSize_.cy > 0) info->ptMinTrackSize.y = minTrackSize_.cy;
 }
 
-HBRUSH CFClientDlg::OnCtlColor(CDC* dc, CWnd* control, UINT type) {
-    auto brush = CDialogEx::OnCtlColor(dc, control, type);
-    if (type == CTLCOLOR_STATIC && control->IsWindowEnabled()) {
-        const int id = control->GetDlgCtrlID();
-        appearance_.ColorText(*dc, id == IDC_STATIC_TITLE || id == IDC_STATIC_STATUS);
-    }
-    return brush;
-}
-
-void CFClientDlg::OnSettingChange(UINT flags, LPCTSTR section) {
-    CDialogEx::OnSettingChange(flags, section);
-    appearance_.RefreshColors(*this);
+void CFClientDlg::OnSize(UINT type, int cx, int cy) {
+    CDialogEx::OnSize(type, cx, cy);
+    if (type != SIZE_MINIMIZED && minTrackSize_.cx > 0)
+        fsyn::client_ui::TwoCards(*this, surface_, 119);
 }
 
 void CFClientDlg::OnToggleToken() {
@@ -287,7 +289,8 @@ void CFClientDlg::EnableConfig(bool enabled) {
     GetDlgItem(IDC_BTN_STOP)->EnableWindow(!enabled);
 }
 
-void CFClientDlg::UpdateStatus(const CString& s) {
+void CFClientDlg::UpdateStatus(const CString& s, bool busy) {
+    surface_.Busy(busy);
     SetDlgItemText(IDC_STATIC_STATUS, s);
 }
 
@@ -365,7 +368,7 @@ void CFClientDlg::OnBnClickedBtnStart() {
     running_ = true;
     lastStopHealthy_=false; // only completed Stop can publish a clean receipt
     EnableConfig(false);
-    UpdateStatus(_T("Status: Connecting..."));
+    UpdateStatus(_T("Status: Connecting..."), true);
     AppendLog("Client started.");
 }
 
@@ -391,7 +394,7 @@ void CFClientDlg::OnBnClickedBtnStop() {
     stopping_ = true;
     running_ = false;
     EnableConfig(false);
-    UpdateStatus(_T("Status: Stopping..."));
+    UpdateStatus(_T("Status: Stopping..."), true);
     AppendLog("Client stop requested.");
 }
 
@@ -650,9 +653,9 @@ void CFClientDlg::RefreshManagedView() {
         CStringW message;
         message.Format(L"Status: Windows error %lu", source.error);
         UpdateStatus(message);
-    } else if (source.state == ConnStateUi::Stopping) UpdateStatus(L"Status: Stopping...");
+    } else if (source.state == ConnStateUi::Stopping) UpdateStatus(L"Status: Stopping...", true);
     else if (!source.enabled) UpdateStatus(L"Status: Stopped");
-    else if (!source.running) UpdateStatus(L"Status: Starting...");
+    else if (!source.running) UpdateStatus(L"Status: Starting...", true);
     else OnAppState(static_cast<WPARAM>(source.state), 0);
     GetDlgItem(IDC_BTN_START)->EnableWindow(source.error != ERROR_NOT_FOUND &&
         (!source.enabled || !source.running) && source.state != ConnStateUi::Stopping);
@@ -728,7 +731,8 @@ LRESULT CFClientDlg::OnAppState(WPARAM wp, LPARAM) {
         case ConnStateUi::AuthFail:      txt = L"Status: Auth failed - kiểm tra token"; break;
         case ConnStateUi::Stopping:      txt = L"Status: Stopping..."; break;
     }
-    UpdateStatus(txt);
+    UpdateStatus(txt, s == ConnStateUi::Connecting || s == ConnStateUi::Syncing ||
+                      s == ConnStateUi::Stopping);
     return 0;
 }
 

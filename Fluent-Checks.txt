@@ -1,0 +1,176 @@
+FileSync Fluent | Visual Studio 2022 Release x64
+Input Source.zip SHA-256  7f2124b2d2c6cf58dac47d98866cc9116df36fe36a3dfeca57a167c20b1733fd
+No deployment, service installation or live server operations. MFC previews use test data.
+Loopback synchronization and timestamp tests run on the build machine.
+Windows 7, mixed-DPI monitors, production load and actual services not exercised.
+
+PASS 501 of 512 original files byte-identical
+PASS changed originals limited to 11 reviewed UI files
+PASS FileClient/FileClient.rc 33 interactive IDs and order
+PASS service installer only has additive view decorations
+PASS FileClient/resource.h existing numeric IDs preserved
+PASS FileServer/FileServer.rc 55 interactive IDs and order
+PASS FileServer/resource.h existing numeric IDs preserved
+PASS command, notification and application message bindings
+
+BUILD PASS final  Common.vcxproj, FileServer.vcxproj
+BUILD PASS standard  Common.vcxproj, FileClient.vcxproj
+BUILD PASS folder  Common.vcxproj, FileClient.vcxproj
+BUILD PASS tests  Common.vcxproj, Tests.vcxproj
+
+RunParallel
+==== 135 test(s), 90992 check(s), 0 failure(s) ====
+
+TimeLab
+PASS old/new completion and batch metadata, malformed and truncated frames
+PASS two real loopback hops with retention, exact 100 ns times, empty file, local UTC log
+PASS live data replacement and latest-only relay refresh both receipts
+PASS restart all endpoints, Fast unchanged repairs times without renewing receipts or duplicates
+PASS retention keeps newly received old data and deletes only expired receipt despite recent source dates
+PASS corrupt receipt protects old file
+PASS Fast off, retention enabled after restart, creation-only repair keeps original receipt
+
+HostUi
+PASS fresh port
+PASS auto mode and 40 MiB/s default
+PASS disable automatic ceiling
+PASS enable automatic ceiling
+PASS live disk mode and active slots
+PASS live disk mode and active slots
+PASS live disk mode and active slots
+PASS live disk mode and active slots
+PASS live disk mode and active slots
+PASS disk strip does not overlap filters or list
+PASS disk stats fit initial width
+PASS IP first, 16 columns
+PASS header bold
+PASS body alignment
+PASS body alignment
+PASS body alignment
+PASS body alignment
+PASS body alignment
+PASS body alignment
+PASS body alignment
+PASS body alignment
+PASS body alignment
+PASS body alignment
+PASS body alignment
+PASS body alignment
+PASS body alignment
+PASS body alignment
+PASS body alignment
+PASS body alignment
+PASS groups, syncing, off, done
+PASS specific reasons
+PASS aggregate includes OFF once
+PASS offline last known and IP
+PASS write xlsx
+PASS write csv
+PASS select IP group
+PASS individual folder
+PASS IP toggle
+PASS write xlsx
+PASS write csv
+PASS reorder preserves selected identity
+PASS select all
+PASS clear all
+PASS Rebuild Processed beside header
+PASS rebuild checked OFF only
+PASS all OFF never online
+PASS new distinct OFF record saved and parsed
+PASS separate legacy OFF records
+PASS live edit does not reset progress bar
+PASS unknown OFF is visible
+PASS headline uses verified files
+PASS reconnect replaces history, partial inventory
+PASS OFF includes known totals
+PASS new location resets stale counts
+PASS recount retains unaffected totals
+PASS pending watcher reconciliation hides overlapping paths
+PASS new inventory replaces 500 OFF files; other clients retained
+PASS NOTE double click ignored for relocated folder
+PASS obsolete dialog resource removed
+PASS empty partial reconnect preserves last offline counts
+PASS real empty snapshot replaces counts
+PASS interrupted return does not restore stale counts
+PASS write xlsx
+PASS write csv
+PASS UI test binding
+PASS UI receipt
+PASS OFF recovery in list, NOTE and Processed
+PASS clean restart reuses validated cache despite slow flush
+PASS unclean stop invalidates persisted result, partial scan hidden
+PASS physical archive cannot inflate confirmed empty moved inventory
+PASS interrupted moved inventory cannot recover from old archive
+PASS test logger
+PASS observe location
+PASS ignore duplicate alias/case
+PASS observe location
+PASS exact folder message
+PASS observe location
+PASS ignore duplicate alias/case
+PASS observe location
+PASS exact folder message
+PASS observe location
+PASS exact folder message
+PASS observe location
+PASS ignore duplicate alias/case
+PASS UTF8 file signature
+PASS CRLF and timestamp
+PASS CRLF and timestamp
+PASS CRLF and timestamp
+PASS three events and original restored
+PASS OFF return note preserves Processed
+PASS NOTE double click ignored for OFF folder
+PASS setup connection loss
+PASS setup path missing
+PASS syncing without cached relocation
+PASS separate diagnostics retains both codes
+PASS NOTE does not affect Processed
+PASS diagnostic-only fixture
+PASS NOTE double click ignored for diagnostics
+PASS NOTE did not recreate missing history
+PASS seed last known location
+PASS recover last folder independently of history
+PASS reconnect after change does not duplicate
+PASS source metadata does not schedule or recount
+PASS complete
+
+rates
+PASS idle
+PASS no sample yet
+PASS short sample hidden
+PASS live 2 files per second, incl. active
+PASS skip consumes queue without inflating completed
+PASS session reset
+PASS fresh sample
+PASS stale sample expires
+PASS stop or recount
+PASS restart
+PASS small remaining fraction rounds up
+PASS drained queue
+PASS large queue warmup
+PASS avoid overflowing two digit hours
+PASS clock reset
+
+preview-server
+Server\Idle.png: 1299 x 870, 68 controls in bounds without overlap
+Server\Server.png: 1299 x 870, 68 controls in bounds without overlap
+Server\Server-1560.png: 1560 x 960, 68 controls in bounds without overlap
+Server\Server-1280.png: 1280 x 680, 68 controls in bounds without overlap
+Server\Server-1024.png: 1024 x 600, 68 controls in bounds without overlap
+Server\Copy.png: 910 x 634, 12 controls in bounds without overlap
+
+preview-client
+Client\Idle.png: 952 x 593, 18 controls in bounds without overlap
+Client\Client.png: 952 x 593, 18 controls in bounds without overlap
+Client\Client-960.png: 960 x 440, 18 controls in bounds without overlap
+Client\Client-1280.png: 1280 x 760, 18 controls in bounds without overlap
+Client\Control.png: 952 x 476, 15 controls in bounds without overlap
+Client\FolderControl.png: 952 x 476, 13 controls in bounds without overlap
+Client\Setup.png: 644 x 405, 12 controls in bounds without overlap
+Client\Manager.png: 791 x 499, 6 controls in bounds without overlap
+Client\Password.png: 480 x 266, 5 controls in bounds without overlap
+Setup: press and release pass, hover changed pixels=True
+Manager: press and release pass, hover changed pixels=True
+Password: press and release pass, hover changed pixels=True

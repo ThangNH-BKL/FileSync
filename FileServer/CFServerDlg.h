@@ -4,6 +4,8 @@
 #include <shellapi.h>
 #include "Callbacks.h"
 #include "DashboardAppearance.h"
+#include "FluentUi.h"
+#include "DashboardRate.h"
 #include "DialogActivityLog.h"
 #include "ServerEngine.h"
 #include "AbsoluteSchedule.h"
@@ -98,6 +100,11 @@ private:
     void FitWindowToWorkArea();
     void LayoutDashboard();
     fsyn::DashboardAppearance appearance_;
+    fsyn::fluent::Surface surface_;
+    fsyn::dashboard::Estimate estimate_;
+    CStringW shownEstimate_;
+    struct Field { HWND window; CRect original; };
+    std::vector<Field> settingsFields_;
     bool layoutReady_ = false;
     void InstallTrayIcon();
     void RemoveTrayIcon();
@@ -202,6 +209,9 @@ private:
     std::unordered_set<std::wstring> syncedIPs_;
     std::wstring loadedTreeRoot_;
     ULONGLONG   clientLastPollMs_ = 0;
+    ULONGLONG   diskPollMs_=0;
+    void ToggleDisk();
+    void ShowDisk(const fsyn::disk::Status& status);
     std::atomic<bool> clientListDirty_{false};
     std::mutex clientDisconnectMu_;
     std::vector<fsyn::ClientDisconnectInfo> clientDisconnects_;

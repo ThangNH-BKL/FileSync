@@ -93,6 +93,32 @@ inline bool SetOriginalTimes(const std::wstring& path,SourceFileTimes times,bool
 inline bool StampStage(const std::wstring& stage,SourceFileTimes times={}){
     return SetOriginalTimes(stage,times,true);
 }
+inline bool GetDirectoryTimes(const std::wstring& dir,SourceFileTimes& out){
+    out={};
+    UniqueHandle handle(CreateFileW(dir.c_str(),FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+    BY_HANDLE_FILE_INFORMATION info{};
+    if(!handle||handle.get()==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(handle.get(),&info)||
+       !(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||
+       (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return false;
+    out=OriginalTimes(info);
+    return out.Valid();
+}
+inline bool SetDirectoryTimes(const std::wstring& dir,SourceFileTimes times){
+    if(!times.Valid())return true;
+    UniqueHandle handle(CreateFileW(dir.c_str(),FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+    BY_HANDLE_FILE_INFORMATION info{};
+    if(!handle||handle.get()==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(handle.get(),&info)||
+       !(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||
+       (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return false;
+    if(OriginalTimes(info)==times)return true;
+    // Never write receipt ADS (:FileSync.Received.v1) on directories so ServerRetention is unaffected.
+    const FILETIME created=AsFileTime(times.created),written=AsFileTime(times.written);
+    return SetFileTime(handle.get(),&created,nullptr,&written)!=FALSE;
+}
 inline bool CheckPublished(const std::wstring& path,SourceFileTimes times){
     if(!times.Valid())return true;
     WIN32_FILE_ATTRIBUTE_DATA a{};

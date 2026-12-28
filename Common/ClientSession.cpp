@@ -24,6 +24,7 @@
 #include "ExeCopyWin.h"
 #include <aclapi.h>
 #include <filesystem>
+#include <algorithm>
 #include <cstdlib>
 #pragma comment(lib, "Advapi32.lib")
 
@@ -696,6 +697,7 @@ void ClientSession::HandleFrame(MsgType type, const std::vector<uint8_t>& payloa
         case MsgType::CLIENT_REPORT_END: HandleClientReport(type,payload); break;
         case MsgType::VERIFY_BATCH_HASHES: HandleVerifyBatch(payload); break;
         case MsgType::TREE_SNAPSHOT:  HandleTreeSnapshot(payload); break;
+        case MsgType::DIR_TIMES:      HandleDirTimes(payload); break;
         case MsgType::TREE_END:       HandleTreeEnd(payload); break;
         case MsgType::SOURCE_STATUS:  HandleSourceStatus(payload); break;
         case MsgType::FILE_EVENT:     HandleFileEvent(payload); break;
@@ -1099,6 +1101,90 @@ void ClientSession::HandleSourceStatus(const std::vector<uint8_t>& payload) {
     PublishProgress();
 }
 
+namespace {
+std::string NormalizeDirTimesKey(std::string rel) {
+    for (char& c : rel) {
+        if (c == '/') c = '\\';
+        else if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    }
+    while (!rel.empty() && rel.back() == '\\') rel.pop_back();
+    return rel;
+}
+size_t CountDirDepth(const std::string& key) {
+    if (key.empty()) return 0;
+    size_t depth = 1;
+    for (char c : key) if (c == '\\') ++depth;
+    return depth;
+}
+} // namespace
+
+void ClientSession::HandleDirTimes(const std::vector<uint8_t>& payload) {
+    if (!sourceTimes_) return;
+    DirTimesMsg msg;
+    if (!Unmarshal(payload.data(), (uint32_t)payload.size(), msg)) {
+        LogSession(LogLevel::Warn, "DIR_TIMES ignored: invalid payload");
+        return;
+    }
+    for (auto& e : msg.entries) {
+        if (!e.times.Valid()) continue;
+        if (e.relPath.empty()) {
+            dirTimes_[""] = e.times;
+            continue;
+        }
+        std::wstring full;
+        if (!PathSanitizer::Validate(clientRoot_, e.relPath, full)) continue;
+        dirTimes_[NormalizeDirTimesKey(e.relPath)] = e.times;
+    }
+}
+
+void ClientSession::ApplyDirTimesForPath(const std::wstring& fullFilePath) {
+    if (!sourceTimes_ || dirTimes_.empty() || clientRoot_.empty()) return;
+    std::wstring root = clientRoot_;
+    for (auto& c : root) if (c == L'/') c = L'\\';
+    while (root.size() > 3 && root.back() == L'\\') root.pop_back();
+
+    std::filesystem::path cur = std::filesystem::path(fullFilePath).parent_path();
+    for (int guard = 0; guard < 128; ++guard) {
+        std::wstring dir = cur.wstring();
+        for (auto& c : dir) if (c == L'/') c = L'\\';
+        while (dir.size() > 3 && dir.back() == L'\\') dir.pop_back();
+        if (dir.size() < root.size()) break;
+        if (CompareStringOrdinal(dir.c_str(), (int)root.size(), root.c_str(), (int)root.size(), TRUE) != CSTR_EQUAL)
+            break;
+        if (dir.size() > root.size() && dir[root.size()] != L'\\') break;
+
+        std::wstring relW = (dir.size() == root.size()) ? L"" : dir.substr(root.size() + 1);
+        const auto key = NormalizeDirTimesKey(WideToUtf8(relW));
+        const auto it = dirTimes_.find(key);
+        if (it != dirTimes_.end()) {
+            retention::SetDirectoryTimes(dir, it->second);
+        }
+        if (dir.size() == root.size()) break;
+        const auto parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = parent;
+    }
+}
+
+void ClientSession::ApplyAllDirTimes() {
+    if (!sourceTimes_ || dirTimes_.empty() || clientRoot_.empty()) return;
+    std::vector<std::string> keys;
+    keys.reserve(dirTimes_.size());
+    for (const auto& kv : dirTimes_) keys.push_back(kv.first);
+    std::sort(keys.begin(), keys.end(), [](const std::string& a, const std::string& b) {
+        const size_t da = CountDirDepth(a), db = CountDirDepth(b);
+        if (da != db) return da > db;
+        return a.size() > b.size();
+    });
+    for (const auto& key : keys) {
+        const std::wstring target = key.empty() ? clientRoot_ : JoinPath(clientRoot_, Utf8ToWide(key));
+        const auto it = dirTimes_.find(key);
+        if (it != dirTimes_.end()) {
+            retention::SetDirectoryTimes(target, it->second);
+        }
+    }
+}
+
 void ClientSession::HandleTreeEnd(const std::vector<uint8_t>& payload) {
     if (snapshotComplete_ || (!payload.empty() && (payload.size() != 1 || payload[0] != 1))) {
         CancelSession();
@@ -1122,6 +1208,7 @@ void ClientSession::HandleTreeEnd(const std::vector<uint8_t>& payload) {
             " receive_wall_us="+std::to_string(perfSnapshotSeen_ ?
                  perf::Us(perfSnapshotStart_,now) : 0));
     }
+    ApplyAllDirTimes();
     PublishProgress();
     // Snapshot entries are candidates, not changed files. Logging their
     // count on every reconnect creates noise even if all files are identical.
@@ -1534,7 +1621,9 @@ bool ClientSession::PublishTransferStage(const std::wstring& stage, const std::w
         adjacent.committed = true;
         FileIo::DeleteFileQuiet(stage);
     }
-    return retention::CheckPublished(destination,times);
+    if (!retention::CheckPublished(destination,times)) return false;
+    ApplyDirTimesForPath(destination);
+    return true;
 }
 
 void ClientSession::HandleBlockHashes(const std::vector<uint8_t>& payload) {

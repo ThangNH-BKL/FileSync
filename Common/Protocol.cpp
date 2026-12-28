@@ -346,4 +346,37 @@ bool Unmarshal(const uint8_t* p, uint32_t n, ResyncMsg& out) {
     return r.Tail();
 }
 
+// ============================ DIR_TIMES ============================
+bool Marshal(const DirTimesMsg& m, std::vector<uint8_t>& out) {
+    out.clear();
+    if (m.entries.size() > 0xFFFFFFFFull) return false;
+    WU32(out, (uint32_t)m.entries.size());
+    for (const auto& e : m.entries) {
+        if (!e.times.Valid()) return false;
+        if (!WStr(out, e.relPath, kMaxRelPathLen)) return false;
+        e.times.Append(out);
+        if (out.size() > kMaxPayload) return false;
+    }
+    return out.size() <= kMaxPayload;
+}
+bool Unmarshal(const uint8_t* p, uint32_t n, DirTimesMsg& out) {
+    out.entries.clear();
+    R r{ p, n };
+    uint32_t cnt = r.U32();
+    if (!r.ok) return false;
+    // Each entry is at least 2 (u16 len) + 16 (created + written) = 18 bytes.
+    if ((uint64_t)cnt * 18ull > (uint64_t)n) return false;
+    out.entries.reserve(cnt);
+    for (uint32_t i = 0; i < cnt; ++i) {
+        DirTimesEntry e;
+        e.relPath = r.Str(kMaxRelPathLen);
+        if (!r.ok || !r.Need(16)) return false;
+        e.times = SourceFileTimes::Read(p + r.pos);
+        r.pos += 16;
+        if (!e.times.Valid()) return false;
+        out.entries.push_back(std::move(e));
+    }
+    return r.Tail();
+}
+
 } // namespace fsyn

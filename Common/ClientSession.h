@@ -126,6 +126,7 @@ private:
     HANDLE reportHandle_=INVALID_HANDLE_VALUE;
     std::unique_ptr<Sha256> reportHash_;
     std::wstring reportStage_, reportDestination_;
+    void HandleDirTimes(const std::vector<uint8_t>& payload);
     void HandleTreeEnd(const std::vector<uint8_t>& payload);
     void HandleSourceStatus(const std::vector<uint8_t>& payload);
     void HandleFileEvent(const std::vector<uint8_t>& payload);
@@ -133,6 +134,9 @@ private:
     bool PublishTransferStage(const std::wstring& stage, const std::wstring& destination,
                               bool replace, const uint8_t expectedSha[32], SourceFileTimes times);
     bool sourceTimes_=false;
+    std::unordered_map<std::string, SourceFileTimes> dirTimes_;
+    void ApplyDirTimesForPath(const std::wstring& fullFilePath);
+    void ApplyAllDirTimes();
     bool RestoreTimes(const std::wstring& path,const FileDoneMsg& done);
     void HandleBlockHashes(const std::vector<uint8_t>& payload);
     void HandleFileChunk(const std::vector<uint8_t>& payload);

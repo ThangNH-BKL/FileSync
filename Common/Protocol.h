@@ -84,6 +84,7 @@ enum class MsgType : uint16_t {
     SOURCE_MISSING_NOTICE = 37, // Client -> Server: diagnostic only, source vanished before offer
     NOTE_OPEN = 38, NOTE_CHALLENGE = 39, NOTE_REPORT = 40, NOTE_ACK = 41,
     SOURCE_LOCATION = 42, // negotiated UTF-8 display path, never a storage key
+    DIR_TIMES           = 43,   // Client -> Server (gated by sourceTimes): batched directory timestamps
     FILE_SKIPPED        = 26,   // Server -> Client: retention policy, path + exact source identity
 };
 
@@ -214,6 +215,15 @@ struct ResyncMsg {
     std::string relPath;
 };
 
+struct DirTimesEntry {
+    std::string     relPath; // UTF-8 relative path; empty string means watch/client root
+    SourceFileTimes times{};
+};
+
+struct DirTimesMsg {
+    std::vector<DirTimesEntry> entries;
+};
+
 // ============================================================================
 // Marshal / Unmarshal — cài đặt trong Protocol.cpp
 // Trả false nếu payload không hợp lệ (độ dài sai, length vượt giới hạn, ...).
@@ -252,5 +262,8 @@ bool Unmarshal(const uint8_t* p, uint32_t n, ErrorMsg& out);
 
 bool Marshal(const ResyncMsg&, std::vector<uint8_t>& out);
 bool Unmarshal(const uint8_t* p, uint32_t n, ResyncMsg& out);
+
+bool Marshal(const DirTimesMsg&, std::vector<uint8_t>& out);
+bool Unmarshal(const uint8_t* p, uint32_t n, DirTimesMsg& out);
 
 } // namespace fsyn

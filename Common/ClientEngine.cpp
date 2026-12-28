@@ -29,6 +29,7 @@
 #include "SourceRootGuard.h"
 #include "ServerDataLayout.h"
 #include "ClientReportPolicy.h"
+#include "ServerFileTimes.h"
 #include <chrono>
 #include <algorithm>
 
@@ -964,10 +965,50 @@ bool ClientEngine::SendSnapshot(FrameCodec& fc) {
         entries.clear();
         return true;
     };
+    constexpr size_t kDirTimesBatchBytes = 56u * 1024u;
+    DirTimesMsg dirTimesBatch;
+    size_t dirTimesBytes = 4;
+    auto flushDirTimes = [&]() -> bool {
+        if (dirTimesBatch.entries.empty()) return true;
+        std::vector<uint8_t> payload;
+        if (!Marshal(dirTimesBatch, payload)) return false;
+        if (!GuardTransferRoot()) return false;
+        const auto startSend = perf::Clock::now();
+        const bool ok = fc.SendFrame(MsgType::DIR_TIMES, payload.data(),
+                          static_cast<uint32_t>(payload.size()), 10000, connectionStop_, err);
+        if (trace) sendUs += perf::Us(startSend, perf::Clock::now());
+        if (!ok) {
+            log_->Log(LogLevel::Warn, "Snapshot DIR_TIMES failed: " + err);
+            return false;
+        }
+        dirTimesBatch.entries.clear();
+        dirTimesBytes = 4;
+        return true;
+    };
+    auto captureDirTimes = [&](const std::wstring& dirPath) -> bool {
+        if (!sourceTimes_) return true;
+        SourceFileTimes dt{};
+        if (!retention::GetDirectoryTimes(dirPath, dt)) return true;
+        std::wstring relW;
+        if (dirPath.size() > cfg_.watchRootUtf16.size()) {
+            relW = dirPath.substr(cfg_.watchRootUtf16.size());
+            if (!relW.empty() && (relW[0] == L'\' || relW[0] == L'/')) relW.erase(0, 1);
+        }
+        std::string relUtf8 = WideToUtf8(relW);
+        if (relUtf8.size() > kMaxRelPathLen) return true;
+        const size_t entrySize = 2u + relUtf8.size() + 16u;
+        if (!dirTimesBatch.entries.empty() && dirTimesBytes + entrySize > kDirTimesBatchBytes) {
+            if (!flushDirTimes()) return false;
+        }
+        dirTimesBatch.entries.push_back({std::move(relUtf8), dt});
+        dirTimesBytes += entrySize;
+        return true;
+    };
     std::vector<std::wstring> stack{ cfg_.watchRootUtf16 };
     while (!stack.empty() && !stop_.load() && !connectionStop_.load()) {
         std::wstring dir = std::move(stack.back()); stack.pop_back();
         ++dirs;
+        if (!captureDirTimes(dir)) { report(false); return false; }
         const std::wstring pat = JoinPath(dir, L"*");
         WIN32_FIND_DATAW fd{};
         HANDLE h = FindFirstFileW(pat.c_str(), &fd);
@@ -1055,7 +1096,7 @@ bool ClientEngine::SendSnapshot(FrameCodec& fc) {
             return false;
         }
     }
-    if (stop_.load() || connectionStop_.load() || !flush() || !CheckSourceRoot(true)) { report(false); return false; }
+    if (stop_.load() || connectionStop_.load() || !flush() || !flushDirTimes() || !CheckSourceRoot(true)) { report(false); return false; }
     const auto beginEnd=perf::Clock::now();
     const uint8_t sourceStatusSupported = 1;
     const bool done=fc.SendFrame(MsgType::TREE_END, &sourceStatusSupported, 1, 10000, connectionStop_, err);

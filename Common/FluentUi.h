@@ -152,8 +152,8 @@ public:
 
 constexpr COLORREF gridLine = RGB(194,208,224);
 
-// Use the native header and row bounds. This follows column reordering,
-// resizing and horizontal scrolling, including the custom-drawn IP column.
+// Use the native header metrics plus the ListView's actual scroll offset and
+// per-row bounds so lines never lag or smear during horizontal/vertical scrolling.
 inline void DrawReportGrid(HWND list,HDC dc) {
     HWND header=ListView_GetHeader(list);
     CRect area,head;
@@ -165,23 +165,38 @@ inline void DrawReportGrid(HWND list,HDC dc) {
     if (!saved) return;
     ::SelectObject(dc,::GetStockObject(DC_PEN));
     ::SetDCPenColor(dc,gridLine);
+    const int scrollX=::GetScrollPos(list,SB_HORZ);
     const int count=Header_GetItemCount(header);
     for (int i=0;i<count;++i) {
         RECT cell{};
         if (!Header_GetItemRect(header,i,&cell) || cell.right<=cell.left) continue;
-        const int x=head.left+cell.right-1;
+        const int x=cell.right-scrollX-1;
         if (x<0 || x>=area.right) continue;
         ::MoveToEx(dc,x,top,nullptr);
         ::LineTo(dc,x,area.bottom);
     }
-    RECT row{};
+    const int itemCount=ListView_GetItemCount(list);
+    int lastBottom=top;
     int height=0;
-    if (ListView_GetItemRect(list,ListView_GetTopIndex(list),&row,LVIR_BOUNDS))
-        height=row.bottom-row.top;
-    else
-        height=HIWORD(ListView_GetItemSpacing(list,TRUE));
+    if (itemCount>0) {
+        const int first=(std::max)(0,ListView_GetTopIndex(list));
+        for (int i=first;i<itemCount;++i) {
+            RECT row{};
+            if (!ListView_GetItemRect(list,i,&row,LVIR_BOUNDS)) break;
+            if (row.top>=area.bottom) break;
+            if (row.bottom>row.top) height=row.bottom-row.top;
+            lastBottom=row.bottom;
+            const int y=row.bottom-1;
+            if (y>=top && y<area.bottom) {
+                ::MoveToEx(dc,0,y,nullptr);
+                ::LineTo(dc,area.right,y);
+            }
+        }
+    }
+    if (height<=0) height=HIWORD(ListView_GetItemSpacing(list,TRUE));
     if (height>0) {
-        for (int y=top+height-1;y<area.bottom;y+=height) {
+        for (int y=lastBottom+height-1;y<area.bottom;y+=height) {
+            if (y<top) continue;
             ::MoveToEx(dc,0,y,nullptr);
             ::LineTo(dc,area.right,y);
         }
@@ -329,6 +344,27 @@ class Surface {
             ::InvalidateRect(meter,nullptr,FALSE);
         }
     }
+    // Force a full client repaint on scroll so ScrollWindowEx never carries
+    // stale custom-drawn grid lines across cells.
+    static LRESULT CALLBACK ScrollRepaintProc(HWND h,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR isList) {
+        if (msg==WM_NCDESTROY) {
+            ::RemoveWindowSubclass(h,ScrollRepaintProc,id);
+            return ::DefSubclassProc(h,msg,wp,lp);
+        }
+        const auto result=::DefSubclassProc(h,msg,wp,lp);
+        if (msg==WM_HSCROLL || msg==WM_VSCROLL || msg==WM_MOUSEWHEEL ||
+            msg==WM_MOUSEHWHEEL || (isList && msg==LVM_SCROLL)) {
+            ::InvalidateRect(h,nullptr,FALSE);
+        } else if (msg==WM_NOTIFY) {
+            const auto* hdr=reinterpret_cast<NMHDR*>(lp);
+            if (hdr && (hdr->code==HDN_ITEMCHANGEDW || hdr->code==HDN_ITEMCHANGEDA ||
+                hdr->code==HDN_ENDTRACKW || hdr->code==HDN_ENDTRACKA ||
+                hdr->code==HDN_TRACKW || hdr->code==HDN_TRACKA)) {
+                ::InvalidateRect(h,nullptr,FALSE);
+            }
+        }
+        return result;
+    }
     // TreeView and the log have no report columns. Follow their native row
     // boundaries without changing item heights, selection, or hit testing.
     static void DrawRows(HWND h,HDC dc,bool tree) {
@@ -338,7 +374,7 @@ class Surface {
         if (!saved) return;
         ::SelectObject(dc,::GetStockObject(DC_PEN));
         ::SetDCPenColor(dc,gridLine);
-        ::SetROP2(dc,R2_MASKPEN);
+        ::SetROP2(dc,R2_COPYPEN);
         const auto line=[dc](int x,int y,int endX,int endY) {
             ::MoveToEx(dc,x,y,nullptr);
             ::LineTo(dc,endX,endY);
@@ -364,8 +400,15 @@ class Surface {
         ::RestoreDC(dc,saved);
     }
     static LRESULT CALLBACK LogProc(HWND h,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR) {
-        if (msg==WM_NCDESTROY) ::RemoveWindowSubclass(h,LogProc,id);
+        if (msg==WM_NCDESTROY) {
+            ::RemoveWindowSubclass(h,LogProc,id);
+            return ::DefSubclassProc(h,msg,wp,lp);
+        }
         const auto result=::DefSubclassProc(h,msg,wp,lp);
+        if (msg==WM_HSCROLL || msg==WM_VSCROLL || msg==WM_MOUSEWHEEL || msg==WM_MOUSEHWHEEL) {
+            ::InvalidateRect(h,nullptr,FALSE);
+            return result;
+        }
         if ((msg==WM_PAINT || msg==WM_PRINTCLIENT) && !fsyn::IsHighContrastEnabled()) {
             HDC dc=wp?HDC(wp) : ::GetDC(h);
             DrawRows(h,dc,false);
@@ -487,6 +530,8 @@ public:
             if (!_wcsicmp(type,PROGRESS_CLASSW)) Meter(h);
             if (!_wcsicmp(type,WC_LISTVIEWW) || !_wcsicmp(type,WC_TREEVIEWW) || !_wcsicmp(type,L"ListBox"))
                 tables_.push_back(h);
+            if (!_wcsicmp(type,WC_LISTVIEWW) || !_wcsicmp(type,WC_TREEVIEWW))
+                ::SetWindowSubclass(h,ScrollRepaintProc,2,!_wcsicmp(type,WC_LISTVIEWW)?1:0);
             if (!_wcsicmp(type,WC_TREEVIEWW)) tree_=h;
             if (!_wcsicmp(type,L"ListBox")) ::SetWindowSubclass(h,LogProc,1,0);
             if (_wcsicmp(type,L"Button") || CWnd::FromHandlePermanent(h)) continue;

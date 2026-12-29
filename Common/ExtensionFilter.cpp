@@ -163,6 +163,15 @@ bool ExtensionFilter::IsExcludedFolderName(std::wstring_view name) const {
     return MatchesName(name, excludedFolderNames_);
 }
 
+bool ExtensionFilter::AcceptDirectory(const std::string& relative, bool requireSelection) const {
+    if (relative.empty()) return true; // the bound client root
+    if (log_folder::ExcludedSyncDirectory(relative)) return false;
+    if (excludedFolderNames_.empty() && (!requireSelection || folderNames_.empty())) return true;
+    const auto path = StrictWide(relative);
+    return !path.empty() && !HasNamedAncestor(path, excludedFolderNames_) &&
+        (!requireSelection || folderNames_.empty() || HasNamedAncestor(path, folderNames_));
+}
+
 bool ExtensionFilter::Accept(const std::string& relPathUtf8) const {
     if (log_folder::ExcludedFile(relPathUtf8, skipLog_)) return false;
     if (!folderNames_.empty() || HasExclusions()) {

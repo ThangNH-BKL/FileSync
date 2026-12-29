@@ -45,18 +45,18 @@ std::wstring LocationSpelling(std::wstring path){
 bool SameSpelling(const std::wstring& a,const std::wstring& b){
     return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,TRUE)==CSTR_EQUAL;
 }
-bool VerifiedLongName(const std::wstring& path,const std::wstring& folderId,std::wstring& result){
+bool VerifiedLongName(const std::wstring& path,const std::wstring& folderId,std::wstring& result,const std::string& source){
     std::vector<std::wstring> parts;
     if(!server_data_layout::ParseWatchRoot(path,parts))return false;
     // Only the managed local directory is eligible. Check both spellings
-    // against the registered NTFS identity, including creation time.
-    if(source_retry::ProbeDirectory(path,folderId)!=ERROR_SUCCESS)return false;
+    // against the registered NTFS identity, including marker proof if the creation time changed.
+    if(source_retry::ProbeDirectory(path,folderId,source)!=ERROR_SUCCESS)return false;
     wchar_t buf[1025]{};
     const auto n=GetLongPathNameW(path.c_str(),buf,_countof(buf));
     if(!n||n>=_countof(buf))return false;
     std::wstring expanded(buf,n);
     if(!server_data_layout::ParseWatchRoot(expanded,parts)||
-       (!SameSpelling(path,expanded)&&source_retry::ProbeDirectory(expanded,folderId)!=ERROR_SUCCESS))return false;
+       (!SameSpelling(path,expanded)&&source_retry::ProbeDirectory(expanded,folderId,source)!=ERROR_SUCCESS))return false;
     result=std::move(expanded);
     return true;
 }
@@ -66,10 +66,10 @@ std::string ReportLocation(const ClientEngine::Config& cfg,const std::string& fa
         const auto original=LocationSpelling(cfg.stableWatchRoot);
         if(SameSpelling(current,original))return WideToUtf8(original);
         std::wstring expanded,registered;
-        if(!VerifiedLongName(current,cfg.managedFolderId,expanded))return fallback;
+        if(!VerifiedLongName(current,cfg.managedFolderId,expanded,cfg.sourceId))return fallback;
         // The registered path can be missing or occupied by a different folder.
         // Only a verified alias can count as a return to the registered path.
-        if(VerifiedLongName(original,cfg.managedFolderId,registered)&&SameSpelling(registered,expanded))
+        if(VerifiedLongName(original,cfg.managedFolderId,registered,cfg.sourceId)&&SameSpelling(registered,expanded))
             return WideToUtf8(original);
         auto result=WideToUtf8(expanded);
         if(!result.empty()&&result.size()<=4096&&Utf8ToWide(result)==expanded)return result;
@@ -212,7 +212,7 @@ bool ClientEngine::Start() {
         }
     }
 
-    watchedId_=cfg_.managedFolderId.empty()?source_retry::SessionFolderId(cfg_.watchRootUtf16):cfg_.managedFolderId;
+    watchedId_=cfg_.managedFolderId.empty()?source_retry::SessionFolderId(cfg_.watchRootUtf16,&pinnedRoot_):cfg_.managedFolderId;
     // The watcher opens and retries the directory independently of TCP.
     inventoryStarted_.store(false);
     watcher_ = std::make_unique<Watcher>(
@@ -228,7 +228,10 @@ bool ClientEngine::Start() {
             // Keep the WAL and all other sources alive. A fresh connection
             // must validate the root and finish a complete inventory.
             CancelConnection(client_health::ReconnectReason::SnapshotError);
-        });
+        },[this](const std::string& relative){
+            if (inventoryStarted_.load() && !directoryChanges_.Mark(relative))
+                queue_->RequireReconciliation();
+        },cfg_.sourceId,pinnedRoot_);
     bool watcherStarted=false;
     try {watcherStarted=watcher_->Start();}catch(...){watcherStarted=false;}
     if (!watcherStarted) {
@@ -255,6 +258,7 @@ void ClientEngine::Stop(const char* reason) {
     CancelConnection();
     if (watcher_) watcher_->Stop();
     if (worker_.joinable()) worker_.join();
+    pinnedRoot_.reset();
     CloseSocket();
     WSACleanup();
     // A healthy durable Stop is required only for the new EXE-copy receipt.
@@ -295,7 +299,7 @@ void ClientEngine::TrackSourceIdentity(const std::string& path, const std::strin
 
 void ClientEngine::OnWatcherEvent(const FileEventMsg& incoming) {
     if(!watchedId_.empty() &&
-       source_retry::ProbeDirectory(cfg_.watchRootUtf16,watchedId_)!=ERROR_SUCCESS){
+       source_retry::ProbeDirectory(cfg_.watchRootUtf16,watchedId_,cfg_.sourceId,pinnedRoot_.get())!=ERROR_SUCCESS){
         CancelConnection(client_health::ReconnectReason::SnapshotError);
         // Never queue a deletion from a directory that replaced this source.
         // Reconcile the original root in full as soon as it is available.
@@ -387,7 +391,7 @@ void ClientEngine::NoteDirectoryFailure(const std::wstring& path,DWORD error){
     directoryProblem_={code,WideToUtf8(path),error};
 }
 bool ClientEngine::CheckSourceRoot(bool confirmBinding){
-    DWORD e=source_retry::ProbeDirectory(cfg_.watchRootUtf16,watchedId_);
+    DWORD e=source_retry::ProbeDirectory(cfg_.watchRootUtf16,watchedId_,cfg_.sourceId,pinnedRoot_.get());
     if(e==ERROR_SUCCESS&&confirmBinding&&!cfg_.managedFolderId.empty()&&!cfg_.sourceId.empty()){
         e=source_retry::CheckMarker(cfg_.watchRootUtf16,cfg_.sourceId);
         if(e!=ERROR_SUCCESS){
@@ -561,11 +565,17 @@ void ClientEngine::WorkerThreadProc() {
             std::lock_guard<std::mutex> guard(sourceIdentitiesMu_);
             sourceParents_.clear();
         }
+        directoryChanges_.Reset();
+        lastRootTimes_ = {};
+        nextRootSample_ = {};
+        incompleteInventory_ = false;
         inventoryStarted_.store(true);
         if (queue_->ConsumeOverflow())
             log_->Log(LogLevel::Info, "Watcher requested reconciliation by full snapshot");
         if(durableQueue_)durableQueue_->BeginInventory();
         const bool snapshotOk=SendSnapshot(fc)&&GuardTransferRoot();
+        auto reconcileDeadline=std::chrono::steady_clock::time_point::max();
+        const auto retryIncomplete=std::chrono::steady_clock::now()+std::chrono::minutes(5);
         if (!snapshotOk) {
             log_->Log(LogLevel::Warn, "Snapshot send failed; reconnect after backoff");
             CancelConnection(ReconnectReason::SnapshotError);
@@ -592,13 +602,23 @@ void ClientEngine::WorkerThreadProc() {
             }
             PublishQueueStatus();
             if (!PublishSourceStatus(fc)) break;
+            if(incompleteInventory_ && now>=retryIncomplete && awaitingCommit_.empty()){
+                log_->Log(LogLevel::Warn,"Recheck paths that exceeded supported limits");
+                CancelConnection(ReconnectReason::Reconcile);break;
+            }
             if(now-connectedAt>=std::chrono::minutes(2))backoffMs=1000;
             if(durableQueue_){
                 if(queue_->ConsumeOverflow())durableQueue_->RequireReconciliation();
                 // A full inventory is a protocol boundary, not a periodic heartbeat.
                 // Only reconcile lost notifications when backlog has drained and
                 // no local commit is outstanding, with a minimum retry interval.
-                if(awaitingCommit_.empty()&&queue_->Size()==0&&now>=nextReconcile_&&durableQueue_->ConsumeReconcileReady()){
+                if(!durableQueue_->NeedsReconciliation()) reconcileDeadline=decltype(reconcileDeadline)::max();
+                else if(reconcileDeadline==decltype(reconcileDeadline)::max())
+                    reconcileDeadline=now+std::chrono::minutes(5);
+                // A permanently deferred path must not suppress recovery of
+                // unrelated missed notifications. BeginInventory retains WAL data.
+                if(awaitingCommit_.empty()&&queue_->Size()==0&&now>=nextReconcile_&&
+                   (durableQueue_->ConsumeReconcileReady() || now>=reconcileDeadline)){
                     nextReconcile_=now+std::chrono::minutes(5);
                     log_->Log(LogLevel::Warn,"RECONCILE: capacity recovered; controlled full inventory");CancelConnection(ReconnectReason::Reconcile);break;
                 }
@@ -923,8 +943,6 @@ void ClientEngine::ProcessSourceRetries(FrameCodec& fc) {
 
 bool ClientEngine::SendSnapshot(FrameCodec& fc) {
     // V6.3: bounded-memory snapshot: send each 500-entry batch immediately.
-    // NOTE: The Server still queues all candidates in RAM; the disk-backed
-    // queue and incremental USN catch-up belong to the next architecture phase.
     constexpr size_t kSnapshotBatch = 500;
     const bool trace = perf::Enabled();
     const auto started = perf::Clock::now();
@@ -988,14 +1006,25 @@ bool ClientEngine::SendSnapshot(FrameCodec& fc) {
     auto captureDirTimes = [&](const std::wstring& dirPath) -> bool {
         if (!sourceTimes_) return true;
         SourceFileTimes dt{};
-        if (!retention::GetDirectoryTimes(dirPath, dt)) return true;
+        if (!retention::GetDirectoryTimes(dirPath, dt)) {
+            if (dirPath != cfg_.watchRootUtf16 && SourceMissing(dirPath)) return true;
+            log_->LogWin32(LogLevel::Error,"Cannot inventory directory times " + WideToUtf8(dirPath),GetLastError());
+            return false;
+        }
+        if (dirPath == cfg_.watchRootUtf16) lastRootTimes_ = dt;
         std::wstring relW;
         if (dirPath.size() > cfg_.watchRootUtf16.size()) {
             relW = dirPath.substr(cfg_.watchRootUtf16.size());
-            if (!relW.empty() && (relW[0] == L'\' || relW[0] == L'/')) relW.erase(0, 1);
+            if (!relW.empty() && (relW[0] == L'\\' || relW[0] == L'/')) relW.erase(0, 1);
         }
         std::string relUtf8 = WideToUtf8(relW);
-        if (relUtf8.size() > kMaxRelPathLen) return true;
+        std::wstring checked;
+        if (!relW.empty() && (Utf8ToWide(relUtf8) != relW ||
+            !PathSanitizer::Validate(cfg_.watchRootUtf16,relUtf8,checked))) {
+            incompleteInventory_ = true;
+            log_->Log(LogLevel::Error,"Directory outside supported path limits " + compact_log::Quote(relUtf8));
+            return true;
+        }
         const size_t entrySize = 2u + relUtf8.size() + 16u;
         if (!dirTimesBatch.entries.empty() && dirTimesBytes + entrySize > kDirTimesBatchBytes) {
             if (!flushDirTimes()) return false;
@@ -1054,6 +1083,13 @@ bool ClientEngine::SendSnapshot(FrameCodec& fc) {
             TreeEntry e;
             e.relPath = WideToUtf8(rel);
             if(!serverFilter_.Accept(e.relPath)){++skipped;continue;}
+            std::wstring checked;
+            if (Utf8ToWide(e.relPath) != rel || !PathSanitizer::Validate(cfg_.watchRootUtf16,e.relPath,checked)) {
+                ++skipped;
+                incompleteInventory_ = true;
+                log_->Log(LogLevel::Error,"File outside supported path limits " + compact_log::Quote(e.relPath));
+                continue;
+            }
             ULARGE_INTEGER u{};
             u.LowPart = fd.ftLastWriteTime.dwLowDateTime;
             u.HighPart = fd.ftLastWriteTime.dwHighDateTime;
@@ -1122,7 +1158,7 @@ bool ClientEngine::SendFileEvent(FrameCodec& fc, const FileEventMsg& ev, bool* s
     if (current.action != FileAction::Deleted) {
         const std::string rel = log_folder::Target(current);
         std::wstring source;
-        if (!PathSanitizer::Validate(cfg_.watchRootUtf16, rel, source)) {
+        if (!PathSanitizer::ValidateSource(cfg_.watchRootUtf16, rel, source)) {
             // Never read an unsafe path, but do not reconnect indefinitely just
             // because an individual local source path cannot be represented.
             QueueSourceRetry(current,"source path rejected by safety policy");return true;
@@ -1225,12 +1261,60 @@ void ClientEngine::HandleVerifyRequest(FrameCodec& fc,const std::vector<uint8_t>
     }
 }
 
+bool ClientEngine::SendDirectoryChanges(FrameCodec& fc) {
+    if (!sourceTimes_) { directoryChanges_.Reset(); return true; }
+    const auto now = std::chrono::steady_clock::now();
+    // ReadDirectoryChangesW reports children. A time-only change on the
+    // watched root itself may have no child notification.
+    if (now >= nextRootSample_) {
+        nextRootSample_ = now + std::chrono::seconds(5);
+        SourceFileTimes sample;
+        if (!retention::GetDirectoryTimes(cfg_.watchRootUtf16,sample)) {
+            log_->LogWin32(LogLevel::Error,"Cannot refresh source root times",GetLastError());
+            return false;
+        }
+        if (!(sample == lastRootTimes_) && !directoryChanges_.Mark("")) queue_->RequireReconciliation();
+    }
+    DirTimesMsg batch;
+    for (const auto& path : directoryChanges_.Take(now)) {
+        if (!serverFilter_.AcceptDirectory(path,false)) continue;
+        std::wstring full = cfg_.watchRootUtf16;
+        if (!path.empty() && !PathSanitizer::ValidateSource(cfg_.watchRootUtf16,path,full)) {
+            incompleteInventory_ = true;
+            log_->Log(LogLevel::Error,"Cannot represent directory " + compact_log::Quote(path));
+            continue;
+        }
+        SourceFileTimes times;
+        if (!retention::GetDirectoryTimes(full,times)) {
+            const auto attr = GetFileAttributesW(full.c_str());
+            if (!path.empty() && (SourceMissing(full) || (attr != INVALID_FILE_ATTRIBUTES &&
+                (!(attr & FILE_ATTRIBUTE_DIRECTORY) || (attr & FILE_ATTRIBUTE_REPARSE_POINT))))) continue;
+            log_->LogWin32(LogLevel::Error,"Cannot refresh directory times " + path,GetLastError());
+            return false; // the next snapshot resamples the entire tree
+        }
+        if (path.empty()) lastRootTimes_ = times;
+        batch.entries.push_back({path,times});
+    }
+    if (batch.entries.empty()) return true;
+    std::vector<uint8_t> payload;
+    std::string error;
+    if (!GuardTransferRoot() || !Marshal(batch,payload) ||
+        !fc.SendFrame(MsgType::DIR_TIMES,payload.data(),static_cast<uint32_t>(payload.size()),10000,connectionStop_,error)) {
+        log_->Log(LogLevel::Error,"DIR_TIMES refresh failed " + error);
+        return false;
+    }
+    lastSourceStatus_ = -1; // server invalidates readiness on a live batch
+    return true;
+}
+
 bool ClientEngine::PublishSourceStatus(FrameCodec& fc) {
+    if (!SendDirectoryChanges(fc)) { CancelConnection(); return false; }
     const bool walReady = !durableQueue_ || (durableQueue_->Healthy()
         && !durableQueue_->NeedsReconciliation() && durableQueue_->Size() == 0);
     const uint8_t ready = watcher_->IsMonitoring() && !watcher_->HasPending()
         && !queue_->Overflowed() && queue_->Size() == 0 && sourceRetries_.empty()
-        && awaitingCommit_.empty() && verifyAckCount_ == 0 && walReady;
+        && awaitingCommit_.empty() && verifyAckCount_ == 0 && walReady
+        && !directoryChanges_.Pending() && !incompleteInventory_;
     if (lastSourceStatus_ == ready) return true;
     std::string error;
     if (!fc.SendFrame(MsgType::SOURCE_STATUS, &ready, 1, 10000, connectionStop_, error)) {
@@ -1500,9 +1584,11 @@ bool ClientEngine::ReportMissingGeneration(FrameCodec& fc, const std::string& pa
 void ClientEngine::DeferFile(FrameCodec& fc, const std::string& relPath,
                              const std::string& reason) {
     log_->Log(LogLevel::Warn, "DEFER " + compact_log::Quote(relPath) + " " + reason);
-    // This file was already requested. The server keeps it queued on
-    // FILE_DEFERRED, so leave any sent WAL record available for its commit ACK.
-    // A reconnect replays that record and sends a fresh snapshot.
+    if(durableQueue_ && !durableQueue_->DeferSent(relPath,commitThrough_)){
+        durableQueue_->RequireReconciliation();
+        CancelConnection();
+        return;
+    }
     ResyncMsg deferred;
     deferred.relPath = relPath;
     std::vector<uint8_t> payload;
@@ -1516,6 +1602,7 @@ void ClientEngine::DeferFile(FrameCodec& fc, const std::string& relPath,
 }
 
 void ClientEngine::HandleSyncRequestInit(FrameCodec& fc, const SyncRequestInitMsg& m) {
+    commitThrough_=durableQueue_?durableQueue_->CaptureSentThrough(m.relPath):0;
     if(!serverFilter_.Accept(m.relPath)) {
         log_->Log(LogLevel::Warn,"FILTER: rejected excluded source request; reconnect for filtered inventory");
         CancelConnection(); return;
@@ -1664,7 +1751,8 @@ void ClientEngine::HandleV5SignaturePage(FrameCodec& fc,
     if (!Unpack(wire.data(), (uint32_t)wire.size(), page) ||
         !awaitingCommit_.empty() || !page.blockSize ||
         page.blockSize > 1024u * 1024u ||
-        (page.baseSize / page.blockSize > 260000u)) {
+        (NeedsLiteralStream(page.baseSize,page.blockSize) &&
+         (!page.last || page.firstIndex || !page.items.empty() || !page.prefix.empty()))) {
         log_->Log(LogLevel::Warn, "SEMV: malformed signature page");
         CancelConnection(); return;
     }
@@ -1683,7 +1771,7 @@ void ClientEngine::HandleV5SignaturePage(FrameCodec& fc,
         page.baseSize != v5_.baseSize || page.blockSize != v5_.blockSize ||
         page.baseSha != v5_.baseSha || page.prefix != v5_.prefix ||
         page.firstIndex != v5_.signatures.size() ||
-        v5_.signatures.size() + page.items.size() > 260000u) {
+        v5_.signatures.size() + page.items.size() > kSignatureLimit) {
         log_->Log(LogLevel::Warn, "SEMV: out-of-sequence signature catalogue");
         CancelConnection(); return;
     }
@@ -1702,7 +1790,7 @@ void ClientEngine::HandleV5SignaturePage(FrameCodec& fc,
     if (page.last) {
         const uint64_t count = page.baseSize / page.blockSize +
             ((page.baseSize % page.blockSize) != 0);
-        if (count != v5_.signatures.size()) {
+        if (!NeedsLiteralStream(page.baseSize,page.blockSize) && count != v5_.signatures.size()) {
             log_->Log(LogLevel::Warn, "SEMV: truncated signature catalogue");
             CancelConnection(); return;
         }
@@ -1718,7 +1806,7 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
         CancelConnection(); return;
     }
     std::wstring source;
-    if (!PathSanitizer::Validate(cfg_.watchRootUtf16, path, source)) {
+    if (!PathSanitizer::ValidateSource(cfg_.watchRootUtf16, path, source)) {
         log_->Log(LogLevel::Warn, "SEMV: server requested unsafe source path file="+compact_log::Quote(path));
         CancelConnection(); return;
     }
@@ -1798,18 +1886,15 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
         return;
     }
     std::vector<ByteOp> operations;
-    if (size <= safe_defer::kFullLiteralCutoff || fullLiteralPaths_.count(path)) {
-        // Small or previously mismatched files are transferred as literal bytes.
-        // Never read mutable Server COPY ranges for these retries.
-        for (uint64_t pos=0;pos<size;pos+=kBlockSize) {
-            ByteOp op{}; op.kind=ByteOp::Literal; op.destination=pos;
-            op.length=static_cast<uint32_t>((std::min)(uint64_t(kBlockSize),size-pos));
-            operations.push_back(op);
-        }
-    } else if (!BuildBytePlan(size,
+    bool stream = size <= safe_defer::kFullLiteralCutoff || fullLiteralPaths_.count(path) ||
+                  v5_.signatures.empty();
+    if (!stream && !BuildBytePlan(size,
             [&](uint64_t pos, void* b, uint32_t n) {return sourceReader.ReadAt(pos,b,n);},
             v5_.blockSize, v5_.signatures, v5_.prefix, operations)) {
-        deferUnavailable("delta plan failed (file busy or too many fragments)");return;
+        // A fragmented plan can exceed the operation cap. Verify the source
+        // again below before falling back to a bounded literal stream.
+        std::vector<ByteOp>().swap(operations);
+        stream=true;
     }
     uint8_t checkedSha[32]; int64_t checkedTime = 0;
     if (GetFileInstanceId(source) != currentId ||
@@ -1834,7 +1919,11 @@ void ClientEngine::SendV5Delta(FrameCodec& fc) {
     log_->Log(LogLevel::Info,compact_log::Start(path,size));
     uint64_t copied = 0, literals = 0, resent = 0;
     auto nextDeleteProbe = std::chrono::steady_clock::now();
-    for (const auto& op : operations) {
+    uint64_t literalOffset=0;
+    size_t operationIndex=0;
+    ByteOp op{};
+    while (stream ? NextLiteral(size,literalOffset,op) : operationIndex<operations.size()) {
+        if (!stream) op=operations[operationIndex++];
         if (stop_.load() || connectionStop_.load()) return;
         const auto now = std::chrono::steady_clock::now();
         if (now >= nextDeleteProbe) {

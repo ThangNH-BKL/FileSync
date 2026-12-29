@@ -123,6 +123,7 @@
     <ClInclude Include="Scheduler.h" />
     <ClInclude Include="Callbacks.h" />
     <ClInclude Include="SyncQueue.h" />
+    <ClInclude Include="DirectorySync.h" />
     <ClInclude Include="Watcher.h" />
     <ClInclude Include="ClientEngine.h" />
     <ClInclude Include="ClientSession.h" />

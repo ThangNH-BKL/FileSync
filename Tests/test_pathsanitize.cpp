@@ -39,3 +39,16 @@ TEST(path_containment_check) {
 TEST(path_normalize_sep) {
     EXPECT_EQ(PathSanitizer::NormalizeSeparators("a/b\\c//d"), std::string("a\\b\\c\\d"));
 }
+
+TEST(path_utf16_component_limit_and_round_trip) {
+    const std::wstring root = L"C:\\TestRoot";
+    std::wstring full;
+    std::string name;
+    for(int i=0;i<84;++i)name+=u8"\u1ebf";
+    EXPECT_TRUE(PathSanitizer::Validate(root,name+".csv",full)); // 256 UTF-8 bytes
+    EXPECT_TRUE(PathSanitizer::Validate(root,std::string(255,'A'),full));
+    EXPECT_FALSE(PathSanitizer::Validate(root,std::string(256,'A'),full));
+    EXPECT_FALSE(PathSanitizer::Validate(root,std::string("bad\xc0\xaf.csv"),full));
+    EXPECT_FALSE(PathSanitizer::Validate(root,"ambiguous.\\test",full));
+    EXPECT_FALSE(PathSanitizer::Validate(root,"name ",full));
+}

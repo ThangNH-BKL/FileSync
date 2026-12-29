@@ -23,6 +23,23 @@ int main(){
         filter.SetSkipLog(false);assert(filter.Accept("NG_log/a.LOG"));
         assert(!filter.Accept("client_conn.log"));assert(!filter.Accept("Logs/x.txt"));
     }
+    ExtensionFilter folders;folders.Parse("*.csv");
+    assert(folders.SetFolderSpec("Keep") && folders.SetExclusionSpecs("Private","secret.csv"));
+    assert(folders.AcceptDirectory("") && folders.AcceptDirectory("Ab\\Keep\\Empty"));
+    assert(!folders.AcceptDirectory("Ab") && folders.AcceptDirectory("Ab",false));
+    assert(!folders.AcceptDirectory("Ab\\Keep\\Private",false));
+    assert(!folders.AcceptDirectory("Ab\\Keep\\Log")&&!folders.AcceptDirectory("Log\\Keep"));
+    DirTimesMsg times;times.entries.push_back({"",{111,222}});
+    times.entries.push_back({u8"Ab\\Keep\\Thư mục",{133000000000000001ULL,133000000000000002ULL}});
+    std::vector<uint8_t> bytes;
+    assert(Marshal(times,bytes));
+    DirTimesMsg decoded;
+    assert(Unmarshal(bytes.data(),uint32_t(bytes.size()),decoded) && decoded.entries.size()==2);
+    assert(decoded.entries[0].relPath.empty() && decoded.entries[1].relPath==times.entries[1].relPath &&
+        decoded.entries[1].times==times.entries[1].times);
+    for(size_t p=0;p<bytes.size();++p)assert(!Unmarshal(bytes.data(),uint32_t(p),decoded));
+    times.entries[0].times.created=0;
+    assert(!Marshal(times,bytes));
     ExtensionFilter only;only.Parse("*.log");only.SetSkipLog(true);assert(!only.Accept("x.log")&&!only.Accept("x.txt"));
     FileEventMsg e{};e.action=FileAction::Renamed;e.relPath="a.LOG";e.newRelPath="a.xml";e.size=123;
     assert(NormalizeEvent(e,true)&&e.action==FileAction::Created&&e.relPath=="a.xml"&&e.newRelPath.empty()&&e.size==123);

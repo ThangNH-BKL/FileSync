@@ -14,7 +14,7 @@
 #include <array>
 #include <unordered_map>
 #include <unordered_set>
-#include <unordered_set>
+#include "DirectorySync.h"
 #include <chrono>
 #include <functional>
 #include "SourceRetryPolicy.h"
@@ -116,6 +116,7 @@ private:
     void SetState(ConnStateUi s);
 
     Config             cfg_;
+    std::shared_ptr<void> pinnedRoot_;
     IUiCallbacks*      ui_;
     std::unique_ptr<Logger>    log_;
     std::unique_ptr<SyncQueue> queue_;
@@ -138,6 +139,11 @@ private:
     std::atomic<bool> connectionStop_{false},walHealthy_{true};
     std::atomic<client_health::ReconnectReason> connectionFailure_{client_health::ReconnectReason::None};
     bool sourceTimes_=false;
+    directory_sync::Changes directoryChanges_;
+    SourceFileTimes lastRootTimes_{};
+    std::chrono::steady_clock::time_point nextRootSample_{};
+    bool incompleteInventory_ = false;
+    bool SendDirectoryChanges(FrameCodec& fc);
     ExtensionFilter serverFilter_; // worker only, authenticated handshake policy
     mutable std::mutex queueStatusMu_;
     QueueStatus queueStatus_{};

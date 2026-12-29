@@ -28,6 +28,8 @@ public:
 
     // Trả true nếu đường dẫn có đuôi được chấp nhận.
     // Path có thể chứa dấu \ hoặc /; chỉ phần đuôi sau dấu chấm cuối được so.
+    // Folder policy is independent of the allowed file extensions.
+    bool AcceptDirectory(const std::string& relative, bool requireSelection = true) const;
     bool Accept(const std::string& relPathUtf8) const;
 
     // True means all extensions, not that excluded directories are allowed.

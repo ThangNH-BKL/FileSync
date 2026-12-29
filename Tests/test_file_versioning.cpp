@@ -1,3 +1,4 @@
+#include "framework.h"
 #include "MiniTest.h"
 #include "VersionedFileNames.h"
 #include "FileVersionStore.h"
@@ -297,5 +298,40 @@ TEST(v8613_mirrored_physical_tree_preserves_v8612_version_metadata) {
     const auto stateNew=std::filesystem::path(root)/L".fsync_state"/
         L"192.168.0.97"/L"Project_Codex";
     EXPECT_FALSE(std::filesystem::exists(stateNew));
+    Clean(root);
+}
+
+TEST(verified_recreation_promotes_only_reserved_identity_and_survives_restart) {
+    const auto root=TempRoot(L"promote");
+    Clean(root);
+    const auto client=root+L"\\192.168.1.101\\ABC";
+    const auto logical=client+L"\\Data\\A.bin";
+    const auto reserved=ClientDeletedFilePath(logical,1);
+    const auto archive=ClientDeletedFilePath(logical,2);
+    REQUIRE_TRUE(FileIo::EnsureParentDir(logical));
+    VersionPlan old,next,restart;
+    REQUIRE_TRUE(FileVersionStore::Resolve(root,client,logical,kId0,old));
+    REQUIRE_TRUE(FileIo::WriteAll(logical,"original",8));
+    REQUIRE_TRUE(FileIo::WriteAll(reserved,"existing",8));
+    REQUIRE_TRUE(FileVersionStore::Resolve(root,client,logical,kId1,next));
+    REQUIRE_TRUE(next.index!=0);
+    EXPECT_FALSE(FileVersionStore::BindVerifiedPrimary(root,client,logical,kId2,next.index,L""));
+    REQUIRE_TRUE(std::filesystem::exists(logical));
+    REQUIRE_TRUE(FileVersionStore::BindVerifiedPrimary(root,client,logical,kId1,next.index,L""));
+    // Simulate restart between durable reservation and stage publication.
+    REQUIRE_TRUE(FileVersionStore::Resolve(root,client,logical,kId1,restart));
+    EXPECT_EQ(restart.destination,logical);
+    EXPECT_FALSE(restart.destinationExisted);
+    REQUIRE_TRUE(FileIo::WriteAll(logical,"new",3));
+    std::wstring archived;
+    REQUIRE_TRUE(FileVersionStore::ArchiveDeletedGeneration(root,client,logical,kId0,L"",archived));
+    EXPECT_TRUE(archived.empty());
+    std::vector<uint8_t> bytes;
+    REQUIRE_TRUE(FileIo::ReadAll(archive,bytes));
+    EXPECT_EQ(std::string(bytes.begin(),bytes.end()),std::string("original"));
+    REQUIRE_TRUE(FileIo::ReadAll(reserved,bytes));
+    EXPECT_EQ(std::string(bytes.begin(),bytes.end()),std::string("existing"));
+    REQUIRE_TRUE(FileIo::ReadAll(logical,bytes));
+    EXPECT_EQ(std::string(bytes.begin(),bytes.end()),std::string("new"));
     Clean(root);
 }

@@ -6,6 +6,7 @@
 #include "Protocol.h"
 #include <windows.h>
 #include <functional>
+#include <memory>
 #include <string>
 #include <atomic>
 #include <thread>
@@ -19,10 +20,13 @@ class Logger;
 class Watcher {
 public:
     using EventFn = std::function<void(const FileEventMsg&)>;
+    using DirectoryFn = std::function<void(const std::string&)>;
     using RecoveryFn = std::function<void()>;
 
     Watcher(const std::wstring& rootUtf16, EventFn onEvent, Logger* log, RecoveryFn onRecovery = {},
-            const std::wstring& expectedFolderId = {}, RecoveryFn onRootLost = {});
+            const std::wstring& expectedFolderId = {}, RecoveryFn onRootLost = {},
+            DirectoryFn onDirectory = {}, const std::string& sourceId = {},
+            std::shared_ptr<void> pinned = {});
     ~Watcher();
     Watcher(const Watcher&) = delete;
     Watcher& operator=(const Watcher&) = delete;
@@ -50,6 +54,9 @@ private:
     EventFn         onEvent_;
     RecoveryFn      onRecovery_;
     RecoveryFn      onRootLost_;
+    DirectoryFn     onDirectory_;
+    std::string     sourceId_;
+    std::shared_ptr<void> pinned_;
     Logger*         log_;
 
     HANDLE          ovEvent_   = nullptr;

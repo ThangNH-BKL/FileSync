@@ -403,7 +403,7 @@ class FileVersionStore {
             nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
         if (file.get() == INVALID_HANDLE_VALUE) return false;
         BY_HANDLE_FILE_INFORMATION info{};
-        if (!GetFileInformationByHandle(file.get(), &info) ||
+        if (!GetFileInformationByHandle(file.get(), &info) || info.nNumberOfLinks != 1 ||
             (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
             FormatFileInstanceId(info) != expectedId) return false;
         const DWORD nameBytes = static_cast<DWORD>(dest.size() * sizeof(wchar_t));
@@ -491,6 +491,50 @@ public:
             entries.emplace_back(kRelayPrimaryId,0u);
         }
         return Save(manifest,entries,keyHex) && HideStateRoot(serverRoot);
+    }
+
+    // A recreated/offline file must become the live logical name, not a
+    // numbered sibling. Only call after the replacement stage passed SHA-256
+    // and timestamp verification. Preserve the displaced primary through the
+    // same replayable archive intent as an observed deletion. Never overwrite
+    // an occupied name or delete an existing numbered generation.
+    static bool BindVerifiedPrimary(const std::wstring& serverRoot,const std::wstring& clientRoot,
+            const std::wstring& logical,const std::string& identity,uint32_t reservation,
+            const std::wstring& metadataClientRoot) {
+        if (!IsValidFileInstanceId(identity) || !reservation || reservation>=kArchiveOffset) return false;
+        std::lock_guard<std::mutex> guard(PathLock(serverRoot,clientRoot,logical));
+        std::wstring indexPath,key,manifest;
+        std::string keyHex;
+        Entries entries;
+        if (!Paths(serverRoot,clientRoot,logical,indexPath,key,metadataClientRoot) ||
+            !StateManifestPath(indexPath,key,manifest,keyHex) ||
+            !Load(manifest,entries,keyHex,false) ||
+            !server_layout_binding::IsSafeExistingParent(logical,serverRoot)) return false;
+        auto next=std::find(entries.begin(),entries.end(),std::make_pair(identity,reservation));
+        if (next==entries.end()) return false;
+        auto previous=std::find_if(entries.begin(),entries.end(),[](const auto& e){return e.second==0;});
+        if (previous!=entries.end()) {
+            uint32_t number=1;
+            for (const auto& e:entries)
+                if (Archived(e.second)) number=(std::max)(number,e.second-kArchiveOffset+1);
+            while (number<kArchiveOffset && !IsMissing(ArchiveIoName(ClientDeletedFilePath(logical,number)))) ++number;
+            if (number>=kArchiveOffset) return false;
+            if (previous->first==kRelayPrimaryId) previous->first=LegacyId();
+            if (IsMissing(logical)) {
+                // The old file was already removed (e.g. retention). Retire
+                // only its mapping, never infer that a live file was deleted.
+                previous->second=kArchiveOffset+number;
+            } else {
+                const auto physical=GetFileInstanceId(logical);
+                if (!retention_history::ValidIdentity(physical)) return false;
+                ArchiveIntent intent{0,number,physical};
+                if (!Save(manifest,entries,keyHex,&intent) ||
+                    !FinishArchive(serverRoot,logical,manifest,keyHex,entries,intent)) return false;
+            }
+        }
+        if (!IsMissing(logical)) return false;
+        next->second=0;
+        return Save(manifest,entries,keyHex);
     }
 
     static bool ArchiveDeletedGeneration(const std::wstring& serverRoot, const std::wstring& clientRoot,

@@ -3,6 +3,7 @@
 // Server engine sở hữu.
 
 #include "Protocol.h"
+#include "DirectorySync.h"
 #include "SourceNote.h"
 #include "ClientConnectionInfo.h"
 #include "ExtensionFilter.h"
@@ -131,12 +132,13 @@ private:
     void HandleSourceStatus(const std::vector<uint8_t>& payload);
     void HandleFileEvent(const std::vector<uint8_t>& payload);
     bool PrepareTransferStage(const std::wstring& destination, bool delta, std::wstring& stage) const;
-    bool PublishTransferStage(const std::wstring& stage, const std::wstring& destination,
-                              bool replace, const uint8_t expectedSha[32], SourceFileTimes times);
+    bool PublishTransferStage(const std::wstring& stage, std::wstring& destination,
+                              bool replace, const uint8_t expectedSha[32], SourceFileTimes times, bool v5 = false);
     bool sourceTimes_=false;
-    std::unordered_map<std::string, SourceFileTimes> dirTimes_;
-    void ApplyDirTimesForPath(const std::wstring& fullFilePath);
-    void ApplyAllDirTimes();
+    directory_sync::Manifest directories_;
+    std::chrono::steady_clock::time_point retryDirectories_{};
+    void InvalidateParents(const std::wstring& fullPath);
+    void ApplyDirectoryChanges();
     bool RestoreTimes(const std::wstring& path,const FileDoneMsg& done);
     void HandleBlockHashes(const std::vector<uint8_t>& payload);
     void HandleFileChunk(const std::vector<uint8_t>& payload);

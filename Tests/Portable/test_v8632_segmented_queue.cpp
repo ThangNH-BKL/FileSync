@@ -22,6 +22,30 @@ static void Ack(Q& q,const Q::Item& i){const std::string id(40,'a');q.MarkSent(i
 static fs::path NewRoot(const char* name){auto root=fs::temp_directory_path()/(std::string("fsync8632_")+name+"_"+std::to_string(steady_clock::now().time_since_epoch().count()));assert(fs::create_directory(root));return root;}
 static fs::path Store(const fs::path& p){return fs::path(p.wstring()+L".seg32");}
 static fs::path FirstSegment(const fs::path& p){for(const auto& f:fs::directory_iterator(Store(p)))if(f.path().extension()==".seg")return f.path();std::abort();}
+static void InterruptedImportAndDeferral(){
+    auto root=NewRoot("retry_import"),path=root/"legacy.wal";
+    {DurableEventLog legacy(path);assert(legacy.Open() && legacy.Push(Event("locked.csv")));}
+    Q::Options opt;opt.minFree=UINT64_MAX;
+    {Q q(path,opt);assert(!q.Open());}
+    assert(fs::exists(path.string()+".seg32.importing"));
+    {Q q(path);assert(q.Open()&&q.Size()==1&&q.RecoveredTail());q.EnableDelivery();
+     auto item=Take(q);
+     const auto& key=item.event.relPath;assert(key=="locked.csv");
+     q.MarkSent(item.seq,std::string(40,'a'));
+     assert(q.DeferSent(key,item.seq+1) && q.CaptureSentThrough(key)==item.seq);
+     assert(q.DeferSent(key,item.seq));Wait([&]{return q.GetStats().deferred==1;});
+     assert(q.AckCommittedThrough(key,item.seq)&&q.Size()==1);
+     Put(q,Event("other.csv"));auto later=Take(q);assert(later.event.relPath=="other.csv");
+     Ack(q,later);Drained(q,1);q.Stop();}
+    {Q q(path);assert(q.Open() && q.Size()==1 && q.GetStats().deferred==1);}
+    {DurableEventLog legacy(path);assert(legacy.Open() && legacy.Size()==1);}
+    const auto orphan=root/"orphan.wal";
+    const auto tmp=fs::path(orphan.string()+".seg32.importing");
+    fs::create_directory(tmp);{std::ofstream f(tmp/"1.seg");f<<"preserve";}
+    {Q q(orphan);assert(!q.Open() && fs::exists(tmp/"1.seg"));}
+    fs::remove_all(root);
+    std::cout<<"PASS interrupted legacy import, exact-sequence deferral, stale ACK, orphan preservation\n";
+}
 static void Basic(){
     auto root=NewRoot("basic"),path=root/"legacy.wal";
     {DurableEventLog old(path);assert(old.Open());assert(old.Push(Event("same.raw",100)));assert(old.Push(Event("locked.raw")));}
@@ -101,7 +125,7 @@ static void AbruptExit(){
 }
 #endif
 static void Heartbeat(){SessionActivity a(1000);for(uint64_t t=6000;t<3600000;t+=5000){a.Received(t);a.Sent(t);assert(!a.ReceiveIdleExpired(t,60000));}assert(a.ReceiveIdleExpired(3660000,60000));std::cout<<"PASS simulated 1h live heartbeat; real RX silence still expires\n";}
-int main(int argc,char** argv){if(argc>1){Scale(std::stoull(argv[1]));return 0;}Faults();Pressure();Reclaim();Concurrent();Quota();
+int main(int argc,char** argv){if(argc>1){Scale(std::stoull(argv[1]));return 0;}InterruptedImportAndDeferral();Faults();Pressure();Reclaim();Concurrent();Quota();
 #ifndef _WIN32
 AbruptExit();
 #endif

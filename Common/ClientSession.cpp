@@ -32,6 +32,23 @@ namespace fsyn {
 namespace {
 constexpr uint32_t kRecvTimeoutMs = 500;
 
+// File creation preserves source spelling. For an existing name, only allow
+// case changes on the same path. A DOS short-name alias is not that path.
+bool MatchLeafSpelling(const std::wstring& full, bool allowRename, bool* renamed=nullptr) {
+    WIN32_FIND_DATAW data{};
+    const auto handle=FindFirstFileW(full.c_str(),&data);
+    if (handle==INVALID_HANDLE_VALUE) return false;
+    FindClose(handle);
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return false;
+    const auto wanted=std::filesystem::path(full).filename().wstring();
+    if (wanted==data.cFileName) return true;
+    if (!allowRename || CompareStringOrdinal(wanted.c_str(),-1,data.cFileName,-1,TRUE)!=CSTR_EQUAL) return false;
+    const auto from=(std::filesystem::path(full).parent_path()/data.cFileName).wstring();
+    if (!MoveFileExW(from.c_str(),full.c_str(),MOVEFILE_WRITE_THROUGH)) return false;
+    if (renamed) *renamed=true;
+    return MatchLeafSpelling(full,false);
+}
+
 struct LocalSecurityDescriptor {
     PSECURITY_DESCRIPTOR value = nullptr;
     ~LocalSecurityDescriptor() { if (value) LocalFree(value); }
@@ -349,6 +366,7 @@ void ClientSession::ThreadProc() {
                 // Do not invalidate a replacement already committed after the sweep.
                 if(GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES)continue;
                 auto rel=path.substr(clientRoot_.size()+1);
+                InvalidateParents(path);
                 distinct_.Expired(WideToUtf8(rel),0);
                 std::wstring logical;uint32_t n=0;
                 if(retention_history::NumberedSource(rel,logical,n))
@@ -384,6 +402,7 @@ void ClientSession::ThreadProc() {
         // Flush pending nếu đã vào window
         if (inWindow_.load()) {
             FlushPendingEvents();
+            ApplyDirectoryChanges();
             TryStartNextFile(); // Also wakes deferred files after cooldown.
             MaybeRequestClientReport();
         }else if(!activeVerificationSlot_&&params_.transferControl){
@@ -589,7 +608,9 @@ bool ClientSession::DoHandshake() {
     LogSession(LogLevel::Info,"LAYOUT accepted HostKey="+key+
         " dest="+compact_log::Quote(WideToUtf8(clientRoot_)));
     if (params_.latestOnlyRelay) LogSession(LogLevel::Info, "SYNC: keep latest only for relay IP");
-    if (!FileIo::EnsureParentDir(JoinPath(clientRoot_, L"dummy"))) {
+    if (!server_layout_binding::IsSafeExistingParent(clientRoot_,params_.serverRootUtf16) ||
+        !FileIo::EnsureParentDir(JoinPath(clientRoot_, L"dummy")) ||
+        !server_layout_binding::IsSafeExistingParent(clientRoot_,params_.serverRootUtf16)) {
         StatusNote("DESTINATION","BLOCKED","Cannot create server destination",GetLastError());
         SendError(ErrorCode::Io, "cannot create client root");
         LogSessionWin32(LogLevel::Error, "session: ensure client root", GetLastError());
@@ -832,8 +853,10 @@ void ClientSession::PublishProgress() {
     }
     const auto state = ClassifyHostSync(snapshotComplete_, snapshotSpoolFinished_,
         progressCounters_.pending != 0 || progressCounters_.active != 0 ||
-        buffered || uiDrainingEvents_ || !clientDeletions_.empty() || !sourceReady_, progressCounters_.failed != 0 || uiRejectedEvent_);
-    const bool inventoryComplete = snapshotComplete_ && sourceReady_ && clientDeletions_.empty() && !buffered && !uiDrainingEvents_;
+        buffered || uiDrainingEvents_ || !clientDeletions_.empty() || !sourceReady_ ||
+        directories_.PendingWork(), progressCounters_.failed != 0 || uiRejectedEvent_ || directories_.Failed());
+    const bool inventoryComplete = snapshotComplete_ && sourceReady_ && !directories_.PendingWork() &&
+        !directories_.Failed() && clientDeletions_.empty() && !buffered && !uiDrainingEvents_;
     {
         std::lock_guard<std::mutex> guard(progressMu_);
         publishedProgress_ = progressCounters_;
@@ -951,8 +974,10 @@ bool ClientSession::LoadSnapshotBatch() {
         std::wstring full;WIN32_FILE_ATTRIBUTE_DATA attrs{};
         const bool candidate=params_.fastUnchangedEnabled&&Fits(0,0,4,item.size,item.relPath.size())&&
             PathSanitizer::Validate(clientRoot_,item.relPath,full)&&
+            server_layout_binding::IsSafeExistingParent(full,params_.serverRootUtf16)&&
             GetFileAttributesExW(full.c_str(),GetFileExInfoStandard,&attrs)&&
             !(attrs.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))&&
+            (!sourceTimes_ || MatchLeafSpelling(full,false)) &&
             ((uint64_t(attrs.nFileSizeHigh)<<32)|attrs.nFileSizeLow)==item.size;
         // Avoid hashing new/missing/obviously different-sized files twice.
         if(!candidate){
@@ -1025,7 +1050,7 @@ void ClientSession::TryFinishVerification(){
             VersionPlan plan;
             const bool resolved=params_.latestOnlyRelay ||
                 (ResolveDestination(full,item.instanceId,plan)&&plan.destinationExisted&&
-                 !plan.legacyAdoption&&!plan.base.empty()&&
+                 !plan.legacyAdoption&&(!sourceTimes_||!plan.index)&&!plan.base.empty()&&
                  _wcsicmp(plan.base.c_str(),plan.destination.c_str())==0);
             if(resolved){
                 if(params_.latestOnlyRelay)plan.destination=full;
@@ -1101,88 +1126,62 @@ void ClientSession::HandleSourceStatus(const std::vector<uint8_t>& payload) {
     PublishProgress();
 }
 
-namespace {
-std::string NormalizeDirTimesKey(std::string rel) {
-    for (char& c : rel) {
-        if (c == '/') c = '\\';
-        else if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-    }
-    while (!rel.empty() && rel.back() == '\\') rel.pop_back();
-    return rel;
-}
-size_t CountDirDepth(const std::string& key) {
-    if (key.empty()) return 0;
-    size_t depth = 1;
-    for (char c : key) if (c == '\\') ++depth;
-    return depth;
-}
-} // namespace
-
 void ClientSession::HandleDirTimes(const std::vector<uint8_t>& payload) {
     if (!sourceTimes_) return;
     DirTimesMsg msg;
-    if (!Unmarshal(payload.data(), (uint32_t)payload.size(), msg)) {
-        LogSession(LogLevel::Warn, "DIR_TIMES ignored: invalid payload");
+    if (!Unmarshal(payload.data(), static_cast<uint32_t>(payload.size()), msg)) {
+        LogSession(LogLevel::Error, "Invalid DIR_TIMES");
+        CancelSession();
         return;
     }
-    for (auto& e : msg.entries) {
-        if (!e.times.Valid()) continue;
-        if (e.relPath.empty()) {
-            dirTimes_[""] = e.times;
+    if (snapshotComplete_) sourceReady_ = false;
+    for (const auto& entry : msg.entries) {
+        const auto rel = PathSanitizer::NormalizeSeparators(entry.relPath);
+        std::wstring full;
+        if (!rel.empty() && (rel.back() == '\\' || !PathSanitizer::Validate(clientRoot_,rel,full))) {
+            uiRejectedEvent_ = true;
+            LogSession(LogLevel::Error,"Rejected directory " + compact_log::Quote(rel));
             continue;
         }
-        std::wstring full;
-        if (!PathSanitizer::Validate(clientRoot_, e.relPath, full)) continue;
-        dirTimes_[NormalizeDirTimesKey(e.relPath)] = e.times;
+        if (!params_.filter.AcceptDirectory(rel,false)) continue;
+        // Never lowercase the spelling used for CreateDirectoryW.
+        directories_.Record(rel,entry.times,params_.filter.AcceptDirectory(rel));
     }
+    if (snapshotComplete_) PublishProgress();
 }
 
-void ClientSession::ApplyDirTimesForPath(const std::wstring& fullFilePath) {
-    if (!sourceTimes_ || dirTimes_.empty() || clientRoot_.empty()) return;
-    std::wstring root = clientRoot_;
-    for (auto& c : root) if (c == L'/') c = L'\\';
-    while (root.size() > 3 && root.back() == L'\\') root.pop_back();
-
-    std::filesystem::path cur = std::filesystem::path(fullFilePath).parent_path();
-    for (int guard = 0; guard < 128; ++guard) {
-        std::wstring dir = cur.wstring();
-        for (auto& c : dir) if (c == L'/') c = L'\\';
-        while (dir.size() > 3 && dir.back() == L'\\') dir.pop_back();
-        if (dir.size() < root.size()) break;
-        if (CompareStringOrdinal(dir.c_str(), (int)root.size(), root.c_str(), (int)root.size(), TRUE) != CSTR_EQUAL)
-            break;
-        if (dir.size() > root.size() && dir[root.size()] != L'\\') break;
-
-        std::wstring relW = (dir.size() == root.size()) ? L"" : dir.substr(root.size() + 1);
-        const auto key = NormalizeDirTimesKey(WideToUtf8(relW));
-        const auto it = dirTimes_.find(key);
-        if (it != dirTimes_.end()) {
-            retention::SetDirectoryTimes(dir, it->second);
-        }
-        if (dir.size() == root.size()) break;
-        const auto parent = cur.parent_path();
-        if (parent == cur) break;
-        cur = parent;
-    }
+void ClientSession::InvalidateParents(const std::wstring& full) {
+    if (!sourceTimes_ || full.size() <= clientRoot_.size()) return;
+    const auto relative = WideToUtf8(full.substr(clientRoot_.size()+1));
+    directories_.Mark(directory_sync::Parent(relative));
 }
 
-void ClientSession::ApplyAllDirTimes() {
-    if (!sourceTimes_ || dirTimes_.empty() || clientRoot_.empty()) return;
-    std::vector<std::string> keys;
-    keys.reserve(dirTimes_.size());
-    for (const auto& kv : dirTimes_) keys.push_back(kv.first);
-    std::sort(keys.begin(), keys.end(), [](const std::string& a, const std::string& b) {
-        const size_t da = CountDirDepth(a), db = CountDirDepth(b);
-        if (da != db) return da > db;
-        return a.size() > b.size();
+void ClientSession::ApplyDirectoryChanges() {
+    if (!sourceTimes_ || !snapshotComplete_ || !inWindow_.load() || stop_.load()) return;
+    // Finalize metadata after a file or a verification batch releases its handles.
+    if (transferQueue_.Active() || !verifyBatch_.empty()) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (directories_.Failed() && now >= retryDirectories_) directories_.Retry();
+    if (!directories_.PendingWork()) return;
+    // Short work slices keep the socket responsive on deep trees. Any later
+    // creation, publication, archive or expiry requeues its parent chain.
+    directories_.Drain(256,[&](const std::string& relative, SourceFileTimes times) {
+        std::wstring full = clientRoot_;
+        const auto& root = params_.serverRootUtf16;
+        if (!stop_.load() && inWindow_.load() &&
+            (relative.empty() || PathSanitizer::Validate(clientRoot_,relative,full)) &&
+            server_layout_binding::IsSafeExistingParent(full,root) &&
+            FileIo::EnsureParentDir(JoinPath(full,L"_")) &&
+            server_layout_binding::IsSafeExistingParent(full,root) &&
+            (relative.empty() || MatchLeafSpelling(full,true)) &&
+            retention::SetDirectoryTimes(full,times)) return true;
+        const auto error = GetLastError();
+        LogSession(LogLevel::Error,"DIR_TIMES create/verify failed " + compact_log::Quote(relative) +
+            " win32=" + std::to_string(error));
+        return false;
     });
-    for (const auto& key : keys) {
-        const std::wstring target = key.empty() ? clientRoot_ : JoinPath(clientRoot_, Utf8ToWide(key));
-        const auto it = dirTimes_.find(key);
-        if (it != dirTimes_.end()) {
-            retention::SetDirectoryTimes(target, it->second);
-        }
-    }
+    if (directories_.Failed() && now >= retryDirectories_) retryDirectories_ = now + std::chrono::seconds(10);
+    PublishProgress();
 }
 
 void ClientSession::HandleTreeEnd(const std::vector<uint8_t>& payload) {
@@ -1208,7 +1207,6 @@ void ClientSession::HandleTreeEnd(const std::vector<uint8_t>& payload) {
             " receive_wall_us="+std::to_string(perfSnapshotSeen_ ?
                  perf::Us(perfSnapshotStart_,now) : 0));
     }
-    ApplyAllDirTimes();
     PublishProgress();
     // Snapshot entries are candidates, not changed files. Logging their
     // count on every reconnect creates noise even if all files are identical.
@@ -1328,6 +1326,7 @@ bool ClientSession::ProcessClientDeletion() {
             return false;
         }
         if (!archived.empty()) {
+            InvalidateParents(archived);
             LogSession(LogLevel::Info, "CLIENT_DL " + compact_log::Quote(WideToUtf8(archived)));
             if (ui_) ui_->OnRetentionSweep();
             NotifyTreeUpdate(WideToUtf8(archived.substr(clientRoot_.size()+1)));
@@ -1570,7 +1569,9 @@ bool ClientSession::PrepareTransferStage(const std::wstring& destination,
         !server_layout_binding::IsSafeExistingParent(stage,root) ||
         !FileIo::EnsureParentDir(stage) ||
         !server_layout_binding::IsSafeExistingParent(stage,root) ||
-        !FileIo::EnsureParentDir(destination)) return false;
+        !server_layout_binding::IsSafeExistingParent(destination,root) ||
+        !FileIo::EnsureParentDir(destination) ||
+        !server_layout_binding::IsSafeExistingParent(destination,root)) return false;
 
     // Refuse aliases in private state before opening a persistent stage for write.
     UniqueHandle existing(::CreateFileW(stage.c_str(), FILE_READ_ATTRIBUTES,
@@ -1584,14 +1585,21 @@ bool ClientSession::PrepareTransferStage(const std::wstring& destination,
 }
 
 bool ClientSession::RestoreTimes(const std::wstring& path,const FileDoneMsg& done){
-    if(!sourceTimes_||retention::SetOriginalTimes(path,done.times,false))return true;
+    if(!sourceTimes_)return true;
+    bool renamed=false;
+    const bool spelling=server_layout_binding::IsSafeExistingParent(path,params_.serverRootUtf16) &&
+        MatchLeafSpelling(path,true,&renamed);
+    if(renamed)InvalidateParents(path);
+    if(spelling && retention::SetOriginalTimes(path,done.times,false))return true;
     LogSession(LogLevel::Error,"TIMESTAMP_REPAIR failed "+compact_log::Quote(done.relPath)+
         " win32="+std::to_string(GetLastError()));
     SendError(ErrorCode::Io,"timestamp repair failed");CancelSession();return false;
 }
 
-bool ClientSession::PublishTransferStage(const std::wstring& stage, const std::wstring& destination,
-                                        bool replace, const uint8_t expectedSha[32], SourceFileTimes times) {
+bool ClientSession::PublishTransferStage(const std::wstring& stage, std::wstring& destination,
+                                        bool replace, const uint8_t expectedSha[32], SourceFileTimes times, bool v5) {
+    if (!server_layout_binding::IsSafeExistingParent(destination,params_.serverRootUtf16)) return false;
+    InvalidateParents(destination); // includes an adjacent stage removed on failure
     const auto parent = std::filesystem::path(destination).parent_path().wstring();
     AdjacentPublication adjacent;
     const std::wstring* publish = &stage;
@@ -1600,7 +1608,11 @@ bool ClientSession::PublishTransferStage(const std::wstring& stage, const std::w
         publish = &adjacent.path;
     }
     if (stop_.load() || (params_.hostKeyPolicy && params_.hostKeyPolicy->IsPaused(HostKey()))) return false;
-    if ((sourceTimes_||params_.retentionEnabled)&&!retention::StampStage(*publish,times)){
+    // AdjacentPublication owns a write/delete handle until the rename.
+    // Reopening it with FILE_SHARE_READ alone produces a sharing violation.
+    if ((sourceTimes_||params_.retentionEnabled) &&
+        !(publish == &adjacent.path ? retention::SetOpenFileTimes(adjacent.file.get(),*publish,times,true)
+                                    : retention::StampStage(*publish,times))){
         const auto error=GetLastError();
         LogSession(LogLevel::Error,"TIMESTAMP_STAGE failed win32="+std::to_string(error)+
             " (check NTFS streams and attribute permissions) "+compact_log::Quote(WideToUtf8(destination)));
@@ -1614,15 +1626,26 @@ bool ClientSession::PublishTransferStage(const std::wstring& stage, const std::w
         return false;
     }
     if (stop_.load() || (params_.hostKeyPolicy && params_.hostKeyPolicy->IsPaused(HostKey()))) return false;
+    if (v5 && sourceTimes_ && !params_.latestOnlyRelay && physicalIndex_) {
+        std::wstring logical;
+        if (!PathSanitizer::Validate(clientRoot_,v5AdvertisedPath_,logical) ||
+            !FileVersionStore::BindVerifiedPrimary(params_.serverRootUtf16,clientRoot_,logical,
+                v5AdvertisedInstanceId_,physicalIndex_,metadataRoot_)) return false;
+        destination=logical;
+        physicalIndex_=0;
+        replace=false; // a concurrent arrival must never be overwritten
+    }
+    if (!server_layout_binding::IsSafeExistingParent(destination,params_.serverRootUtf16)) return false;
     const bool committed = replace ? FileIo::AtomicReplace(*publish, destination)
         : MoveFileExW(publish->c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
     if (!committed) return false;
     if (publish == &adjacent.path) {
         adjacent.committed = true;
+        adjacent.file.reset(); // finalize the writer before reading back timestamps
         FileIo::DeleteFileQuiet(stage);
     }
-    if (!retention::CheckPublished(destination,times)) return false;
-    ApplyDirTimesForPath(destination);
+    if ((sourceTimes_ && !MatchLeafSpelling(destination,true)) ||
+        !retention::CheckPublished(destination,times)) return false;
     return true;
 }
 
@@ -2044,6 +2067,7 @@ void ClientSession::RetryBadReconstruction(const std::string& path) {
 }
 
 bool ClientSession::ResolveDestination(const std::wstring& logical, const std::string& id, VersionPlan& plan) const {
+    if(!server_layout_binding::IsSafeExistingParent(logical,params_.serverRootUtf16))return false;
     if (!params_.latestOnlyRelay) {
         return FileVersionStore::Resolve(params_.serverRootUtf16, clientRoot_, logical, id, plan, metadataRoot_);
     }
@@ -2094,7 +2118,9 @@ bool ClientSession::SendV5Signatures(const std::string& path) {
     const auto beforeSig=perf::Clock::now();
     FileIo committed;
     const bool baseExists = !plan.base.empty() && committed.OpenForRead(plan.base);
-    if (params_.latestOnlyRelay && plan.destinationExisted && !baseExists) return false;
+    // A temporarily unreadable committed generation is not an empty base.
+    // Do not authorize any replacement that bypasses the old digest.
+    if ((!plan.base.empty() || plan.destinationExisted) && !baseExists) return false;
     const uint64_t baseSize = baseExists ? committed.Size() : 0;
     const uint32_t blockSize = SelectDeltaBlockSize(baseSize);
     V5SignaturePage pg;
@@ -2120,8 +2146,18 @@ bool ClientSession::SendV5Signatures(const std::string& path) {
                 std::memcpy(pg.prefix.data(), bytes, pg.prefix.size());
             return count;
         };
-        if (!BuildByteSignatures(baseSize, read, blockSize, all) ||
-            !sha.Final(pg.baseSha.data())) return false;
+        if (NeedsLiteralStream(baseSize,blockSize)) {
+            // Empty catalogue, real size and digest. Retain all independent
+            // base checks, including the one immediately before publication.
+            pg.prefix.clear();
+            std::vector<uint8_t> buffer(1024*1024);
+            for (uint64_t pos=0;pos<baseSize;) {
+                const auto count=static_cast<uint32_t>((std::min)(baseSize-pos,uint64_t(buffer.size())));
+                if (stop_.load() || read(pos,buffer.data(),count)!=count) return false;
+                pos+=count;
+            }
+        } else if (!BuildByteSignatures(baseSize, read, blockSize, all)) return false;
+        if (!sha.Final(pg.baseSha.data())) return false;
         protectedScan=singlePass&&pinned.ChangeStamp(after)&&before==after&&pinned.StillAtPath();
     }
     // If a deny-write/delete lease was unavailable, retain the full second
@@ -2407,26 +2443,6 @@ void ClientSession::HandleV5Finish(const std::vector<uint8_t>& payload) {
         FailV5("staged file flush failed");return;
     }
     v5_.stage->Close();
-    // Prevent modification of the committed base while COPY ops were running.
-    FileIo base;
-    bool exists = !v5_.basePath.empty() && base.OpenForRead(v5_.basePath);
-    if (v5_.baseSize || !std::all_of(v5_.baseSha.begin(),v5_.baseSha.end(),
-        [](uint8_t v){return v==0;})) {
-        if (!exists || base.Size() != v5_.baseSize) {
-            FailV5("base disappeared before commit");return;
-        }
-        base.Close();
-        FileBlockReader r(v5_.basePath);
-        uint8_t oldSha[32];
-        if (!ComputeFileSha256(r, oldSha) ||
-            std::memcmp(oldSha, v5_.baseSha.data(), 32) != 0) {
-            FailV5("base changed before commit");return;
-        }
-    } else if (exists) { FailV5("base appeared before commit");return; }
-    if (!v5_.destinationExistedAtStart &&
-        GetFileAttributesW(v5_.destination.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        FailV5("version target unexpectedly appeared; refusing overwrite"); return;
-    }
     FileBlockReader staged(v5_.stagePath);
     uint8_t finalSha[32];
     const auto beforeFinalHash=perf::Clock::now();
@@ -2437,6 +2453,26 @@ void ClientSession::HandleV5Finish(const std::vector<uint8_t>& payload) {
         RetryBadReconstruction(done.relPath);
         return;
     }
+    // Revalidate the committed base after the long staged hash, before publication.
+    FileIo base;
+    bool exists = !v5_.basePath.empty() && base.OpenForRead(v5_.basePath);
+    if (v5_.baseSize || !std::all_of(v5_.baseSha.begin(),v5_.baseSha.end(),
+        [](uint8_t v){return v==0;})) {
+        if (!exists || base.Size() != v5_.baseSize) {
+            FailV5("base disappeared before commit");return;
+        }
+        base.Close();
+        FileBlockReader r(v5_.basePath,false);
+        uint8_t oldSha[32];
+        if (!ComputeFileSha256(r, oldSha) ||
+            std::memcmp(oldSha, v5_.baseSha.data(), 32) != 0) {
+            FailV5("base changed before commit");return;
+        }
+    } else if (exists) { FailV5("base appeared before commit");return; }
+    if (!v5_.destinationExistedAtStart &&
+        GetFileAttributesW(v5_.destination.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        FailV5("version target unexpectedly appeared; refusing overwrite"); return;
+    }
     // An operator may pause a HostKey while a large SHA-256 calculation is
     // running. Do not publish new data after such a pause.
     if (params_.hostKeyPolicy && params_.hostKeyPolicy->IsPaused(HostKey())) return;
@@ -2446,7 +2482,7 @@ void ClientSession::HandleV5Finish(const std::vector<uint8_t>& payload) {
     if(sameRelayContent&&!RestoreTimes(v5_.destination,done))return;
     if (sameRelayContent) FileIo::DeleteFileQuiet(v5_.stagePath);
     const bool committed = sameRelayContent || PublishTransferStage(v5_.stagePath, v5_.destination,
-                                                 v5_.destinationExistedAtStart, done.sha256,done.times);
+                                                 v5_.destinationExistedAtStart, done.sha256,done.times,true);
     if(perf::Enabled()) perfCommitUs_+=perf::Us(beforeCommit,perf::Clock::now());
     if (!committed) {
         FailV5("atomic version commit failed");return;
@@ -2496,7 +2532,7 @@ void ClientSession::HandleV5Unchanged(const std::vector<uint8_t>& payload) {
             FailV5("unchanged base SHA mismatch"); return;
         }
     }
-    const bool newVersion = _wcsicmp(v5AdvertisedDestination_.c_str(),
+    const bool newVersion = (sourceTimes_ && physicalIndex_ != 0) || _wcsicmp(v5AdvertisedDestination_.c_str(),
                                      v5AdvertisedBasePath_.c_str()) != 0;
     if (newVersion && v5AdvertisedLegacyAdoption_) {
         std::wstring logical;
@@ -2526,7 +2562,7 @@ void ClientSession::HandleV5Unchanged(const std::vector<uint8_t>& payload) {
         if (!ComputeFileSha256(staged,stagedSha) ||
             std::memcmp(stagedSha,done.sha256,32) != 0 ||
             !PublishTransferStage(tmp, v5AdvertisedDestination_,
-                                  v5AdvertisedDestinationExisted_, done.sha256,done.times)) {
+                                  v5AdvertisedDestinationExisted_, done.sha256,done.times,true)) {
             FailV5("cannot verify/commit identical new version");return;
         }
         const std::wstring relative =

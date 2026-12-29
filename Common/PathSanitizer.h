@@ -17,6 +17,10 @@ public:
                          std::wstring& fullPathOut,
                          std::string* reasonOut = nullptr);
 
+    // A live source or WAL path may now traverse a junction that did not
+    // exist at inventory time. Missing components are handled by the caller.
+    static bool ValidateSource(const std::wstring& rootUtf16,
+                               const std::string& relPathUtf8,std::wstring& full);
     // Chuẩn hóa dấu phân cách: '/' -> '\', gộp nhiều '\' liên tiếp.
     // KHÔNG xử lý ".." — dùng Validate để xử lý đầy đủ.
     static std::string NormalizeSeparators(const std::string& relPathUtf8);

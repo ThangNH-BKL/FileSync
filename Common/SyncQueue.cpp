@@ -6,7 +6,7 @@ namespace fsyn {
 
 void SyncQueue::Push(const FileEventMsg& ev) {
     std::lock_guard<std::mutex> g(mu_);
-    const auto key = ev.action == FileAction::Deleted ? log_folder::EventQueueKey(ev) : ev.relPath;
+    const auto key = log_folder::EventQueueKey(ev);
     auto it = items_.find(key);
     if (it != items_.end()) {
         it->second = ev;   // merge: giữ vị trí, cập nhật payload

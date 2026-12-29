@@ -101,6 +101,14 @@ public:
         const auto cooldown=cooldowns_.find(path);if(cooldown!=cooldowns_.end()&&cooldown->second>Now())return true;
         return AddLocked(ev,Now()+safe_defer::RetrySeconds(1),1);
     }
+    // A FILE_DEFERRED is not a commit. Keep the exact generation on disk,
+    // but release the bounded delivery slot so unrelated paths can progress.
+    bool DeferSent(const std::string& path,uint64_t through){
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it=FindPath(path);
+        if(!through||it==hot_.end()||it->first!=through||it->second.phase!=Phase::Sent)return true;
+        return DeferLocked(it);
+    }
     bool Defer(uint64_t seq){std::lock_guard<std::mutex> lock(mu_);auto it=hot_.find(seq);return it!=hot_.end()&&DeferLocked(it);}
     void ResetInflight(){
         std::lock_guard<std::mutex> lock(mu_);delivery_=false;ready_.clear();readyAge_.clear();readyRetry_.clear();
@@ -434,7 +442,25 @@ private:
     }
     bool Import(){
         const Path final=dir_,tmp=Path(dir_.wstring()+L".importing");std::error_code ec;
-        if(!std::filesystem::create_directory(tmp,ec)||ec)return false;
+        // Import never consumes the legacy WAL. A crash before the atomic
+        // directory rename leaves only a private, unpublished copy. Preserve
+        // it for diagnosis and rebuild from the authoritative WAL.
+        if(std::filesystem::exists(tmp,ec)){
+            if(ec||!Ordinary(tmp,true))return false;
+            const bool legacyExists=std::filesystem::exists(legacy_,ec);
+            if(ec||(legacyExists&&!Ordinary(legacy_,false)))return false;
+            if(!legacyExists){
+                // A fresh empty queue can only have written FORMAT. Never
+                // abandon a segment when its authoritative WAL is missing.
+                for(const auto& file:std::filesystem::directory_iterator(tmp))
+                    if(file.path().filename()!="FORMAT"||!Ordinary(file.path(),false))return false;
+            }
+            const Path backup(tmp.wstring()+L".interrupted."+std::to_wstring(
+                std::chrono::steady_clock::now().time_since_epoch().count()));
+            if(!Rename(tmp,backup,false))return false;
+            recovered_.store(true);
+        }
+        if(ec||!std::filesystem::create_directory(tmp,ec)||ec)return false;
         dir_=tmp;
         if(std::filesystem::exists(legacy_,ec)){
             if(ec||!Ordinary(legacy_,false))return false;

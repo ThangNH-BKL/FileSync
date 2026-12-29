@@ -5,6 +5,7 @@
 #include "PathSanitizer.h"
 #include "LogFolderPolicy.h"
 #include "SourceRootGuard.h"
+#include "DirectorySync.h"
 #include <utility>
 
 namespace fsyn {
@@ -24,11 +25,14 @@ int64_t FiletimeToUnixNs(ULARGE_INTEGER u) {
 } // namespace
 
 Watcher::Watcher(const std::wstring& rootUtf16, EventFn onEvent, Logger* log, RecoveryFn onRecovery,
-                 const std::wstring& expectedFolderId, RecoveryFn onRootLost)
+                 const std::wstring& expectedFolderId, RecoveryFn onRootLost, DirectoryFn onDirectory,
+                 const std::string& sourceId, std::shared_ptr<void> pinned)
     : root_(rootUtf16), expectedFolderId_(expectedFolderId),
       onEvent_(std::move(onEvent)),
       onRecovery_(std::move(onRecovery)),
       onRootLost_(std::move(onRootLost)),
+      onDirectory_(std::move(onDirectory)),
+      sourceId_(sourceId), pinned_(std::move(pinned)),
       log_(log),
       buf_(64 * 1024) {
     PathSanitizer::NormalizeRoot(root_, rootNorm_);
@@ -57,6 +61,7 @@ bool Watcher::Start() {
 void Watcher::Stop() {
     if (stopEvent_) SetEvent(stopEvent_);
     if (th_.joinable()) th_.join();
+    pinned_.reset();
     if (ovEvent_)   { CloseHandle(ovEvent_);   ovEvent_ = nullptr; }
     if (stopEvent_) { CloseHandle(stopEvent_); stopEvent_ = nullptr; }
 }
@@ -74,7 +79,7 @@ void Watcher::ThreadProc() {
         } else {
             // Validate the actual handle being armed; a pathname-only check
             // before CreateFile could attach this worker to a replacement.
-            try{if(verify)error=source_retry::CheckHandle(directory,expectedFolderId_);}
+            try{if(verify)error=source_retry::CheckHandle(directory,expectedFolderId_,root_,sourceId_,pinned_.get());}
             catch(...){error=ERROR_OUTOFMEMORY;}
             if(error==ERROR_SUCCESS)error=WatchDirectory(directory, recovering);
             CloseHandle(directory);
@@ -82,7 +87,7 @@ void Watcher::ThreadProc() {
         if (WaitForSingleObject(stopEvent_, 0) != WAIT_TIMEOUT) break;
         // A renamed folder can still have a perfectly readable old handle.
         // Interrupt only its socket, including a blocked delta transfer.
-        if(verify&&onRootLost_&&source_retry::ProbeDirectory(root_,expectedFolderId_)!=ERROR_SUCCESS){
+        if(verify&&onRootLost_&&source_retry::ProbeDirectory(root_,expectedFolderId_,sourceId_,pinned_.get())!=ERROR_SUCCESS){
             onRootLost_();
             pending_.clear();hasPending_.store(false);
         }
@@ -133,7 +138,7 @@ DWORD Watcher::WatchDirectory(HANDLE directory, bool& recovering) {
             if(!expectedFolderId_.empty() && std::chrono::steady_clock::now()>=nextCheck){
                 // A renamed directory can remain valid on the old handle for
                 // hours. Cancel and drain pending I/O before any new watch.
-                error=source_retry::ProbeDirectory(root_,expectedFolderId_);
+                error=source_retry::ProbeDirectory(root_,expectedFolderId_,sourceId_,pinned_.get());
                 if(error!=ERROR_SUCCESS)break;
                 nextCheck=std::chrono::steady_clock::now()+std::chrono::seconds(1);
             }
@@ -196,6 +201,7 @@ void Watcher::ProcessBuffer(DWORD bytes) {
                 AddPending(WideToUtf8(name), FileAction::Deleted);
                 break;
             case FILE_ACTION_RENAMED_OLD_NAME:
+                if (haveOld) RequestRecovery();
                 pendingOld = name;
                 haveOld = true;
                 break;
@@ -213,12 +219,18 @@ void Watcher::ProcessBuffer(DWORD bytes) {
         if (fni->NextEntryOffset == 0) break;
         p += fni->NextEntryOffset;
     }
+    if (haveOld) RequestRecovery(); // split or missing rename pair
 }
 
 void Watcher::AddPending(const std::string& relPath, FileAction action,
                          const std::string& newRelPath) {
     if (relPath.empty()) return;
 
+    // Removing or moving a file also modifies its former parent.
+    if (onDirectory_) {
+        onDirectory_(directory_sync::Parent(relPath));
+        if (!newRelPath.empty()) onDirectory_(directory_sync::Parent(newRelPath));
+    }
     FileEventMsg msg;
     msg.action     = action;
     msg.relPath    = relPath;
@@ -258,7 +270,9 @@ void Watcher::AddPending(const std::string& relPath, FileAction action,
 
     const DWORD attrs=GetFileAttributesW(full.c_str());
     if(attrs!=INVALID_FILE_ATTRIBUTES && (attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))) {
-        pending_.erase(msg.relPath);
+        pending_.erase(log_folder::Target(msg));
+        if (onDirectory_ && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT) && !targetExcluded)
+            onDirectory_(log_folder::Target(msg));
         if(!(attrs&FILE_ATTRIBUTE_REPARSE_POINT) && !targetExcluded &&
            (action==FileAction::Created || action==FileAction::Renamed)) QueueDirectoryContents(full);
         return;
@@ -281,9 +295,10 @@ void Watcher::AddPending(const std::string& relPath, FileAction action,
         msg.mtimeNs = mt;
     }
 
-    if(pending_.size()>=10000 && pending_.find(msg.relPath)==pending_.end()){RequestRecovery();return;}
+    const auto& key = log_folder::Target(msg);
+    if(pending_.size()>=10000 && pending_.find(key)==pending_.end()){RequestRecovery();return;}
     hasPending_.store(true);
-    auto& slot = pending_[msg.relPath];
+    auto& slot = pending_[key];
     if(slot.firstChange==std::chrono::steady_clock::time_point{})slot.firstChange=std::chrono::steady_clock::now();
     slot.msg        = msg;
     slot.lastChange = std::chrono::steady_clock::now();
@@ -296,6 +311,11 @@ void Watcher::QueueDirectoryContents(const std::wstring& first){
     while(!stack.empty()){
         if(stopEvent_&&WaitForSingleObject(stopEvent_,0)==WAIT_OBJECT_0)return;
         auto dir=std::move(stack.back());stack.pop_back();
+        if (onDirectory_) {
+            auto relative = dir.substr(rootNorm_.size());
+            if (!relative.empty() && (relative.front()==L'\\' || relative.front()==L'/')) relative.erase(0,1);
+            onDirectory_(WideToUtf8(relative)); // includes empty descendants
+        }
         WIN32_FIND_DATAW fd{};HANDLE h=FindFirstFileW(JoinPath(dir,L"*").c_str(),&fd);
         if(h==INVALID_HANDLE_VALUE){const DWORD code=GetLastError();if(code!=ERROR_FILE_NOT_FOUND&&code!=ERROR_PATH_NOT_FOUND)RequestRecovery();continue;}
         bool overflow=false;

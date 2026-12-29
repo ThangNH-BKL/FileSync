@@ -3,6 +3,7 @@
 #include <cwchar>
 #include <cstring>
 #include <string>
+#include <memory>
 
 namespace fsyn::source_retry {
 // Must match the ManagerFolderId captured by the administrator. A pathname
@@ -14,20 +15,40 @@ inline std::wstring FolderId(const BY_HANDLE_FILE_INFORMATION& f){
         unsigned(f.ftCreationTime.dwHighDateTime),unsigned(f.ftCreationTime.dwLowDateTime));
     return id;
 }
-inline DWORD CheckHandle(HANDLE h,const std::wstring& expectedId){
+// Creation time is mutable on a directory mirrored by another Server.
+// A matching reference is only sufficient with independent proof: a pinned
+// session handle, or the enrolled 64-byte marker on the same directory.
+inline bool SameReference(const std::wstring& current,const std::wstring& expected){
+    return current.size()==40 && expected.size()==40 &&
+        current.compare(0,24,expected,0,24)==0 && current.find_first_not_of(L'0',8)<24;
+}
+inline DWORD CheckMarker(const std::wstring& directory,const std::string& source);
+inline DWORD CheckHandle(HANDLE h,const std::wstring& expectedId,
+                         const std::wstring& directory={},const std::string& source={},
+                         HANDLE pinned=nullptr){
     BY_HANDLE_FILE_INFORMATION f{};
     if(!GetFileInformationByHandle(h,&f))return GetLastError();
     if(!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))return ERROR_DIRECTORY;
     if(!expectedId.empty()){
         if(f.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)return ERROR_REPARSE_POINT_ENCOUNTERED;
-        if(FolderId(f)!=expectedId)return ERROR_FILE_INVALID;
+        const auto actual=FolderId(f);
+        if(actual!=expectedId){
+            if(!SameReference(actual,expectedId))return ERROR_FILE_INVALID;
+            if(pinned){
+                BY_HANDLE_FILE_INFORMATION original{};
+                if(!GetFileInformationByHandle(pinned,&original) || FolderId(original)!=actual)
+                    return ERROR_FILE_INVALID;
+            }else if(directory.empty() || source.size()!=64 || CheckMarker(directory,source)!=ERROR_SUCCESS){
+                return ERROR_FILE_INVALID;
+            }
+        }
     }
     return ERROR_SUCCESS;
 }
 // A desktop Client has no registered ID. On a local fixed NTFS drive
 // remember the opened folder for this run only. Never auto-select a new
 // location, or persist it as an enrolled identity.
-inline std::wstring SessionFolderId(const std::wstring& directory){
+inline std::wstring SessionFolderId(const std::wstring& directory,std::shared_ptr<void>* pin=nullptr){
     if(directory.size()<3||directory[1]!=L':')return {};
     wchar_t drive[]{directory[0],L':',L'\\',0},fs[32]{};
     if(GetDriveTypeW(drive)!=DRIVE_FIXED||
@@ -38,10 +59,11 @@ inline std::wstring SessionFolderId(const std::wstring& directory){
         FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
     if(h==INVALID_HANDLE_VALUE)return {};
     BY_HANDLE_FILE_INFORMATION f{};
+    const std::shared_ptr<void> held(h,[](HANDLE handle){CloseHandle(handle);});
     const bool ok=GetFileInformationByHandle(h,&f)!=FALSE;
-    CloseHandle(h);
     if(!ok||!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||
        (f.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||!(f.nFileIndexHigh||f.nFileIndexLow))return {};
+    if(pin)*pin=held;
     return FolderId(f);
 }
 // Manager-created markers are 64 ASCII bytes. Validate independently of
@@ -59,13 +81,14 @@ inline DWORD CheckMarker(const std::wstring& directory,const std::string& source
     CloseHandle(h);
     return ok&&source.size()==64&&_strnicmp(id,source.c_str(),64)==0?ERROR_SUCCESS:ERROR_FILE_INVALID;
 }
-inline DWORD ProbeDirectory(const std::wstring& directory,const std::wstring& expectedId){
+inline DWORD ProbeDirectory(const std::wstring& directory,const std::wstring& expectedId,
+                            const std::string& source={},HANDLE pinned=nullptr){
     const auto flags=FILE_FLAG_BACKUP_SEMANTICS | (expectedId.empty()?0:FILE_FLAG_OPEN_REPARSE_POINT);
     HANDLE h=CreateFileW(directory.c_str(),FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,flags,nullptr);
     if(h==INVALID_HANDLE_VALUE)return GetLastError();
     DWORD error=ERROR_SUCCESS;
-    try{error=CheckHandle(h,expectedId);}catch(...){error=ERROR_OUTOFMEMORY;}
+    try{error=CheckHandle(h,expectedId,directory,source,pinned);}catch(...){error=ERROR_OUTOFMEMORY;}
     CloseHandle(h);
     return error;
 }

@@ -7,7 +7,7 @@
 #ifndef CALLBACK
 #define CALLBACK
 #endif
-using DWORD = unsigned long;
+using DWORD = std::uint32_t;
 using SOCKET = std::uintptr_t;
 using UINT = unsigned int;
 using BOOL = int;
@@ -18,7 +18,7 @@ using HANDLE = void*;
 using HWND = void*;
 using LPCWSTR = const wchar_t*;
 constexpr BOOL TRUE=1,FALSE=0;
-constexpr DWORD INVALID_FILE_ATTRIBUTES = ~0UL;
+constexpr DWORD INVALID_FILE_ATTRIBUTES = ~DWORD(0);
 #define INVALID_HANDLE_VALUE (reinterpret_cast<HANDLE>(-1))
 constexpr DWORD FILE_SHARE_READ=1,FILE_SHARE_WRITE=2,FILE_SHARE_DELETE=4;
 constexpr DWORD OPEN_EXISTING=3,FILE_FLAG_BACKUP_SEMANTICS=0x02000000;
@@ -90,3 +90,20 @@ int LCMapStringEx(LPCWSTR,DWORD,LPCWSTR,int,wchar_t*,int,void*,void*,LPARAM);
 DWORD GetLongPathNameW(LPCWSTR,wchar_t*,DWORD);
 constexpr DWORD MAX_PATH=260;
 DWORD GetTempPathW(DWORD,wchar_t*);
+
+constexpr DWORD ERROR_DELETE_PENDING=303,ERROR_ACCESS_DENIED=5,ERROR_INVALID_DATA=13,GENERIC_READ=0x80000000;
+constexpr DWORD CREATE_ALWAYS=2,FILE_FLAG_WRITE_THROUGH=0x80000000;
+struct LARGE_INTEGER { std::int64_t QuadPart; };
+struct WIN32_FILE_ATTRIBUTE_DATA { DWORD dwFileAttributes;FILETIME ftCreationTime,ftLastAccessTime,ftLastWriteTime;DWORD nFileSizeHigh,nFileSizeLow; };
+struct SYSTEMTIME { unsigned short wYear,wMonth,wDayOfWeek,wDay,wHour,wMinute,wSecond,wMilliseconds; };
+constexpr int GetFileExInfoStandard=0;
+BOOL GetFileAttributesExW(LPCWSTR,int,WIN32_FILE_ATTRIBUTE_DATA*);
+BOOL GetFileSizeEx(HANDLE,LARGE_INTEGER*);
+BOOL ReadFile(HANDLE,void*,DWORD,DWORD*,LPVOID);
+BOOL GetFileTime(HANDLE,FILETIME*,FILETIME*,FILETIME*);
+void GetSystemTime(SYSTEMTIME*);
+#include <cstdio>
+template<std::size_t N, typename... Args>
+int sprintf_s(char (&s)[N],const char* format,Args... args) {
+    return std::snprintf(s,N,format,args...);
+}

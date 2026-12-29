@@ -341,7 +341,7 @@ void CheckOverlap(const Text& id,const Text& path){
         if(Number(k.get(),L"ManagerEnabled")==1&&Number(k.get(),L"ManagerById")==1&&
            Equal(fs::path(path).root_path().wstring(),fs::path(otherPath).root_path().wstring())){
             Text live;
-            try{live=LocateDirectory(otherPath,Get(k.get(),L"ManagerFolderId"));}
+            try{live=LocateDirectory(otherPath,Get(k.get(),L"ManagerFolderId"),other);}
             catch(const Problem& e){
                 if(!Missing(e.code)&&e.code!=ERROR_WRONG_DISK&&e.code!=ERROR_FILE_INVALID)
                     throw Problem{ERROR_BUSY,L"Cannot verify the current folder of "+otherPath+L" ("+std::to_wstring(e.code)+L")"};
@@ -544,7 +544,8 @@ void Enroll(Worker& w,const Text& scope,bool byId=false){
     Require(Within(w.path,scope),L"Choose the source itself or a bounded parent folder");
     Pinned pin;
     auto folderId=pin.Source(w.path,w.folderMode);
-    if(w.enabled)Require(w.folderId==folderId,L"Folder changed; explicit rebind required");
+    if(w.enabled)Require(w.folderId==folderId ||
+        (fsyn::source_retry::SameReference(folderId,w.folderId) && ReadIdentity(w.path)==w.id),L"Folder changed; explicit rebind required");
     CheckOverlap(w.id,w.path);
     auto hash=pin.TrustedImage(w.Exe(w.path),true);
     if(byId)Require(Equal(LocateDirectory(w.path,folderId),w.path),L"NTFS ID does not match the registered directory");
@@ -689,7 +690,7 @@ void Rebind(Worker& w,const Text& target,const Text& scope,bool automatic){
     const bool direct=automatic&&w.byId;
     Text path;
     if(direct){
-        path=Normalize(LocateDirectory(w.path,w.folderId));
+        path=Normalize(LocateDirectory(w.path,w.folderId,w.id));
         Require(!Equal(w.path,path),L"Original directory has lost its source marker",ERROR_FILE_NOT_FOUND);
     }else{
         pin.Directory(scope);
@@ -697,7 +698,7 @@ void Rebind(Worker& w,const Text& target,const Text& scope,bool automatic){
     }
     const auto tag=pin.Source(path,w.folderMode);
     Require(ReadIdentity(path)==w.id,L"Source ID mismatch",ERROR_DUP_NAME);
-    if(automatic)Require(tag==w.folderId,L"NTFS folder changed. Explicit --rebind required");
+    if(automatic)Require(tag==w.folderId || fsyn::source_retry::SameReference(tag,w.folderId),L"NTFS folder changed. Explicit --rebind required");
     if(!Equal(w.path,path)&&Exists(w.path)){
         Pinned prior;
         prior.Source(w.path,w.folderMode);
@@ -742,7 +743,8 @@ void Monitor(Worker& w){
         return;
     }
     Pinned pin;
-    Require(pin.Source(w.path,w.folderMode)==w.folderId,L"Folder identity changed. Explicit --rebind required");
+    const auto tag=pin.Source(w.path,w.folderMode);
+    Require(tag==w.folderId || fsyn::source_retry::SameReference(tag,w.folderId),L"Folder identity changed. Explicit --rebind required");
     Require(ReadIdentity(w.path)==w.id,L"Duplicate or mismatched source marker",ERROR_DUP_NAME);
     if(!Exists(w.Exe(w.path))){
         w.Note(L"EXE_MISSING|AUTO PAUSED|Worker EXE not found at "+w.Exe(w.path));return;
@@ -963,11 +965,12 @@ int Command(int argc,wchar_t** argv){
                 if(cmd==L"--check"){
                     CheckOverlap(id,w.path);
                     if(w.enabled){
-                        auto match=w.byId?Normalize(LocateDirectory(w.path,w.folderId)):Select(FindCandidates(Normalize(w.scope),id),{},w.scope);
+                        auto match=w.byId?Normalize(LocateDirectory(w.path,w.folderId,w.id)):Select(FindCandidates(Normalize(w.scope),id),{},w.scope);
                         Require(ReadIdentity(match)==id,L"Source identity marker differs");
                         CheckOverlap(id,match);
                         Pinned pin;
-                        Require(pin.Source(match,w.folderMode)==w.folderId,L"Mapping must be confirmed manually");
+                        const auto verified=pin.Source(match,w.folderMode);
+                        Require(verified==w.folderId || fsyn::source_retry::SameReference(verified,w.folderId),L"Mapping must be confirmed manually");
                         Require(pin.TrustedImage(w.Exe(match),true)==w.expectedHash,L"Image changed");
                         wprintf(L"  Verified %ls\n",match.c_str());
                     }

@@ -11,7 +11,7 @@ constexpr uint32_t kLiteralMax = 64u * 1024u;
 constexpr uint32_t kCopyMax = 1024u * 1024u;
 constexpr uint32_t kMaxBlockSize = 1024u * 1024u;
 constexpr uint32_t kReadBufferSize = 256u * 1024u;
-constexpr size_t kMaxSignatures = 260000;
+constexpr size_t kMaxSignatures = kSignatureLimit;
 constexpr size_t kMaxOps = 2000000;
 constexpr uint64_t kStrongSeed = UINT64_C(14695981039346656037);
 

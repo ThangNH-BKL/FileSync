@@ -16,3 +16,16 @@ TEST(syncqueue_overflow_requires_reconciliation) {
     EXPECT_FALSE(q.Overflowed());
     EXPECT_FALSE(q.ConsumeOverflow());
 }
+
+TEST(syncqueue_rename_then_recreate_keeps_both_targets) {
+    fsyn::SyncQueue q;
+    fsyn::FileEventMsg ev{};
+    ev.action=fsyn::FileAction::Renamed;
+    ev.relPath="A.csv";ev.newRelPath="B.csv";q.Push(ev);
+    ev.action=fsyn::FileAction::Created;ev.newRelPath.clear();q.Push(ev);
+    std::vector<fsyn::FileEventMsg> out;
+    REQUIRE_TRUE(q.PopAll(out));
+    REQUIRE_EQ(out.size(),size_t(2));
+    EXPECT_EQ(out[0].newRelPath,std::string("B.csv"));
+    EXPECT_EQ(out[1].relPath,std::string("A.csv"));
+}

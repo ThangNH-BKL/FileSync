@@ -4,6 +4,7 @@
 #include <cassert>
 #include <iostream>
 #include <thread>
+#include <cstring>
 namespace {
 using namespace fsyn::retention;
 constexpr std::uint64_t t=100*kSevenDays;
@@ -12,19 +13,39 @@ BY_HANDLE_FILE_INFORMATION info{};
 int opens=0,closes=0,deletes=0,stamps=0;
 bool denyOpen=false,denyInfo=false,denyDelete=false,denyStamp=false;
 DWORD accessFlags=0,shareFlags=0,openFlags=0;
-int token=0;
+int token=0,stream=0;
+Receipt receipt{};
+bool hasReceipt=false,roundTime=false;
+DWORD lastError=0;
 void Setup() {
+    hasReceipt=roundTime=false;lastError=0;
     info={};info.dwFileAttributes=FILE_ATTRIBUTE_NORMAL;info.nNumberOfLinks=1;
     info.ftCreationTime=Ft(t-kSevenDays);info.ftLastWriteTime=Ft(t-kSevenDays);
     info.nFileSizeLow=1234;opens=closes=deletes=stamps=0;
     denyOpen=denyInfo=denyDelete=denyStamp=false;
 }
 }
-HANDLE CreateFileW(LPCWSTR,DWORD access,DWORD share,LPVOID,DWORD,DWORD flags,HANDLE) {
+DWORD GetLastError(){return lastError;}
+void SetLastError(DWORD code){lastError=code;}
+BOOL GetFileSizeEx(HANDLE h,LARGE_INTEGER* size){assert(h==&stream);size->QuadPart=sizeof(receipt);return TRUE;}
+BOOL ReadFile(HANDLE h,void* bytes,DWORD length,DWORD* n,LPVOID){
+    assert(h==&stream && length==sizeof(receipt));
+    std::memcpy(bytes,&receipt,length);*n=length;return TRUE;
+}
+BOOL WriteFile(HANDLE h,const void* bytes,DWORD length,DWORD* n,LPVOID){
+    assert(h==&stream && length==sizeof(receipt));
+    std::memcpy(&receipt,bytes,length);hasReceipt=true;*n=length;return TRUE;
+}
+BOOL FlushFileBuffers(HANDLE h){assert(h==&stream);return TRUE;}
+HANDLE CreateFileW(LPCWSTR path,DWORD access,DWORD share,LPVOID,DWORD,DWORD flags,HANDLE) {
+    if(std::wcsstr(path,receiptStream)){
+        if(access==GENERIC_READ&&!hasReceipt){lastError=ERROR_FILE_NOT_FOUND;return INVALID_HANDLE_VALUE;}
+        return &stream;
+    }
     ++opens;accessFlags=access;shareFlags=share;openFlags=flags;
     return denyOpen?INVALID_HANDLE_VALUE:static_cast<HANDLE>(&token);
 }
-BOOL CloseHandle(HANDLE h) {assert(h==&token);++closes;return TRUE;}
+BOOL CloseHandle(HANDLE h) {if(h==&stream)return TRUE;assert(h==&token);++closes;return TRUE;}
 BOOL GetFileInformationByHandle(HANDLE h,BY_HANDLE_FILE_INFORMATION* out) {
     assert(h==&token);*out=info;return denyInfo?FALSE:TRUE;
 }
@@ -36,8 +57,11 @@ BOOL SetFileInformationByHandle(HANDLE h,FILE_INFO_BY_HANDLE_CLASS which,LPVOID 
 void GetSystemTimeAsFileTime(FILETIME* out){*out=Ft(t);}
 BOOL SetFileTime(HANDLE h,const FILETIME* creation,const FILETIME* access,const FILETIME* write) {
     assert(h==&token && creation && !access && write);
-    assert(Ticks(*creation)==t && Ticks(*write)==t);
-    ++stamps;return denyStamp?FALSE:TRUE;
+    ++stamps;
+    if(denyStamp)return FALSE;
+    info.ftCreationTime=*creation;info.ftLastWriteTime=*write;
+    if(roundTime)info.ftLastWriteTime.dwLowDateTime&=~DWORD(1);
+    return TRUE;
 }
 int main() {
     using namespace fsyn::retention;
@@ -72,6 +96,17 @@ int main() {
         recorded=true;return true;
     })==DeleteResult::Failed && recorded && bytes==0);
     Setup();assert(StampStage(L"file.fsync.v5.tmp") && stamps==1 && closes==1);
+    assert(hasReceipt && receipt.received==t && Ticks(info.ftCreationTime)==t && Ticks(info.ftLastWriteTime)==t);
+    // Restoring a client timestamp must never refresh or inherit the receipt clock.
+    receipt.received=t-99;receipt.check=~receipt.received;
+    assert(SetOriginalTimes(L"old",{t-700,t-300},false) && receipt.received==t-99);
+    assert(Ticks(info.ftCreationTime)==t-700 && Ticks(info.ftLastWriteTime)==t-300);
+    Setup();info.dwFileAttributes=FILE_ATTRIBUTE_DIRECTORY;
+    assert(SetDirectoryTimes(L"dir",{t-1,t-3}) && !hasReceipt && stamps==1);
+    assert(SetDirectoryTimes(L"dir",{t-1,t-3}) && stamps==1);
+    roundTime=true;assert(!SetDirectoryTimes(L"dir",{t-5,t-7}) && lastError==ERROR_INVALID_DATA);
+    info.dwFileAttributes|=FILE_ATTRIBUTE_REPARSE_POINT;
+    assert(!SetDirectoryTimes(L"dir",{t-1,t-3}) && stamps==2);
     Setup();info.nNumberOfLinks=2;assert(!StampStage(L"file.fsync.v5.tmp") && !stamps);
     Setup();denyStamp=true;assert(!StampStage(L"file.fsync.v5.tmp") && stamps==1 && closes==1);
     std::cout<<"PASS V8.6.19 Win32 mock: deletion eligibility, exclusive open, hardlinks, active transfer, denied operations, commit time stamp\n";

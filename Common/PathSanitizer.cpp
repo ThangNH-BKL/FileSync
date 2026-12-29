@@ -124,8 +124,11 @@ bool PathSanitizer::Validate(const std::wstring& rootUtf16,
     for (const auto& p : parts) {
         if (p == "." || p == "..") return fail("'.' or '..' component");
         if (IsDeviceName(p)) return fail("device name");
-        // Tên file quá dài (giới hạn NTFS 255 ký tự)
-        if (p.size() > 255) return fail("component too long");
+        // The wire limit is in UTF-8 bytes. NTFS component lengths are in UTF-16 units.
+        if (p.back() == '.' || p.back() == ' ') return fail("ambiguous Win32 name");
+        const auto component = Utf8ToWide(p);
+        if (component.empty() || WideToUtf8(component) != p) return fail("invalid UTF-8");
+        if (component.size() > 255) return fail("component too long");
     }
 
     // 5) Ghép root + rel, chuẩn hóa, kiểm tra containment
@@ -150,6 +153,26 @@ bool PathSanitizer::Validate(const std::wstring& rootUtf16,
 
     fullPathOut = full;
     return true;
+}
+
+bool PathSanitizer::ValidateSource(const std::wstring& root, const std::string& relative,
+                                   std::wstring& full) {
+    if (!Validate(root,relative,full)) return false;
+    const auto path=Utf8ToWide(NormalizeSeparators(relative));
+    for (size_t pos=0;;) {
+        const auto sep=path.find(L'\\',pos);
+        const auto candidate=sep==std::wstring::npos ? full : JoinPath(root,path.substr(0,sep));
+        const auto attr=GetFileAttributesW(candidate.c_str());
+        if (attr==INVALID_FILE_ATTRIBUTES) {
+            const auto error=GetLastError();
+            return error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND ||
+                error==ERROR_DELETE_PENDING;
+        }
+        if (attr & FILE_ATTRIBUTE_REPARSE_POINT) return false;
+        if (sep==std::wstring::npos) return true;
+        if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) return false;
+        pos=sep+1;
+    }
 }
 
 } // namespace fsyn

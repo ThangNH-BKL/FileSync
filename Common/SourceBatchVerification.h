@@ -25,7 +25,7 @@ struct SourceProbe {
               std::chrono::steady_clock::time_point deadline) {
         hash = {};
         if (!safe_defer::HasStableAge(e.mtimeNs, safe_defer::SystemNowNs()) ||
-            !PathSanitizer::Validate(root, e.relPath, path)) return;
+            !PathSanitizer::ValidateSource(root, e.relPath, path)) return;
         ReadLease file;
         if (!file.Open(path,true) || !Matches(file, e) || !file.ChangeStamp(change)) return;
         const auto first = file.Hash(stop, deadline);

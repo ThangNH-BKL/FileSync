@@ -1138,7 +1138,7 @@ DWORD VerifyUpdateFolder(const std::wstring& id,const std::wstring& folder) {
         const auto error=RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),field,RRF_RT_REG_DWORD,nullptr,&value,&size);
         if(error!=ERROR_FILE_NOT_FOUND && (error||value))return ERROR_BUSY;
     }
-    return source_retry::ProbeDirectory(folder,fingerprint);
+    return source_retry::ProbeDirectory(folder,fingerprint,std::string(id.begin(),id.end()));
 }
 
 DWORD CheckWorkerStopped(const std::wstring& id) {

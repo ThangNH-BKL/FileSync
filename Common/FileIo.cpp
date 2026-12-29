@@ -189,8 +189,7 @@ bool FileIo::WriteAll(const std::wstring& path, const void* data, size_t len) {
         uint64_t w = f.WriteAt(0, data, (uint32_t)len);
         if (w != len) return false;
     }
-    f.Flush();
-    return true;
+    return f.Flush();
 }
 
 bool FileIo::DeleteFileQuiet(const std::wstring& path) {
@@ -217,7 +216,10 @@ bool FileIo::EnsureParentDir(const std::wstring& path) {
     if (!EnsureParentDir(dir)) return false;
     if (CreateDirectoryW(dir.c_str(), nullptr)) return true;
     DWORD e = GetLastError();
-    return e == ERROR_ALREADY_EXISTS;
+    if (e != ERROR_ALREADY_EXISTS) return false;
+    attr = GetFileAttributesW(dir.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) &&
+        !(attr & FILE_ATTRIBUTE_REPARSE_POINT);
 }
 
 bool FileIo::AtomicReplace(const std::wstring& src, const std::wstring& dst) {

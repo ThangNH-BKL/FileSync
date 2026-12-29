@@ -14,6 +14,8 @@
 #include "LatestOnlyRelayPolicy.h"
 #include "ClientHealth.h"
 #include "Watcher.h"
+#include "ServerFileTimes.h"
+#include "SourceRootGuard.h"
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -1683,4 +1685,139 @@ TEST(copy_exit_refuses_managed_source_without_interrupting_its_session) {
     client.Stop();
     server.Stop();
     fs::remove_all(base, ec);
+}
+
+TEST(loopback_exact_tree_and_original_times_after_restart) {
+    wchar_t tmp[MAX_PATH]{}, expanded[MAX_PATH]{};
+    REQUIRE_TRUE(GetTempPathW(MAX_PATH,tmp)>0 && GetLongPathNameW(tmp,expanded,MAX_PATH)>0);
+    auto base=fs::path(expanded)/(L"fst_"+std::to_wstring(GetCurrentProcessId())+L"_"+std::to_wstring(GetTickCount64()));
+    struct Cleanup {
+        fs::path base;
+        ~Cleanup(){std::error_code ec;fs::remove_all(base,ec);}
+    } cleanup{base};
+    const auto source=base/L"Root", storage=base/L"Dest";
+    const fs::path report=L"Ab\\C\u1ea5p 2\\Level3\\DATA";
+    const fs::path empty=report/L"Empty"/L"Leaf";
+    const fs::path file=report/L"A.csv";
+    const fs::path live=L"Live\\Nested\\Empty";
+    REQUIRE_TRUE(fs::create_directories(source/empty));
+    REQUIRE_TRUE(fs::create_directories(storage));
+    auto put=[](const fs::path& path,const char* bytes) {
+        std::ofstream out(path,std::ios::binary|std::ios::trunc);
+        out<<bytes;out.close();return out.good();
+    };
+    auto content=[](const fs::path& path) {
+        std::ifstream in(path,std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>());
+    };
+    auto stamp=[](const fs::path& path,uint64_t n){
+        auto c=retention::AsFileTime(132000000000000001ULL+n);
+        auto w=retention::AsFileTime(133000000000000003ULL+n);
+        UniqueHandle h(CreateFileW(path.c_str(),FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+            nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+        return h && h.get()!=INVALID_HANDLE_VALUE && SetFileTime(h.get(),&c,nullptr,&w);
+    };
+    REQUIRE_TRUE(put(source/file,"generation one"));
+    REQUIRE_TRUE(put(source/report/L"Zero.bin",""));
+    auto stampTree=[&]{
+        uint64_t n=0;
+        for(const auto& item:fs::recursive_directory_iterator(source))
+            if(!stamp(item.path(),++n))return false;
+        return stamp(source,++n);
+    };
+    REQUIRE_TRUE(stampTree());
+    ServerEngine::Config sc;
+    sc.serverRootUtf16=storage.wstring();sc.port=FreeLoopbackPort();sc.token="directory-times";
+    REQUIRE_TRUE(sc.port!=0);
+    sc.extFilterSpec="*";sc.noResyncDeleted=false;sc.sched.mode=SchedMode::Window;
+    sc.sched.windowStartMin=sc.sched.windowEndMin=0;
+    RecordingUi ui;
+    ServerEngine server(sc,&ui);
+    REQUIRE_TRUE(server.Start());
+    ClientEngine::Config cc;
+    cc.serverIp="127.0.0.1";cc.port=sc.port;cc.token=sc.token;cc.watchRootUtf16=source.wstring();
+    cc.queueDirectory=(base/L"queue").wstring();cc.logDirectory=(base/L"diagnostics").wstring();
+    REQUIRE_TRUE(fs::create_directories(cc.logDirectory));
+    std::wstring relative;
+    REQUIRE_TRUE(server_data_layout::DataRelative(cc.serverIp,source.wstring(),relative));
+    auto destination=storage/relative;
+    auto equal=[&](const fs::path& a,const fs::path& b) {
+        WIN32_FILE_ATTRIBUTE_DATA x{},y{};
+        if(!GetFileAttributesExW(a.c_str(),GetFileExInfoStandard,&x) ||
+           !GetFileAttributesExW(b.c_str(),GetFileExInfoStandard,&y) ||
+           ((x.dwFileAttributes^y.dwFileAttributes)&FILE_ATTRIBUTE_DIRECTORY) ||
+           CompareFileTime(&x.ftCreationTime,&y.ftCreationTime)!=0 ||
+           CompareFileTime(&x.ftLastWriteTime,&y.ftLastWriteTime)!=0)return false;
+        return (x.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) || content(a)==content(b);
+    };
+    auto matches=[&]{
+        const auto clients=server.ClientListDetails();
+        if(clients.size()!=1 || clients[0].syncState!=HostSyncState::Done || !equal(source,destination))return false;
+        for(const auto& item:fs::recursive_directory_iterator(source)){
+            auto path=destination/item.path().lexically_relative(source);
+            if(!equal(item.path(),path))return false;
+            WIN32_FIND_DATAW name{};
+            auto h=FindFirstFileW(path.c_str(),&name);
+            if(h==INVALID_HANDLE_VALUE)return false;
+            FindClose(h);
+            if(path.filename().wstring()!=name.cFileName)return false;
+        }
+        return true;
+    };
+    auto wait=[&]{bool ok=WaitFor(matches,60000);if(!ok)ui.DumpLogTail();return ok;};
+    {
+        ClientEngine client(cc,&ui);REQUIRE_TRUE(client.Start());
+        REQUIRE_TRUE(wait());
+        REQUIRE_TRUE(fs::create_directories(source/live));
+        REQUIRE_TRUE(stamp(source/live,200));
+        REQUIRE_TRUE(stamp(source,201));
+        REQUIRE_TRUE(wait()); // only directories changed
+        const auto renamed=source/report/L"B.csv";
+        fs::rename(source/file,renamed);
+        REQUIRE_TRUE(put(source/file,"generation two") && stamp(source/file,301));
+        REQUIRE_TRUE(wait());
+        REQUIRE_TRUE(stamp(source/file,302)); // equal content, different times
+        REQUIRE_TRUE(wait());
+        REQUIRE_TRUE(stamp(source/report,450));
+        REQUIRE_TRUE(wait());
+        client.Stop();
+    }
+    // Keep the old physical file alive outside Watch to prevent ID reuse.
+    fs::rename(source/file,base/L"kept.csv");
+    REQUIRE_TRUE(put(source/file,"offline recreation") && stamp(source/file,501));
+    {
+        ClientEngine client(cc,&ui);REQUIRE_TRUE(client.Start());REQUIRE_TRUE(wait());
+        bool preserved=false;
+        for(const auto& item:fs::directory_iterator(destination/report))
+            if(item.is_regular_file() && item.path()!=destination/file &&
+               content(item.path())=="generation two")preserved=true;
+        EXPECT_TRUE(preserved);
+        client.Stop();
+    }
+    // Verify that the manifest still resolves to the intended current path.
+    {ClientEngine client(cc,&ui);REQUIRE_TRUE(client.Start());REQUIRE_TRUE(wait());client.Stop();}
+    server.Stop();
+}
+
+TEST(root_time_change_requires_pin_or_enrolled_identity) {
+    wchar_t tmp[MAX_PATH]{};
+    REQUIRE_TRUE(GetTempPathW(MAX_PATH,tmp)>0);
+    const auto base=fs::path(tmp)/(L"fs_pin_"+std::to_wstring(GetCurrentProcessId())+L"_"+std::to_wstring(GetTickCount64()));
+    struct Cleanup {fs::path base;~Cleanup(){std::error_code ec;fs::remove_all(base,ec);}} cleanup{base};
+    const auto root=base/L"relay";
+    REQUIRE_TRUE(fs::create_directories(root));
+    const std::string marker(64,'a');
+    {std::ofstream out(root/L".FileSyncIdentity",std::ios::binary);out<<marker;}
+    std::shared_ptr<void> pinned;
+    const auto id=source_retry::SessionFolderId(root.wstring(),&pinned);
+    REQUIRE_TRUE(id.size()==40 && pinned);
+    REQUIRE_TRUE(retention::SetDirectoryTimes(root.wstring(),{132000000000000001ULL,133000000000000003ULL}));
+    EXPECT_TRUE(source_retry::ProbeDirectory(root.wstring(),id)!=ERROR_SUCCESS);
+    EXPECT_TRUE(source_retry::ProbeDirectory(root.wstring(),id,{},pinned.get())==ERROR_SUCCESS);
+    EXPECT_TRUE(source_retry::ProbeDirectory(root.wstring(),id,marker)==ERROR_SUCCESS);
+    EXPECT_TRUE(source_retry::ProbeDirectory(root.wstring(),id,std::string(64,'b'))!=ERROR_SUCCESS);
+    fs::rename(root,base/L"old");REQUIRE_TRUE(fs::create_directory(root));
+    {std::ofstream out(root/L".FileSyncIdentity",std::ios::binary);out<<marker;}
+    EXPECT_TRUE(source_retry::ProbeDirectory(root.wstring(),id,marker)!=ERROR_SUCCESS);
+    EXPECT_TRUE(source_retry::ProbeDirectory(root.wstring(),id,{},pinned.get())!=ERROR_SUCCESS);
 }
